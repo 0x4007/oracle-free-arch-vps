@@ -47,9 +47,8 @@ export function backupGuestControl(
     ![policy.rootUuid, policy.stagingUuid].every((id) =>
       /^[a-f0-9-]{36}$/.test(id)
     ) ||
-    !/^\/home\/codex\/ops\/[a-zA-Z0-9/_.-]+\.ts$/.test(
-      policy.activityScriptPath,
-    )
+    policy.activityScriptPath !==
+      "/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/backup-guest-activity.ts"
   ) throw new Error("Guest policy is not bound to the approved VPS");
   const remote = async (command: string) => {
     const result = await runner("ssh", [

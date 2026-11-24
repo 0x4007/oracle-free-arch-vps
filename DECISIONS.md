@@ -2,6 +2,10 @@
 
 Recorded 2026-09-22 for the online Backblaze backup path in this repository. These are implementation decisions made under the owner-controlled [PROJECT-VISION.md](PROJECT-VISION.md) charter. They do not amend, replace, or claim the authority of that charter, which wins on any conflict, and they stay inside the resource-budget and request-transport scope described here.
 
+## Backup guest probe uses the VPS repository path — 2026-11-24
+
+Set `guest.activityScriptPath` in the Pi controller configuration to `/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/backup-guest-activity.ts`. The guest controller requires this exact path before dispatching SSH so the activity probe runs from the canonical VPS checkout.
+
 ## Backblaze master credential and independent health reporting — 2026-11-18
 
 The owner directed use of the existing Backblaze account master key for both backup and retention. The controller proves the fixed bucket name and exact configured ID against Backblaze before using the unrestricted key. It constrains its writer to the backup namespace and limits provider operations to the proved bucket. Retention falls back to the writer credential when the explicit retention file is absent. An installed explicit file takes precedence and its validation must pass.

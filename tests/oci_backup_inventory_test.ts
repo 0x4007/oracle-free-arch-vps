@@ -235,7 +235,7 @@ const controllerConfig = (action: "cycle" | "preflight") => ({
     rootUuid: "root-uuid",
     stagingUuid: "staging-uuid",
     activityScriptPath:
-      "/home/codex/ops/weekly-backup-controller/backup-guest-activity.ts",
+      "/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/backup-guest-activity.ts",
   },
 });
 

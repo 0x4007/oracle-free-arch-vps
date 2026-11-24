@@ -1,4 +1,16 @@
-import { backupGuestControl, shellQuote } from "../scripts/backup-guest.ts";
+import {
+  backupGuestControl,
+  type GuestPolicy,
+  shellQuote,
+} from "../scripts/backup-guest.ts";
+
+const guestPolicy: GuestPolicy = {
+  host: "codex@vps.pavlovcik.com",
+  rootUuid: "a".repeat(36),
+  stagingUuid: "b".repeat(36),
+  activityScriptPath:
+    "/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/backup-guest-activity.ts",
+};
 
 function assert(value: unknown): asserts value {
   if (!value) throw new Error("Assertion failed");
@@ -6,13 +18,7 @@ function assert(value: unknown): asserts value {
 function fixture() {
   const commands: string[] = [];
   let inactive = false;
-  const control = backupGuestControl({
-    host: "codex@vps.pavlovcik.com",
-    rootUuid: "a".repeat(36),
-    stagingUuid: "b".repeat(36),
-    activityScriptPath:
-      "/home/codex/ops/weekly-backup-controller/backup-guest-activity.ts",
-  }, (_command, args) => {
+  const control = backupGuestControl(guestPolicy, (_command, args) => {
     const command = args.at(-1)!;
     commands.push(command);
     let stdout = "";
@@ -52,11 +58,45 @@ Deno.test("online guest acceptance permits active threads and has no mutation su
   const proof = await f.control.observeSource();
   assert(Object.keys(proof.serviceInvocations).length === 7);
   assert(Object.keys(f.control).sort().join() === "acceptSource,observeSource");
+  const probe = f.commands.filter((command) =>
+    command.includes("/usr/local/bin/deno run ")
+  );
+  const socket =
+    "/home/codex/.codex/app-server-control/app-server-control.sock";
+  assert(probe.length === 1);
+  assert(
+    probe[0] === "bash -c " + shellQuote(
+          "set -euo pipefail\n/usr/local/bin/deno run --allow-net --allow-read=" +
+            shellQuote(socket) + " --allow-write=" + shellQuote(socket) + " " +
+            shellQuote(guestPolicy.activityScriptPath),
+        ),
+  );
   assert(
     f.commands.every((command) =>
       !/\b(stop|start|restart|reboot|kill|fsfreeze)\b/.test(command)
     ),
   );
+});
+
+Deno.test("guest policy requires the exact repository probe path before starting SSH", () => {
+  for (
+    const activityScriptPath of [
+      "/home/codex/ops/weekly-backup-controller/backup-guest-activity.ts",
+      "/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/backup-guest.ts",
+      "/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/../scripts/backup-guest-activity.ts",
+    ]
+  ) {
+    let failure: unknown;
+    try {
+      backupGuestControl({ ...guestPolicy, activityScriptPath }, () => {
+        throw new Error("Unexpected SSH invocation");
+      });
+    } catch (error) {
+      failure = error;
+    }
+    assert(failure instanceof Error);
+    assert(failure.message === "Guest policy is not bound to the approved VPS");
+  }
 });
 
 Deno.test("online acceptance reports an inactive service without repairing it", async () => {
@@ -77,12 +117,7 @@ Deno.test("SSH transport failure is retryable but a failed remote assertion is b
   );
   for (const code of [255, 1]) {
     const control = backupGuestControl(
-      {
-        host: "codex@vps.pavlovcik.com",
-        rootUuid: "a".repeat(36),
-        stagingUuid: "b".repeat(36),
-        activityScriptPath: "/home/codex/ops/backup-guest-activity.ts",
-      },
+      guestPolicy,
       () => Promise.resolve({ code, stdout: "", stderr: "private diagnostic" }),
     );
     for (const observe of [control.observeSource, control.acceptSource]) {
