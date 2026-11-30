@@ -587,10 +587,9 @@ function sameKeeperInvocation(unit: Unit, status: SavedStatus): boolean {
 function stoppedKeeper(unit: Unit, status: SavedStatus): boolean {
   return unit.boot === status.keeperBootId && unit.empty &&
     unit.props.MainPID === "0" && unit.props.ControlPID === "0" &&
-    (unit.props.LoadState === "not-found" && !unit.props.InvocationID ||
-      sameKeeperInvocation(unit, status) &&
-        unit.props.ActiveState === "inactive" &&
-        unit.props.SubState === "dead");
+    unit.props.ActiveState === "inactive" && unit.props.SubState === "dead" &&
+    (unit.props.LoadState === "not-found" && !unit.props.InvocationID &&
+        !unit.props.ControlGroup || sameKeeperInvocation(unit, status));
 }
 async function immutable(
   io: PiDeps["private"],
@@ -899,12 +898,9 @@ export function realBackupV2BridgeRuntime(
               priorIntent.statusSha256 !== intent.statusSha256)
         ) fail();
         reason = "BRIDGE_MANAGER_UNPROVED";
-        let unit = await localUnit(
-          ctx.run,
-          paths.unitName,
-          status.bridge.keeper,
-          false,
-        );
+        const readKeeper = () =>
+          localUnit(ctx.run, paths.unitName, status.bridge.keeper, false);
+        const unit = await readKeeper();
         const stopped = stoppedKeeper(unit, status);
         if (
           prior && stopped &&
@@ -979,9 +975,15 @@ export function realBackupV2BridgeRuntime(
           return "CLOSED";
         }
         reason = "BRIDGE_TERMINAL_PROCESSES_UNPROVED";
+        const failedCancellation = mode === "cancel" &&
+          status.bridge.reason === "CANCELLED" &&
+          unit.props.ActiveState === "failed" &&
+          unit.props.SubState === "failed";
         if (
           unit.props.MainPID !== "0" || unit.props.ControlPID !== "0" ||
-          !["exited", "failed"].includes(unit.props.SubState) ||
+          !(unit.props.ActiveState === "active" &&
+              unit.props.SubState === "exited" ||
+            failedCancellation && unit.empty) ||
           status.bridge.pendingOperations !== 0
         ) fail();
         reason = "BRIDGE_SOCKET_UNPROVED";
@@ -996,64 +998,77 @@ export function realBackupV2BridgeRuntime(
         const provedAgent =
           (await checked(ctx.run, "/bin/sh", ["-c", `set -eu\n${cgroupProof}`]))
             .trim();
-        if (provedAgent && !/^[1-9][0-9]*:[1-9][0-9]*$/.test(provedAgent)) {
-          fail();
-        }
+        if (
+          provedAgent &&
+          (failedCancellation || !/^[1-9][0-9]*:[1-9][0-9]*$/.test(provedAgent))
+        ) fail();
         reason = "BRIDGE_EXACT_STOP_UNPROVED";
         if (!priorIntent) {
           await deps.private.write(paths.settlementIntent, intent);
         }
         const unitArg = shellQuote(paths.unitName);
-        const properties = [
-          "LoadState=loaded",
-          `ActiveState=${unit.props.ActiveState}`,
-          `SubState=${unit.props.SubState}`,
-          `Result=${unit.props.Result}`,
-          "MainPID=0",
-          "ControlPID=0",
-          "KillMode=control-group",
-        ];
-        const stop = await checked(ctx.run, "/bin/sh", [
-          "-c",
-          [
-            "set -eu",
-            `test "$(cat /proc/sys/kernel/random/boot_id)" = ${
-              shellQuote(unit.boot)
-            }`,
-            `if ! agent=$(/bin/sh -c ${
-              shellQuote(`set -eu\n${cgroupProof}`)
-            }) ||`,
-            `   { test -n "$agent" && test "$agent" != ${
-              shellQuote(provedAgent)
-            }; }; then`,
-            "  printf '%s\\n' BRIDGE_TERMINAL_PROCESSES_UNPROVED",
-            "  exit 0",
-            "fi",
-            `props=$(systemctl --user show ${unitArg} --property=LoadState,ActiveState,SubState,Result,MainPID,ControlPID,KillMode,InvocationID,ControlGroup)`,
-            ...[
-              ...properties,
-              `InvocationID=${status.bridge.keeper.invocationId}`,
-            ]
-              .map((property) =>
+        const exactAction = async (
+          action: "stop" | "reset-failed",
+          current: Unit,
+          expectedAgent: string,
+        ) => {
+          const result = await checked(ctx.run, "/bin/sh", [
+            "-c",
+            [
+              "set -eu",
+              `test "$(cat /proc/sys/kernel/random/boot_id)" = ${
+                shellQuote(current.boot)
+              }`,
+              `if ! agent=$(/bin/sh -c ${
+                shellQuote(`set -eu\n${cgroupProof}`)
+              }) ||`,
+              `   { test -n "$agent" && test "$agent" != ${
+                shellQuote(expectedAgent)
+              }; }; then`,
+              "  printf '%s\\n' BRIDGE_TERMINAL_PROCESSES_UNPROVED",
+              "  exit 0",
+              "fi",
+              `props=$(systemctl --user show ${unitArg} --property=LoadState,ActiveState,SubState,Result,MainPID,ControlPID,KillMode,InvocationID,ControlGroup)`,
+              ...[
+                "LoadState=loaded",
+                `ActiveState=${current.props.ActiveState}`,
+                `SubState=${current.props.SubState}`,
+                `Result=${current.props.Result}`,
+                "MainPID=0",
+                "ControlPID=0",
+                "KillMode=control-group",
+                `InvocationID=${status.bridge.keeper.invocationId}`,
+              ].map((property) =>
                 `printf '%s\\n' "$props" | grep -Fxq ${shellQuote(property)}`
               ),
-            `printf '%s\\n' "$props" | grep -Fxq ${
-              shellQuote(`ControlGroup=${status.bridge.keeper.cgroup}`)
-            } || { test -z "$agent" && printf '%s\\n' "$props" | grep -Fxq ControlGroup=; } || exit 1`,
-            `systemctl --user stop ${unitArg}`,
-          ].join("\n"),
-        ]);
-        if (stop.trim() === "BRIDGE_TERMINAL_PROCESSES_UNPROVED") {
-          reason = "BRIDGE_TERMINAL_PROCESSES_UNPROVED";
-          fail();
+              `printf '%s\\n' "$props" | grep -Fxq ${
+                shellQuote(`ControlGroup=${status.bridge.keeper.cgroup}`)
+              } || { test -z "$agent" && printf '%s\\n' "$props" | grep -Fxq ControlGroup=; } || exit 1`,
+              `systemctl --user ${action} ${unitArg}`,
+            ].join("\n"),
+          ]);
+          if (result.trim() === "BRIDGE_TERMINAL_PROCESSES_UNPROVED") {
+            reason = "BRIDGE_TERMINAL_PROCESSES_UNPROVED";
+            fail();
+          }
+        };
+        await exactAction("stop", unit, provedAgent);
+        let settledUnit = await readKeeper();
+        // The manager can retain a failed transient unit after a clean stop.
+        if (
+          failedCancellation && settledUnit.props.ActiveState === "failed" &&
+          settledUnit.props.SubState === "failed"
+        ) {
+          if (
+            !sameKeeperInvocation(settledUnit, status) || !settledUnit.empty ||
+            settledUnit.props.MainPID !== "0" ||
+            settledUnit.props.ControlPID !== "0" ||
+            settledUnit.props.Result !== unit.props.Result
+          ) fail();
+          await exactAction("reset-failed", settledUnit, "");
+          settledUnit = await readKeeper();
         }
-        unit = await localUnit(
-          ctx.run,
-          paths.unitName,
-          status.bridge.keeper,
-          false,
-        );
-        if (!stoppedKeeper(unit, status)) fail();
+        if (!stoppedKeeper(settledUnit, status)) fail();
         await deps.private.write(paths.settled, settlement);
         return "CLOSED";
       } catch {

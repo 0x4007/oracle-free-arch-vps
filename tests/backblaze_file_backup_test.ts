@@ -62,6 +62,7 @@ import {
   type BackupV2RetentionJournalEntry,
   type BackupV2RetentionSummary,
   DEFAULT_BACKUP_V2_RETENTION_POLICY,
+  planBackupV2Retention,
 } from "../scripts/backup-v2-retention.ts";
 import { createHash } from "node:crypto";
 import {
@@ -5559,6 +5560,7 @@ Deno.test("November 30 staged terminal recovery and two normal B2 dispatches pre
       const alone = await runBackupV2ControllerCycle(h.deps, trap);
       assert(alone.status === "FAILED" && !retired && launches === 0);
       assert(!h.privateMap.has(path));
+      assert(!h.privateMap.has(B2_RETENTION_CONTROL_PATH));
       continue;
     }
     if (entry !== "scheduled-clear") {
@@ -5643,6 +5645,7 @@ Deno.test("November 30 staged terminal recovery and two normal B2 dispatches pre
             links: 1,
           },
         };
+      let pruneRunning = false;
       const census = harness({
         now: new Date("2026-12-04T20:00:00Z"),
         seedPrivate(map) {
@@ -5658,15 +5661,45 @@ Deno.test("November 30 staged terminal recovery and two normal B2 dispatches pre
               unresolvedPuts: [intent],
             });
           }
+          if (script.includes("systemd-run")) pruneRunning = true;
           if (script.includes("observeBackupV2Kernel")) {
-            stdout = JSON.stringify({
-              sourceBootId,
-              unit: "ABSENT",
-              identity: null,
-              status: null,
-              resultBytes: null,
-              tree: null,
-            });
+            const pruneGate = census.privateMap.get(GATE_PATH) as
+              | BackupV2Gate
+              | undefined;
+            stdout = JSON.stringify(
+              script.includes(gateId)
+                ? {
+                  ...source,
+                  unit: "ABSENT",
+                  managerNamespaceReferences: 0,
+                  tree: {
+                    ...source.tree,
+                    cgroupPopulated: false,
+                    descendants: 0,
+                    escapedProcesses: 0,
+                    namespaceReferences: 0,
+                    openPipelineHandles: 0,
+                    pendingOperations: 0,
+                  },
+                }
+                : {
+                  sourceBootId,
+                  unit: pruneRunning ? "RUNNING" : "ABSENT",
+                  identity: pruneRunning && pruneGate
+                    ? {
+                      unitName: pruneGate.unitName,
+                      invocationId: INVOCATION_A,
+                      mainPid: 123,
+                      mainStartTicks: "456",
+                      cgroup: GATE_BACKUP_CGROUP_ROOT + "/" +
+                        pruneGate.unitName,
+                    }
+                    : null,
+                  status: null,
+                  resultBytes: null,
+                  tree: null,
+                },
+            );
           }
           return { code: 0, stdout, stderr: "" };
         },
@@ -5702,6 +5735,164 @@ Deno.test("November 30 staged terminal recovery and two normal B2 dispatches pre
         JSON.stringify(maintenance?.input.snapshot.catalog) ===
             JSON.stringify(state.catalog) && census.store.removed.length === 0,
       );
+
+      // Drive the installed scheduled selector with a just-failed job and
+      // with a FAILED state persisted just before its gate could be removed.
+      const now = Date.parse("2026-11-30T19:21:00.000Z");
+      const current = generationFixture(2, now - 3_600_000);
+      const currentEntry = catalogEntry(current, now - 1000);
+      const settledCaps = realBackupV2ControllerCapabilities(
+        census.deps,
+        trap,
+        (key) => {
+          census.privateMap.delete(key);
+          return Promise.resolve();
+        },
+      );
+      const scheduled = () =>
+        runBackupV2ControllerCycle(
+          census.deps,
+          trap,
+          "scheduled",
+          settledCaps,
+        );
+      const prior = generationFixture(1, Date.parse("2026-11-22T08:05:00Z"));
+      const candidate = {
+        fileId: "proved-failed-v2-orphan",
+        fileName: backupV2ObjectName(
+          request.captureId,
+          attemptId,
+          "data",
+          0,
+          uuidFor(42),
+        ),
+        contentLength: 17,
+        contentSha1: "a".repeat(40),
+        uploadTimestamp: Date.parse(failedAt),
+        action: "upload" as const,
+      };
+      const plan = (control: BackupV2RetentionControl) =>
+        planBackupV2Retention(
+          control.input.snapshot,
+          {
+            validateLegacy: validateCatalogEntry,
+            references: () => Promise.reject(Error("Unplanned v2 root")),
+            roleReferences: () => Promise.reject(Error("Unplanned v2 role")),
+            bucketVersionsPage: () =>
+              Promise.resolve({
+                items: [
+                  ...inventoryFor([prior, current]).map((value) => ({
+                    ...value,
+                    action: "upload" as const,
+                  })),
+                  candidate,
+                  {
+                    ...candidate,
+                    fileName: intent.name,
+                    fileId: "unresolved-v2",
+                  },
+                ],
+                next: null,
+              }),
+            unfinishedFilesPage: () =>
+              Promise.resolve({ items: [], next: null }),
+            unfinishedPartsPage: () =>
+              Promise.resolve({ items: [], next: null }),
+          },
+        );
+      for (const phase of ["CANCELLATION_BLOCKED", "FAILED"] as const) {
+        const satisfied = phase === "FAILED";
+        const input: BackupV2ControllerState = {
+          ...state,
+          legacy: {
+            ...state.legacy,
+            catalog: [
+              ...state.legacy.catalog,
+              ...(satisfied ? [currentEntry] : []),
+            ],
+          },
+          catalog: [
+            ...state.catalog,
+            ...(satisfied
+              ? [{
+                schemaVersion: 1 as const,
+                format: "backup-v1" as const,
+                entry: currentEntry,
+              }]
+              : []),
+          ],
+          job: {
+            ...state.job!,
+            phase,
+            ...(satisfied
+              ? {}
+              : {
+                cancellationBlockedReason: "SOURCE_STATUS_CANCELLATION_BLOCKED",
+              }),
+          },
+        };
+        pruneRunning = false;
+        census.clock.current = new Date(now);
+        census.privateMap.delete(B2_RETENTION_CONTROL_PATH);
+        census.privateMap.set(GATE_PATH, gate);
+        await census.deps.private.write(CONTROLLER_STATE_PATH, input);
+        const first = await scheduled();
+        assert(first.status === "FAILED" && first.jobId === request.jobId);
+        assert(
+          first.maintenance?.retention?.status === "B2_RETENTION_PLAN_RUNNING",
+        );
+        assert(first.captureRetry?.attempts === (satisfied ? undefined : 1));
+        const young =
+          (await census.deps.private.read<BackupV2RetentionControl>(
+            B2_RETENTION_CONTROL_PATH,
+          ))!;
+        assert(
+          young.input.snapshot.jobs.some((job) =>
+            job.captureId === request.captureId &&
+            job.custody === "SETTLED_UNACCEPTED"
+          ),
+        );
+        assert((await plan(young)).candidates.length === 0);
+        if (!satisfied) continue;
+
+        pruneRunning = false;
+        census.privateMap.delete(GATE_PATH);
+        await census.deps.private.write(B2_RETENTION_CONTROL_PATH, {
+          ...young,
+          phase: "PLAN_ONLY",
+        });
+        const grace = DEFAULT_BACKUP_V2_RETENTION_POLICY.orphanGraceHours *
+          3_600_000;
+        census.clock.current = new Date(now + grace - 1);
+        const reused = await scheduled();
+        assert(
+          reused.maintenance?.retention?.retentionTransactionId ===
+            young.input.transactionId,
+        );
+        census.clock.current = new Date(now + grace);
+        const old = await scheduled();
+        assert(
+          old.maintenance?.retention?.status === "B2_RETENTION_PLAN_RUNNING",
+        );
+        const fresh =
+          (await census.deps.private.read<BackupV2RetentionControl>(
+            B2_RETENTION_CONTROL_PATH,
+          ))!;
+        assert(
+          fresh.anchor === young.anchor &&
+            fresh.input.transactionId !== young.input.transactionId,
+        );
+        const aged = await plan(fresh);
+        assert(
+          aged.candidates.length === 1 &&
+            aged.candidates[0].object.fileId === candidate.fileId,
+        );
+        assert(
+          aged.candidates[0].reason === "UNACCEPTED_V2" &&
+            aged.retainedCaptureIds.length === 2,
+        );
+        assert(census.store.removed.length === 0);
+      }
     }
   }
 });

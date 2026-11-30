@@ -415,11 +415,22 @@ Deno.test("clean source exit with a temporarily nonterminal status is bounded", 
   );
 });
 
+type FailedKeeper = {
+  unloadOnStop?: boolean;
+  retainAfterReset?: boolean;
+  afterStop?: {
+    boot?: string;
+    cgroup?: string;
+    props?: Record<string, string>;
+  };
+};
+
 async function terminalBridgeFixture(
   nativeProof?: (
     program: string,
     keeper: { cgroup: string; invocationId: string },
   ) => ReturnType<RemoteRunner>,
+  failedKeeper?: FailedKeeper,
 ) {
   const paths = backupV2BridgeRuntimePaths(gate),
     records = new Map<string, unknown>();
@@ -462,8 +473,10 @@ async function terminalBridgeFixture(
     },
   };
   records.set(paths.status, terminalStatus);
+  const managerEvents: string[] = [];
   let stopped = false,
     stops = 0,
+    resets = 0,
     cgroup = "ABSENT\n",
     proofCode = 0,
     keeperRunning = false,
@@ -474,11 +487,17 @@ async function terminalBridgeFixture(
       command = args[2];
       args = args.slice(3);
     }
+    const unloaded = stopped &&
+      (!failedKeeper || failedKeeper.unloadOnStop ||
+        resets > 0 && !failedKeeper.retainAfterReset);
+    const afterStop = stopped && !unloaded
+      ? failedKeeper?.afterStop
+      : undefined;
     let stdout = "";
     if (command === "/usr/bin/id") stdout = "1000\n";
     else if (command === "/usr/bin/cat") {
       assert(args[0] === "/proc/sys/kernel/random/boot_id");
-      stdout = ID + "\n";
+      stdout = (afterStop?.boot ?? ID) + "\n";
     } else if (command === "/bin/sh") {
       const stopping = args[1].includes("systemctl --user stop");
       if (nativeProof && args[1].includes("cgroup.procs")) {
@@ -493,24 +512,57 @@ async function terminalBridgeFixture(
         assert(args[1].includes(keeper.invocationId));
         assert(args[1].includes(paths.unitName));
         assert(args[1].includes("cgroup.procs"));
-        assert(args[1].includes("SubState=exited"));
+        assert(args[1].includes(
+          failedKeeper ? "SubState=failed" : "SubState=exited",
+        ));
+        managerEvents.push("stop");
         stopped = true;
         stops++;
+      } else if (args[1].includes("systemctl --user reset-failed")) {
+        assert(failedKeeper && stopped && !unloaded);
+        for (
+          const exact of [
+            "ActiveState=failed",
+            "SubState=failed",
+            "Result=exit-code",
+            "MainPID=0",
+            "ControlPID=0",
+            "InvocationID=" + keeper.invocationId,
+            "ControlGroup=" + keeper.cgroup,
+            "/proc/sys/kernel/random/boot_id",
+            ID,
+            "cgroup.events",
+            "systemctl --user reset-failed " + shellQuote(paths.unitName),
+          ]
+        ) assert(args[1].includes(exact));
+        managerEvents.push("reset-failed");
+        resets++;
       } else if (args[1].includes("cgroup.procs")) {
         assert(args[1].includes("--homedir"));
         assert(args[1].includes("/usr/bin/gpg-agent"));
         return Promise.resolve({ code: proofCode, stdout: "", stderr: "" });
-      } else stdout = stopped ? "ABSENT\n" : cgroup;
+      } else stdout = unloaded ? "ABSENT\n" : afterStop?.cgroup ?? cgroup;
     } else if (command === "/usr/bin/systemctl") {
-      stdout = `LoadState=${stopped ? "not-found" : "loaded"}\nActiveState=${
-        stopped ? "inactive" : "active"
-      }\nSubState=${
-        stopped ? "dead" : keeperRunning ? "running" : "exited"
-      }\nResult=success\nMainPID=${
-        !stopped && keeperRunning ? keeper.mainPid : 0
-      }\nControlPID=0\nInvocationID=${
-        stopped ? "" : keeper.invocationId
-      }\nControlGroup=\n`;
+      const props = {
+        LoadState: unloaded ? "not-found" : "loaded",
+        ActiveState: unloaded ? "inactive" : failedKeeper ? "failed" : "active",
+        SubState: unloaded
+          ? "dead"
+          : failedKeeper
+          ? "failed"
+          : keeperRunning
+          ? "running"
+          : "exited",
+        Result: unloaded || !failedKeeper ? "success" : "exit-code",
+        MainPID: !unloaded && keeperRunning ? String(keeper.mainPid) : "0",
+        ControlPID: "0",
+        InvocationID: unloaded ? "" : keeper.invocationId,
+        ControlGroup: "",
+        ...afterStop?.props,
+      };
+      managerEvents.push(`show:${props.ActiveState}/${props.SubState}`);
+      stdout = Object.entries(props).map(([key, value]) => `${key}=${value}\n`)
+        .join("");
     } else throw Error("Unexpected native boundary");
     return Promise.resolve({ code: 0, stdout, stderr: "" });
   };
@@ -537,6 +589,7 @@ async function terminalBridgeFixture(
     paths,
     records,
     stops: () => stops,
+    managerEvents,
     setRunning: (value: boolean) => {
       keeperRunning = value;
     },
@@ -575,14 +628,21 @@ Deno.test("real bridge close stops only proved retained invocation and is idempo
   equal(f.stops(), 1);
 });
 
-Deno.test("terminal verifier failure closes only a proved settled cancelled bridge", async () => {
-  const f = await terminalBridgeFixture();
+async function cancelledBridgeFixture(failedKeeper: FailedKeeper = {}) {
+  const f = await terminalBridgeFixture(undefined, failedKeeper);
   f.setRemote(
     observation(true, status(false))
       .replace("Result=success", "Result=timeout")
       .replace("ActiveState=active", "ActiveState=failed")
-      .replace("SubState=exited", "SubState=failed"),
+      .replace("SubState=exited", "SubState=failed")
+      .replace("__RESULT__\n" + "e".repeat(64), "__RESULT__\nMISSING"),
   );
+  f.setCancelled(0);
+  return f;
+}
+
+Deno.test("cancelled failed Pi keeper is reset only after exact stop and a fresh manager check", async () => {
+  const f = await cancelledBridgeFixture();
   f.setCancelled(1);
   equal(await f.runtime.close(gate, "cancel"), {
     state: "CANCELLATION_BLOCKED",
@@ -590,12 +650,72 @@ Deno.test("terminal verifier failure closes only a proved settled cancelled brid
   });
   equal(f.stops(), 0);
   f.setCancelled(0);
+  f.managerEvents.length = 0;
   equal(await f.runtime.close(gate, "cancel"), "CLOSED");
   assert(
     f.records.has(f.paths.settlementIntent) && f.records.has(f.paths.settled),
   );
+  equal(f.managerEvents, [
+    "show:failed/failed",
+    "stop",
+    "show:failed/failed",
+    "reset-failed",
+    "show:inactive/dead",
+  ]);
   equal(await f.runtime.close(gate, "cancel"), "CLOSED");
-  equal(f.stops(), 1);
+  equal(f.managerEvents.slice(5), ["show:inactive/dead"]);
+});
+
+Deno.test("cancelled failed Pi keeper already removed by stop needs no reset", async () => {
+  const f = await cancelledBridgeFixture({ unloadOnStop: true });
+  equal(await f.runtime.close(gate, "cancel"), "CLOSED");
+  equal(f.managerEvents, [
+    "show:failed/failed",
+    "stop",
+    "show:inactive/dead",
+  ]);
+});
+
+Deno.test("cancelled failed Pi keeper refuses changed or occupied post-stop custody", async () => {
+  const mismatches: NonNullable<FailedKeeper["afterStop"]>[] = [
+    { boot: GATE },
+    { cgroup: "populated 1\n" },
+    { props: { InvocationID: "e".repeat(32) } },
+    { props: { ControlGroup: "/user.slice/unrelated.service" } },
+    { props: { ActiveState: "active", SubState: "exited" } },
+    { props: { MainPID: "777" } },
+    { props: { ControlPID: "123" } },
+    { props: { Result: "timeout" } },
+    {
+      props: {
+        LoadState: "not-found",
+        ActiveState: "inactive",
+        SubState: "dead",
+        InvocationID: "",
+        ControlGroup: "/user.slice/unrelated.service",
+      },
+    },
+  ];
+  for (const afterStop of mismatches) {
+    const f = await cancelledBridgeFixture({ afterStop });
+    equal(await f.runtime.close(gate, "cancel"), {
+      state: "CANCELLATION_BLOCKED",
+      reason: "BRIDGE_EXACT_STOP_UNPROVED",
+    });
+    equal(f.stops(), 1);
+    assert(!f.managerEvents.includes("reset-failed"));
+    assert(!f.records.has(f.paths.settled));
+  }
+});
+
+Deno.test("cancelled failed Pi keeper remains fenced when reset leaves it failed", async () => {
+  const f = await cancelledBridgeFixture({ retainAfterReset: true });
+  equal(await f.runtime.close(gate, "cancel"), {
+    state: "CANCELLATION_BLOCKED",
+    reason: "BRIDGE_EXACT_STOP_UNPROVED",
+  });
+  assert(!f.records.has(f.paths.settled));
+  equal(f.managerEvents.slice(-2), ["reset-failed", "show:failed/failed"]);
 });
 
 Deno.test("bridge readiness observes a clean exit before status publication without reading a vanishing keeper PID", async () => {

@@ -35,6 +35,7 @@ import {
   weekWindow,
   withinCatchUp,
 } from "./backblaze-file-backup.ts";
+import { ONLINE_RETRY_POLICY } from "./online-backup-contract.ts";
 import {
   assertBackupV2StatusTransition,
   type BackupRuntimeCatalogEntry,
@@ -123,6 +124,7 @@ import {
   BackblazeReportError,
   backblazeReportExplanation,
   type BackblazeReportReason,
+  type BackblazeRetryReport,
   reasonForBackblazeError,
   withBackblazeReportReason,
 } from "./backup-v2-report-reasons.ts";
@@ -271,6 +273,7 @@ export interface BackupV2ControllerCapabilities {
   persist(state: BackupV2ControllerState): Promise<void>;
   /** Snapshot predecessor/controller state before any replacement request. */
   archive(value: ControllerState | BackupV2ControllerState): Promise<void>;
+  predecessor(sha256: string): Promise<unknown>;
   gate: {
     read(): Promise<unknown | null>;
     replace(
@@ -771,6 +774,124 @@ function logCancellationBlocked(
   );
 }
 
+type CaptureBackoff = {
+  periodKey: string;
+  attempts: number;
+  failedAt: number;
+  periodEnd: number;
+  nextAttempt: number;
+  burstDeadline: number;
+};
+
+/** Replacement requests already bind an atomic archive of the prior state.
+ * Read only the failed captures in this week, plus the boundary predecessor. */
+async function failedCaptureBackoff(
+  job: BackupV2ControllerJob,
+  deps: Pick<BackupV2ControllerCapabilities, "predecessor">,
+): Promise<CaptureBackoff> {
+  const request = job.settings.envelope.request;
+  const window = weekWindow(new Date(request.requestedAtUtc));
+  const start = Date.parse(window.startAtUtc),
+    end = Date.parse(window.endAtUtc);
+  if (window.periodKey !== request.periodKey) fail();
+  const attempts: { requestedAt: number; failedAt: number }[] = [];
+  const ids = new Set<string>();
+  let current = job, followingRequest = Infinity;
+  // At most six attempts per burst, separated by at least one day of
+  // cooldown. Leave room for exact same-capture operator settlement links.
+  for (let links = 0;; links++) {
+    const { request, requestSha256 } = current.settings.envelope;
+    const requestedAt = Date.parse(request.requestedAtUtc);
+    const failedAt = Date.parse(current.updatedAtUtc);
+    if (
+      links >= 64 || current.phase !== "FAILED" || requestedAt < start ||
+      requestedAt >= end || failedAt < requestedAt ||
+      failedAt > followingRequest
+    ) fail();
+    if (!ids.has(request.jobId)) {
+      attempts.push({ requestedAt, failedAt });
+      ids.add(request.jobId);
+    }
+    const pointer = current.predecessor;
+    if (pointer.format === "backup-v1") break;
+    const saved = await deps.predecessor(pointer.sha256);
+    if (
+      saved === undefined ||
+      backupV2ArtifactSha256(backupV2ArtifactBytes(saved)) !== pointer.sha256
+    ) fail();
+    const previous = validateBackupV2ControllerState(saved);
+    const prior = previous.job;
+    if (
+      (prior?.settings.envelope.request.jobId ??
+        previous.legacy.job?.envelope.request.jobId ?? null) !== pointer.jobId
+    ) fail();
+    if (!prior) break;
+    const priorRequest = prior.settings.envelope.request;
+    if (
+      !["FAILED", "COMPLETE"].includes(prior.phase) ||
+      Date.parse(prior.updatedAtUtc) >
+        (priorRequest.jobId === request.jobId ? failedAt : requestedAt)
+    ) fail();
+    if (priorRequest.periodKey < window.periodKey) break;
+    if (priorRequest.periodKey !== window.periodKey) fail();
+    if (priorRequest.jobId === request.jobId) {
+      // A historical verifier-only resume archives the same capture. Follow
+      // the link without charging for another filesystem capture.
+      if (
+        prior.phase !== "FAILED" ||
+        prior.settings.envelope.requestSha256 !== requestSha256
+      ) fail();
+      followingRequest = failedAt;
+    } else {
+      if (ids.has(priorRequest.jobId)) fail();
+      followingRequest = requestedAt;
+    }
+    current = prior;
+  }
+
+  const policy = ONLINE_RETRY_POLICY;
+  let burstAttempts = 0, burstDeadline = 0, next = 0;
+  for (const [index, attempt] of attempts.reverse().entries()) {
+    const postBurst = next < burstDeadline
+      ? burstDeadline + policy.cooldownMs
+      : next;
+    if (index === 0 || index > 1 && attempt.requestedAt >= postBurst) {
+      burstAttempts = 0;
+      burstDeadline = attempt.failedAt + policy.burstDeadlineMs;
+    }
+    burstAttempts++;
+    // The first proved failure of a weekly period gets one immediate retry.
+    if (index === 0) next = attempt.failedAt;
+    else {
+      const delay = Math.min(
+        policy.initialDelayMs * 2 ** (burstAttempts - 1),
+        policy.maximumDelayMs,
+      );
+      const exhausted = burstAttempts >= policy.maximumAttempts ||
+        attempt.failedAt + delay >= burstDeadline;
+      next = attempt.failedAt + (exhausted ? policy.cooldownMs : delay);
+    }
+  }
+  return {
+    periodKey: window.periodKey,
+    attempts: attempts.length,
+    failedAt: Date.parse(job.updatedAtUtc),
+    periodEnd: end,
+    nextAttempt: next,
+    burstDeadline,
+  };
+}
+
+function nextCaptureAttemptAt(backoff: CaptureBackoff, now: number): number {
+  const { attempts, nextAttempt, burstDeadline, periodEnd, failedAt } = backoff;
+  // A missed burst deadline cools down from the deadline itself.
+  const next =
+    attempts > 1 && nextAttempt < burstDeadline && now >= burstDeadline
+      ? burstDeadline + ONLINE_RETRY_POLICY.cooldownMs
+      : nextAttempt;
+  return Math.max(failedAt, Math.min(next, periodEnd));
+}
+
 export function normalizeBackupV2ControllerState(
   input: ControllerState | BackupV2ControllerState,
 ): BackupV2ControllerState {
@@ -819,10 +940,11 @@ export async function stepBackupV2Controller(
     await deps.persist(checked);
     return checked;
   };
-  let retryFailed = false;
+  let retryFailed: CaptureBackoff | undefined;
   if (state.job?.phase === "FAILED") {
-    const gate = failureGate(state.job),
-      status = failureStatus(state.job),
+    const job = state.job,
+      gate = failureGate(job),
+      status = failureStatus(job),
       due = withinCatchUp(now) && !backupV2PeriodSatisfied(state, now);
     const live = await deps.gate.read();
     if (live !== null) same(validateBackupV2Gate(live), gate);
@@ -837,9 +959,19 @@ export async function stepBackupV2Controller(
         await deps.gate.replace(gate, null);
         return state;
       }
-      retryFailed = !recoverFailure;
-      if (!retryFailed || due) {
+      if (recoverFailure) {
         await deps.failure.retire(gate);
+        return state;
+      }
+      if (due) {
+        const backoff = await withBackblazeReportReason(
+          "B2_CONTROLLER_STATE_UNREADABLE",
+          () => failedCaptureBackoff(job, deps),
+        );
+        const checkedAt = deps.now().getTime();
+        if (nextCaptureAttemptAt(backoff, checkedAt) > checkedAt) return state;
+        await deps.failure.retire(gate);
+        retryFailed = backoff;
       }
     }
     if (!retryFailed) return state;
@@ -861,12 +993,28 @@ export async function stepBackupV2Controller(
       () => deps.admit(state.legacy, true),
     );
     await deps.archive(input);
+    const admissionTime = deps.now();
+    const admissionMs = admissionTime.getTime();
+    if (
+      retryFailed &&
+        nextCaptureAttemptAt(retryFailed, admissionMs) > admissionMs ||
+      backupV2PeriodSatisfied(state, admissionTime)
+    ) return state;
+    const window = weekWindow(admissionTime);
     const settings = validateBackupV2WorkerSettings(
-      await deps.create(weekWindow(now).periodKey),
+      await deps.create(window.periodKey),
     );
-    if (settings.envelope.request.periodKey !== weekWindow(now).periodKey) {
+    if (settings.envelope.request.periodKey !== window.periodKey) {
       fail();
     }
+    // A request being prepared during rollover has no launch intent yet.
+    const requestedAt = Date.parse(settings.envelope.request.requestedAtUtc);
+    if (
+      requestedAt >= Date.parse(window.endAtUtc) ||
+      requestedAt < Date.parse(window.startAtUtc) ||
+      retryFailed &&
+        nextCaptureAttemptAt(retryFailed, requestedAt) > requestedAt
+    ) return state;
     if (state.job) {
       const previous = state.job.settings,
         oldGates = [previous.workerGate.gateId, previous.verifierGate.gateId];
@@ -939,7 +1087,8 @@ export async function stepBackupV2Controller(
   }
   if (
     job.phase === "WORKER_SETTLED" || job.phase === "VERIFY_SETTLED" ||
-    kind === "verify" && job.phase === "CANCELLATION_BLOCKED" && job.verified
+    job.phase === "CANCELLATION_BLOCKED" &&
+      (kind === "worker" ? job.workerResult : job.verified)
   ) {
     const terminal = kind === "worker" ? job.workerStatus : job.verifierStatus,
       output = kind === "worker" ? job.workerResult : job.verified;
@@ -1171,6 +1320,7 @@ export async function stepBackupV2Controller(
     await deps.archive(input);
     delete job.cancellationBlockedReason;
     job.phase = "FAILED";
+    job.updatedAtUtc = deps.now().toISOString();
     const failed = await save();
     await deps.gate.replace(gate, null);
     return failed;
@@ -2074,6 +2224,14 @@ export function realBackupV2ControllerCapabilities(
             saved.artifacts.resultSha256 ||
           current.nativeCustodySha256 !== saved.artifacts.nativeCustodySha256
         ) fail();
+        if (gate.kind === "worker") {
+          const status = validateBackupV2Status(current.status, gate);
+          if (
+            status.phase !== "CLOUD_COMPLETE" ||
+            status.resultSha256 !== saved.artifacts.resultSha256
+          ) fail();
+          same(status, validateBackupV2Status(saved.proof.status, gate));
+        }
       }
       if (saved.failure) {
         if (
@@ -2116,11 +2274,10 @@ export function realBackupV2ControllerCapabilities(
     persist: (state) => deps.private.write(CONTROLLER_STATE_PATH, state),
     archive: (state) =>
       deps.private.write(
-        `${PIP_JOB_EVIDENCE_PATH}/predecessor-${
-          backupV2ArtifactSha256(backupV2ArtifactBytes(state))
-        }.json`,
+        predecessorPath(backupV2ArtifactSha256(backupV2ArtifactBytes(state))),
         state,
       ),
+    predecessor: (sha256) => deps.private.read(predecessorPath(sha256)),
     gate: {
       read: async () => await deps.private.read(GATE_PATH) ?? null,
       async replace(expected, next) {
@@ -2737,6 +2894,8 @@ const digest = (value: unknown) =>
 const withoutKey = (
   { B2Settings: _key, ...settings }: BackupV2WorkerSettings,
 ): MaintenanceSettings => settings;
+const predecessorPath = (sha256: string) =>
+  `${PIP_JOB_EVIDENCE_PATH}/predecessor-${sha256}.json`;
 const proofPath = (gate: BackupV2Gate) =>
   `${PIP_JOB_EVIDENCE_PATH}/${gate.envelope.request.jobId}/v2-${gate.gateId}-${gate.custody?.invocationId}-cleared.json`;
 
@@ -2996,6 +3155,7 @@ async function discoverRetentionCustody(
     observed.gates.length > 256
   ) fail();
   const jobs = new Map<string, BackupV2RetentionJob>();
+  const settledGates = new Map<string, BackupV2Gate>();
   for (const raw of observed.gates) {
     const gate = validateBackupV2Gate(raw),
       capture = gate.envelope.request.captureId;
@@ -3018,16 +3178,28 @@ async function discoverRetentionCustody(
       isDeepStrictEqual(saved.proof.identity, gate.custody) &&
       (saved.cancellation === true ||
         backupV2ProcessesSettled(gate, saved.proof));
+    if (settled) settledGates.set(gate.gateId, gate);
     jobs.set(capture, {
       captureId: capture,
       custody: settled ? "SETTLED_UNACCEPTED" : "PROTECTED",
     });
   }
-  // A current failure can still be retried. A completed current job must
-  // either have proved terminal custody in the census or remain protected.
+  // A fresh retry uses other capture IDs. The exact failed capture becomes
+  // eligible only if all of its activated gates appear as settled here.
   if (state.job) {
-    const captureId = state.job.settings.envelope.request.captureId;
-    if (state.job.phase !== "COMPLETE" || !jobs.has(captureId)) {
+    const job = state.job, captureId = job.settings.envelope.request.captureId;
+    const exact = (gate: BackupV2Gate) => {
+      const observed = settledGates.get(gate.gateId);
+      return observed && isDeepStrictEqual(
+        { ...observed, updatedAtUtc: gate.updatedAtUtc },
+        gate,
+      );
+    };
+    const settledFailure = job.phase === "FAILED" &&
+      exact(job.workerGate) &&
+      (job.activeKind === "worker" || exact(job.verifierGate)) &&
+      jobs.get(captureId)?.custody === "SETTLED_UNACCEPTED";
+    if (!settledFailure && (job.phase !== "COMPLETE" || !jobs.has(captureId))) {
       jobs.set(captureId, { captureId, custody: "PROTECTED" });
     }
   }
@@ -3660,10 +3832,23 @@ export async function runBackupV2RetentionCycle(
   if (!control || !backupV2RetentionNeedsReconcile(control)) {
     if (live !== null) return null;
     if (!planOnly && control?.phase !== "PLAN_BLOCKED") {
-      if (control?.anchor === anchor) {
+      const priorPlanAt = Date.parse(
+        control?.input.snapshot.plannedAtUtc ?? "",
+      );
+      // An empty plan can become actionable when a settled upload ages out.
+      // Reuse a completed same-job plan until the grace interval advances.
+      const graceElapsed = state.job?.phase === "FAILED" &&
+        deps.now().getTime() - priorPlanAt >=
+          options.policy.orphanGraceHours * 3_600_000;
+      if (control?.anchor === anchor && !graceElapsed) {
         return retentionReport(control, deps, true);
       }
       if (!state.catalog.length) return null;
+    }
+    if (state.job?.phase === "FAILED") {
+      const gate = failureGate(state.job), status = failureStatus(state.job);
+      if (!status || !await caps.failure.proved(gate, status)) return null;
+      if (mode === "scheduled") await caps.failure.retire(gate);
     }
     preflightCredential = await configuredRetentionKey(deps);
     await deps.verifyRetentionCredential?.(preflightCredential);
@@ -3992,6 +4177,7 @@ export async function runBackupV2ControllerCycle(
   deps: PiDeps,
   bridge: BackupV2ControllerCapabilities["bridge"],
   mode: BackblazeMaintenanceMode = "scheduled",
+  caps = realBackupV2ControllerCapabilities(deps, bridge),
 ): Promise<BackblazeRunReport> {
   let { value, state } = await withBackblazeReportReason(
     "B2_CONTROLLER_STATE_UNREADABLE",
@@ -4003,7 +4189,6 @@ export async function runBackupV2ControllerCycle(
       return { value, state: normalizeBackupV2ControllerState(value) };
     },
   );
-  const caps = realBackupV2ControllerCapabilities(deps, bridge);
   const deadline = performance.now() + 240_000;
   const observations: BackblazeMaintenanceReports = {};
   const record = (
@@ -4043,6 +4228,23 @@ export async function runBackupV2ControllerCycle(
     );
     const backup = backupV2ControllerReport(state, now, damaged);
     const maintenance = { ...reports, ...observations };
+    let captureRetry: BackblazeRetryReport | undefined;
+    try {
+      if (
+        state.job?.phase === "FAILED" && !backupV2PeriodSatisfied(state, now)
+      ) {
+        const backoff = await failedCaptureBackoff(state.job, caps);
+        captureRetry = {
+          periodKey: backoff.periodKey,
+          attempts: backoff.attempts,
+          nextAttemptAtUtc: new Date(
+            nextCaptureAttemptAt(backoff, now.getTime()),
+          ).toISOString(),
+        };
+      }
+    } catch {
+      failed ??= "B2_CONTROLLER_STATE_UNREADABLE";
+    }
     if (
       !failed && backup.healthy &&
       (!state.job || state.job.phase === "COMPLETE")
@@ -4065,6 +4267,7 @@ export async function runBackupV2ControllerCycle(
           ...backblazeReportExplanation(failed),
         }
         : {}),
+      ...(captureRetry ? { captureRetry } : {}),
       ...(Object.keys(maintenance).length ? { maintenance } : {}),
     };
     try {
@@ -4204,7 +4407,6 @@ export async function runBackupV2ControllerCycle(
 
   // A terminal plan-only or refused transaction cannot keep a due capture
   // behind maintenance. Schedule the backup before creating a new plan.
-  const phaseAtDispatch = state.job?.phase;
   try {
     do {
       const previousPhase = value.schemaVersion === 2
@@ -4230,9 +4432,6 @@ export async function runBackupV2ControllerCycle(
     return await publishBackup(
       reasonForBackblazeError(error, "B2_BACKUP_STEP_FAILED"),
     );
-  }
-  if (state.job?.phase === "FAILED" && phaseAtDispatch !== "FAILED") {
-    return await publishBackup();
   }
   if (!observations.retention) await retention("scheduled", prune);
   return await publishBackup();
