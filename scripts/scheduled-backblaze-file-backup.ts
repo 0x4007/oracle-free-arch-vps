@@ -64,6 +64,7 @@ export async function runScheduledBackblaze(
           ? backupRetentionAlert(catalog, "backblaze-catalog-verification")
           : undefined);
     },
+    (report) => report.reason,
   );
 }
 

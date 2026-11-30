@@ -1,6 +1,9 @@
 /** Operator diagnostics use fixed codes and text. Provider messages and
  * exception strings may contain credentials or private object identifiers. */
 import { B2CredentialError } from "./backblaze-storage.ts";
+import { BackblazeOracleCycleIncompleteError } from "./backblaze-controller-contract.ts";
+import { failedBackupSourceService } from "./online-backup-contract.ts";
+import { ScheduledClaimCustodyError } from "./scheduled-claim-custody.ts";
 
 const messages = {
   B2_BACKUP_ACCEPTANCE_UNKNOWN:
@@ -19,10 +22,14 @@ const messages = {
     "No accepted backup is available for the current window. Check the scheduled controller.",
   B2_BACKUP_OVERDEADLINE:
     "The backup exceeded its immutable request deadline. Reconcile its exact source custody.",
+  B2_BACKUP_ORACLE_CYCLE_INCOMPLETE:
+    "The scheduled Oracle cycle must complete before a Backblaze backup can start.",
   B2_BACKUP_PENDING:
     "The backup awaits a controller transition or independent acceptance. Reconcile the same job.",
   B2_BACKUP_PROGRESS_UNKNOWN:
     "Useful work could not be proved for the current source invocation. Inspect the source progress report.",
+  B2_BACKUP_SOURCE_CUSTODY_UNPROVED:
+    "The controller could not prove the VPS backup source lock or prior job custody was clear.",
   B2_BACKUP_SOURCE_MISMATCH:
     "The source status does not bind the exact job and invocation. Inspect the source and controller records.",
   B2_BACKUP_SOURCE_STALE:
@@ -122,6 +129,60 @@ const messages = {
     "A candidate's exact identity or upload age no longer matches the approved plan. Review a fresh read-only inventory.",
   NO_ACCEPTED_GENERATION:
     "No accepted recovery point can be retained. Establish and verify an accepted backup before enabling deletion.",
+  ORACLE_GROUP_CUSTODY_UNPROVED:
+    "The Oracle group backup create outcome is ambiguous. Reconcile the exact operation before retrying.",
+  ORACLE_RETRY_CAUSE_UNCLASSIFIED:
+    "The Oracle cycle requires reconciliation. Inspect the failed cycle and its originating journal entry.",
+  ORACLE_RETRY_B2_SOURCE_UNPROVED:
+    "The VPS did not prove the Backblaze source lock is free and its backup processes are idle.",
+  ORACLE_RETRY_CLAIM_BINDING_UNPROVED:
+    "The failed Oracle cycle does not bind the exact settled weekly claim and attempt timestamps.",
+  ORACLE_RETRY_CUSTODY_UNPROVED:
+    "The failed Oracle attempt's read-only custody check did not complete.",
+  ORACLE_RETRY_EFFECTS_RECORDED:
+    "The Oracle attempt already records backup or guest operation evidence. Its journal stays blocked.",
+  ORACLE_RETRY_GROUP_PRESENT:
+    "OCI reported a group backup with the failed attempt's exact capture name. The existing journal stays blocked.",
+  ORACLE_RETRY_GROUP_UNSETTLED:
+    "OCI reported an unexpected, unmatched or unsettled source volume-group backup.",
+  ORACLE_RETRY_INVENTORY_UNPROVED:
+    "A fresh read of the Oracle backup inventory did not complete.",
+  ORACLE_RETRY_MEMBER_UNPROVED:
+    "OCI reported an unexpected or unsettled backup of an approved source volume.",
+  ORACLE_RETRY_OWNER_UNPROVED:
+    "The controller could not prove the owner of the failed Oracle claim had exited.",
+  ORACLE_RETRY_OCI_SOURCE_UNPROVED:
+    "OCI did not prove the approved source is running with both volumes attached to its backup group.",
+  ORACLE_RETRY_PAIR_UNPROVED:
+    "OCI did not prove both members of the previous accepted Oracle backup pair.",
+  ORACLE_RETRY_POLICY_BINDING_UNPROVED:
+    "The failed Oracle journal and current standing approval do not bind the same source and volume group.",
+  ORACLE_RETRY_RECORD_UNPROVED:
+    "The controller could not archive or persist the exact Oracle retry state.",
+  ORACLE_RETRY_SCHEDULE_UNPROVED:
+    "The weekly approval changed or could not be proved during Oracle retry reconciliation.",
+  ORACLE_SOURCE_CADDY_UNPROVED:
+    "The required VPS system unit caddy.service was inactive or lacked a bound invocation.",
+  ORACLE_SOURCE_CONTINUITY_CHANGED:
+    "The VPS boot or a required service invocation changed before Oracle backup acceptance.",
+  ORACLE_SOURCE_DOCKER_UNPROVED:
+    "The required VPS system unit docker.service was inactive or lacked a bound invocation.",
+  ORACLE_SOURCE_OBSERVATION_UNPROVED:
+    "The controller could not prove current VPS boot and required service continuity.",
+  ORACLE_SOURCE_PREFLIGHT_UNPROVED:
+    "The Oracle source, volume group, free eligibility or writer preflight failed.",
+  ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED:
+    "The required VPS user unit codex-remote-daemon.service was inactive or lacked a bound invocation.",
+  ORACLE_SOURCE_SHADOWSOCKSR_UNPROVED:
+    "The required VPS system unit shadowsocksr.service was inactive or lacked a bound invocation.",
+  ORACLE_SOURCE_SYSTEM_TAILSCALE_UNPROVED:
+    "The required VPS system unit tailscaled.service was inactive or lacked a bound invocation.",
+  ORACLE_SOURCE_USER_TAILSCALE_UNPROVED:
+    "The required VPS user unit tailscaled.service was inactive or lacked a bound invocation.",
+  ORACLE_SOURCE_VNC_UNPROVED:
+    "The required VPS user unit vncserver.service was inactive or lacked a bound invocation.",
+  ORACLE_WRITER_CUSTODY_UNPROVED:
+    "Another backup or infrastructure writer was active or could not be proved idle.",
   PLAN_CHANGED:
     "The exact plan no longer matches the approved inventory or catalog. Review a fresh read-only plan before retrying.",
   TRANSPORT_UNCERTAIN:
@@ -220,13 +281,56 @@ export interface BackblazeReportReasonFields {
   reportWriteError?: "B2_REPORT_WRITE_FAILED";
 }
 
+const oracleFailures = new Map<string, BackblazeReportReason>([
+  [
+    "Source, group, eligibility or writer preflight failed",
+    "ORACLE_SOURCE_PREFLIGHT_UNPROVED",
+  ],
+  [
+    "Another backup or infrastructure writer is active",
+    "ORACLE_WRITER_CUSTODY_UNPROVED",
+  ],
+  [
+    "Ambiguous group backup creation; do not retry creation",
+    "ORACLE_GROUP_CUSTODY_UNPROVED",
+  ],
+  [
+    "Backblaze source custody is unproved before Oracle retry",
+    "ORACLE_RETRY_B2_SOURCE_UNPROVED",
+  ],
+  [
+    "Required Oracle retry source custody proof is unavailable",
+    "ORACLE_RETRY_B2_SOURCE_UNPROVED",
+  ],
+  [
+    "Unbound OCI group present before Oracle retry create",
+    "ORACLE_RETRY_GROUP_PRESENT",
+  ],
+  ...["during capture", "after capture", "during acceptance"].map((phase) =>
+    [
+      `Source boot or service invocation changed ${phase}`,
+      "ORACLE_SOURCE_CONTINUITY_CHANGED",
+    ] as const
+  ),
+]);
+
+export function oracleFailureReportReason(failure: unknown) {
+  if (typeof failure !== "string") return undefined;
+  return failedBackupSourceService(failure)?.reason ??
+    oracleFailures.get(failure);
+}
+
+export function knownBackupReportReason(reason: unknown) {
+  return typeof reason === "string" && Object.hasOwn(messages, reason)
+    ? reason as BackblazeReportReason
+    : undefined;
+}
+
 export function backblazeReportReason(
   reason: unknown,
   fallback: BackblazeReportReason,
 ): BackblazeReportReason {
-  return typeof reason === "string" && Object.hasOwn(messages, reason)
-    ? reason as BackblazeReportReason
-    : fallback;
+  return knownBackupReportReason(reason) ?? fallback;
 }
 
 export function backblazeReportExplanation(reason: BackblazeReportReason) {
@@ -234,19 +338,44 @@ export function backblazeReportExplanation(reason: BackblazeReportReason) {
 }
 
 export class BackblazeReportError extends Error {
-  constructor(public readonly reason: BackblazeReportReason) {
-    super(messages[reason]);
+  constructor(
+    public readonly reason: BackblazeReportReason,
+    message: string = messages[reason],
+  ) {
+    super(message);
   }
+}
+
+export interface OracleRetryAlertBinding {
+  suffix: string;
+  updatedAtUtc: string;
+}
+
+export class ScheduledOracleRetryError extends BackblazeReportError {
+  constructor(
+    reason: BackblazeReportReason,
+    readonly binding: OracleRetryAlertBinding,
+  ) {
+    super(reason, "BACKUP_RETRY_BLOCKED");
+  }
+}
+
+export function backupReportErrorReason(error: unknown) {
+  if (error instanceof BackblazeOracleCycleIncompleteError) {
+    return "B2_BACKUP_ORACLE_CYCLE_INCOMPLETE";
+  }
+  if (error instanceof ScheduledClaimCustodyError) return error.status;
+  return error instanceof BackblazeReportError ||
+      error instanceof B2CredentialError
+    ? knownBackupReportReason(error.reason)
+    : undefined;
 }
 
 export function reasonForBackblazeError(
   error: unknown,
   fallback: BackblazeReportReason,
 ): BackblazeReportReason {
-  return error instanceof BackblazeReportError ||
-      error instanceof B2CredentialError
-    ? backblazeReportReason(error.reason, fallback)
-    : fallback;
+  return backupReportErrorReason(error) ?? fallback;
 }
 
 export async function withBackblazeReportReason<T>(

@@ -1,6 +1,8 @@
 import {
+  BACKUP_SOURCE_SERVICES,
   RetryableObservationError,
   type SourceContinuityEvidence,
+  SourceServiceContinuityError,
 } from "./online-backup-contract.ts";
 import { type CommandRunner, defaultRunner } from "./oci.ts";
 
@@ -126,40 +128,20 @@ export function backupGuestControl(
         throw new Error("Invalid source boot ID");
       }
       const serviceInvocations: Record<string, string> = {};
-      for (
-        const [scope, units] of [
-          ["system", [
-            "docker.service",
-            "caddy.service",
-            "shadowsocksr.service",
-            "tailscaled.service",
-          ]],
-          ["user", [
-            "vncserver.service",
-            "tailscaled.service",
-            "codex-remote-daemon.service",
-          ]],
-        ] as const
-      ) {
-        for (const unit of units) {
-          const output = await remote(
-            "systemctl " + (scope === "user" ? "--user " : "") +
-              "show -p ActiveState -p InvocationID " + shellQuote(unit),
-          );
-          const values = Object.fromEntries(
-            output.split("\n").map((line) => line.split("=")),
-          );
-          if (
-            values.ActiveState !== "active" ||
-            !/^[a-f0-9]{32}$/.test(values.InvocationID ?? "")
-          ) {
-            throw new Error(
-              "Source service is not active with a bound invocation: " + scope +
-                ":" + unit,
-            );
-          }
-          serviceInvocations[scope + ":" + unit] = values.InvocationID;
-        }
+      for (const service of BACKUP_SOURCE_SERVICES) {
+        const { scope, unit } = service;
+        const output = await remote(
+          "systemctl " + (scope === "user" ? "--user " : "") +
+            "show -p ActiveState -p InvocationID " + shellQuote(unit),
+        );
+        const values = Object.fromEntries(
+          output.split("\n").map((line) => line.split("=")),
+        );
+        if (
+          values.ActiveState !== "active" ||
+          !/^[a-f0-9]{32}$/.test(values.InvocationID ?? "")
+        ) throw new SourceServiceContinuityError(service);
+        serviceInvocations[scope + ":" + unit] = values.InvocationID;
       }
       return {
         bootId,

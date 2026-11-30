@@ -1,5 +1,13 @@
 /** Pi systemd entry point. Alerting stays outside the immutable B2 closure. */
-import { notifyBackupAlerts, runWithBackupAlert } from "./backup-mac-alert.ts";
+import {
+  backupAlertReason,
+  notifyBackupAlerts,
+  runWithBackupAlert,
+} from "./backup-mac-alert.ts";
+import {
+  backupReportErrorReason,
+  oracleFailureReportReason,
+} from "./backup-v2-report-reasons.ts";
 import { runScheduledBackup } from "./backup-scheduled.ts";
 import { redactOcid } from "./oci.ts";
 
@@ -19,9 +27,15 @@ if (import.meta.main) {
   try {
     await runAlertingScheduledBackup();
   } catch (error) {
-    console.error(
-      redactOcid(error instanceof Error ? error.message : String(error)),
-    );
+    const message = error instanceof Error ? error.message : String(error);
+    const reason = backupReportErrorReason(error) ??
+      oracleFailureReportReason(message);
+    if (reason) {
+      console.error(
+        backupAlertReason(message, "SCHEDULED_BACKUP_FAILED"),
+        reason,
+      );
+    } else console.error(redactOcid(message));
     Deno.exitCode = 1;
   }
 }

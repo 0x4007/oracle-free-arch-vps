@@ -1,5 +1,6 @@
 import { withBackupLock } from "../scripts/backup-lock.ts";
 import {
+  type RuntimeConfig,
   type RuntimeState,
   settleBackupPreparation,
 } from "../scripts/backup-runtime.ts";
@@ -9,6 +10,7 @@ import {
   assertClaimInventorySettled,
   planScheduledClaim,
   recoverScheduledClaim,
+  runScheduledBackup,
   type WindowClaim,
 } from "../scripts/backup-scheduled.ts";
 import {
@@ -28,6 +30,8 @@ import {
   type ScheduledClaimCustodyStatus,
   scheduledClaimOwnerState,
 } from "../scripts/scheduled-claim-custody.ts";
+import { runAlertingScheduledBackup } from "../scripts/alerting-backup-scheduled.ts";
+import type { BackupAlertObservation } from "../scripts/backup-mac-alert.ts";
 import { type BackupPolicy } from "../scripts/weekly-backup.ts";
 import {
   canUseBackupTestFixtures,
@@ -97,6 +101,9 @@ const owner = {
 };
 const started = { ...legacy, owner };
 
+const remoteDaemonFailure =
+  "Source service is not active with a bound invocation: user:codex-remote-daemon.service";
+
 function assert(value: unknown): asserts value {
   if (!value) throw new Error("Assertion failed");
 }
@@ -144,6 +151,62 @@ function fixture(claim: WindowClaim = started) {
       recoverScheduledClaim(records.get(CLAIM_PATH), state, schedule, at, deps),
   };
 }
+
+Deno.test("scheduled refusal exposes only the allowlisted durable retry cause", async () => {
+  const failed = structuredClone(predecessor);
+  failed.cycle.phase = "failed";
+  failed.cycle.retry = {
+    disposition: "blocked",
+    resumePhase: "backing-up",
+    attempts: 1,
+    firstFailureAtUtc: startedAtUtc,
+    nextAttemptAtUtc: startedAtUtc,
+    deadlineAtUtc: "2026-11-18T00:51:03.274Z",
+  };
+  const claim = { ...started, status: "failed" };
+  const config = { policy } as RuntimeConfig;
+
+  for (
+    const [failure, expected] of [
+      [remoteDaemonFailure, "ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED"],
+      [
+        `${remoteDaemonFailure} private token`,
+        "ORACLE_RETRY_CAUSE_UNCLASSIFIED",
+      ],
+    ] as const
+  ) {
+    failed.cycle.failure = failure;
+    const before = JSON.stringify(failed);
+    const observations: BackupAlertObservation[] = [];
+    await rejects(() =>
+      runAlertingScheduledBackup(
+        () =>
+          runScheduledBackup({
+            now: () => now,
+            read: <T>(path: string) =>
+              Promise.resolve((path === CLAIM_PATH ? claim : schedule) as T),
+            write: () => Promise.reject(new Error("Unexpected state write")),
+            runtime: async (beforeCycle, options) => {
+              assert(beforeCycle && options?.skipWhenOracleMutationBlocked);
+              await beforeCycle(failed, config);
+            },
+          }),
+        (events) => {
+          observations.push(...events);
+          return Promise.resolve({
+            notificationConfigured: true,
+            notificationSent: true,
+            pendingAlerts: 0,
+          });
+        },
+      )
+    );
+    assert(observations.length === 1);
+    assert(observations[0].outcome === "BACKUP_RETRY_BLOCKED");
+    assert(observations[0].reportReason === expected);
+    assert(JSON.stringify(failed) === before);
+  }
+});
 
 Deno.test("an exact live owner blocks and performs no recovery writes or probes", async () => {
   const f = fixture();

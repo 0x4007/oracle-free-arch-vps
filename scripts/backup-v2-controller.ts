@@ -1768,32 +1768,36 @@ export function realBackupV2ControllerCapabilities(
       );
       assertBackblazeLaunchAllowed(oracleState, claim);
       if (legacy.job && !["COMPLETE", "FAILED"].includes(legacy.job.phase)) {
-        fail();
+        throw new BackblazeReportError("B2_BACKUP_SOURCE_CUSTODY_UNPROVED");
       }
-      const check = await deps.remote.root(
-        `flock -n ${shellQuote(GATE_SOURCE_LOCK_PATH)} true`,
-      );
-      if (check.code !== 0) fail();
-      if (legacy.job) {
-        for (
-          const name of [
-            workerUnitNameOf(legacy.job.envelope.request.generation),
-            verifyUnitName(legacy.job.envelope.request.generation),
-          ]
-        ) {
-          const observed = await deps.remote.observe(
-            name,
-            legacy.job.envelope.request.jobId,
+      await withBackblazeReportReason(
+        "B2_BACKUP_SOURCE_CUSTODY_UNPROVED",
+        async () => {
+          const check = await deps.remote.root(
+            `flock -n ${shellQuote(GATE_SOURCE_LOCK_PATH)} true`,
           );
-          if (
-            !observed.reachable || !observed.lockFree ||
-            Number(observed.props.get("MainPID") || 0) !== 0 ||
-            Number(observed.props.get("ControlPID") || 0) !== 0 ||
-            (observed.props.get("LoadState") !== "not-found" &&
-              Number(observed.props.get("TasksCurrent") || 0) !== 0)
-          ) fail();
-        }
-      }
+          if (check.code !== 0) fail();
+          if (!legacy.job) return;
+          for (
+            const name of [
+              workerUnitNameOf(legacy.job.envelope.request.generation),
+              verifyUnitName(legacy.job.envelope.request.generation),
+            ]
+          ) {
+            const observed = await deps.remote.observe(
+              name,
+              legacy.job.envelope.request.jobId,
+            );
+            if (
+              !observed.reachable || !observed.lockFree ||
+              Number(observed.props.get("MainPID") || 0) !== 0 ||
+              Number(observed.props.get("ControlPID") || 0) !== 0 ||
+              (observed.props.get("LoadState") !== "not-found" &&
+                Number(observed.props.get("TasksCurrent") || 0) !== 0)
+            ) fail();
+          }
+        },
+      );
     },
     async install(settings) {
       const recipient = (await loadSourceConfig(deps)).recipientBytes;

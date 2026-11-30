@@ -11,7 +11,13 @@ import {
   backblazeReportExplanation,
   type BackblazeReportReason,
   backblazeReportReason,
+  backupReportErrorReason,
+  knownBackupReportReason,
+  oracleFailureReportReason,
+  type OracleRetryAlertBinding,
+  ScheduledOracleRetryError,
 } from "./backup-v2-report-reasons.ts";
+import { CYCLE_SUFFIX } from "./scheduled-claim-custody.ts";
 
 export const DEFAULT_ALERT_DESTINATION = "https://ntfy.pavlovcik.com/alerts";
 export const ALERT_REMINDER_MS = 6 * 60 * 60_000;
@@ -83,7 +89,9 @@ export interface BackupAlertObservation {
   outcome: BackupAlertOutcome;
   retention?: RetentionAlertEvidence;
   reportReason?: BackblazeReportReason;
+  oracleRetry?: OracleRetryAlertBinding;
   outstandingDamage?: { captureIds: string[]; total: number };
+  stopPost?: true;
 }
 
 interface AlertRecord {
@@ -97,6 +105,7 @@ interface AlertRecord {
   deliveredAtUtc?: string;
   retention?: RetentionAlertEvidence;
   reportReason?: BackblazeReportReason;
+  oracleRetry?: OracleRetryAlertBinding;
   outstandingDamage?: BackupAlertObservation["outstandingDamage"];
 }
 
@@ -269,6 +278,40 @@ async function readLedger(path: string): Promise<AlertLedger> {
   return ledger;
 }
 
+function retryBinding(value?: OracleRetryAlertBinding) {
+  return value && typeof value.suffix === "string" &&
+      CYCLE_SUFFIX.test(value.suffix) && isTimestamp(value.updatedAtUtc)
+    ? { suffix: value.suffix, updatedAtUtc: value.updatedAtUtc }
+    : undefined;
+}
+
+function sameRetry(a: OracleRetryAlertBinding, b?: OracleRetryAlertBinding) {
+  return b !== undefined && a.suffix === b.suffix &&
+    a.updatedAtUtc === b.updatedAtUtc;
+}
+
+/** Observe the scheduler's exact dynamic blocker only while the journal still
+ * carries that attempt. A watcher's own evidence remains the fallback. */
+export async function latestScheduledOracleRetryReason(
+  binding: OracleRetryAlertBinding,
+  now: Date,
+  path = ".private/backup-alerts.json",
+): Promise<BackblazeReportReason | undefined> {
+  if (!retryBinding(binding)) return undefined;
+  try {
+    const { records } = await readLedger(path);
+    const record = records.findLast((item) =>
+      item.stream === "oracle-scheduled"
+    );
+    const observed = Date.parse(record?.observedAtUtc ?? "");
+    if (
+      record?.healthy === false && sameRetry(binding, record.oracleRetry) &&
+      observed >= Date.parse(binding.updatedAtUtc) && observed <= now.getTime()
+    ) return knownBackupReportReason(record.reportReason);
+  } catch { /* A missing or unreadable ledger never supplies a diagnosis. */ }
+  return undefined;
+}
+
 async function readDestination(path: string): Promise<URL> {
   let value: unknown;
   try {
@@ -286,8 +329,15 @@ function updateLedger(
 ): boolean {
   let updated = false;
   for (
-    const { stream, outcome, retention, reportReason, outstandingDamage }
-      of observations
+    const {
+      stream,
+      outcome,
+      retention,
+      reportReason,
+      oracleRetry,
+      outstandingDamage,
+      stopPost,
+    } of observations
   ) {
     if (outcome === "DEFERRED") continue;
     if (
@@ -345,10 +395,21 @@ function updateLedger(
       record.stream === stream
     );
     const healthy = outcome === "HEALTHY";
+    const binding = stream === "oracle-scheduled"
+      ? retryBinding(oracleRetry)
+      : undefined;
+    const previousReason = stopPost && previous?.healthy === false &&
+        (!binding || !previous.oracleRetry ||
+          sameRetry(binding, previous.oracleRetry))
+      ? knownBackupReportReason(previous.reportReason)
+      : undefined;
+    const diagnostic = previousReason ?? reportReason;
     const status = healthy
       ? "BACKUP_RECOVERED"
       : previous?.status === CLAIM_CUSTODY_OVERDUE
       ? CLAIM_CUSTODY_OVERDUE
+      : previousReason && previous
+      ? previous.status
       : outcome;
     const escalation = status === CLAIM_CUSTODY_OVERDUE &&
       previous?.status !== CLAIM_CUSTODY_OVERDUE;
@@ -356,7 +417,7 @@ function updateLedger(
       now.getTime() - Date.parse(previous.deliveredAtUtc) >= ALERT_REMINDER_MS;
     const transition = previous
       ? previous.healthy !== healthy ||
-        reportReason !== undefined && reportReason !== previous.reportReason ||
+        diagnostic !== undefined && diagnostic !== previous.reportReason ||
         outstandingDamage !== undefined &&
           JSON.stringify(outstandingDamage) !==
             JSON.stringify(previous.outstandingDamage)
@@ -369,7 +430,8 @@ function updateLedger(
       healthy,
       observedAtUtc: now.toISOString(),
       attempts: 0,
-      ...(reportReason ? { reportReason } : {}),
+      ...(diagnostic ? { reportReason: diagnostic } : {}),
+      ...(binding ? { oracleRetry: binding } : {}),
       ...(outstandingDamage ? { outstandingDamage } : {}),
     });
     updated = true;
@@ -396,16 +458,12 @@ async function publishAlert(
     : undefined;
   const damaged = summary?.damagedCaptureIds ?? damage?.captureIds ?? [];
   const total = record.retention?.damagedTotal ?? priorDamage?.total;
+  const reportReason = knownBackupReportReason(record.reportReason);
   const message = [
     `${service} ${reason} ${timestamp}`,
-    ...(record.reportReason
+    ...(reportReason
       ? [
-        backblazeReportExplanation(
-          backblazeReportReason(
-            record.reportReason,
-            "B2_RETENTION_STATUS_UNPROVED",
-          ),
-        ).message,
+        `${reportReason} ${backblazeReportExplanation(reportReason).message}`,
       ]
       : []),
     ...(summary ? [retentionAlertSummary(summary)] : []),
@@ -543,6 +601,7 @@ export async function runWithBackupAlert<T>(
   notify: AlertNotifier = notifyBackupAlerts,
   log: (message: string) => void = console.error,
   extra?: (result: T) => BackupAlertObservation | undefined,
+  resultReason?: (result: T) => unknown,
 ): Promise<T> {
   let result: T, outcome: BackupAlertOutcome;
   try {
@@ -554,6 +613,13 @@ export async function runWithBackupAlert<T>(
       {
         stream,
         outcome: backupAlertReason(status, "SCHEDULED_BACKUP_FAILED"),
+        reportReason: backupReportErrorReason(error) ??
+          (stream === "oracle-scheduled"
+            ? oracleFailureReportReason(status)
+            : undefined),
+        oracleRetry: error instanceof ScheduledOracleRetryError
+          ? error.binding
+          : undefined,
       },
       notify,
       log,
@@ -561,12 +627,70 @@ export async function runWithBackupAlert<T>(
     throw error;
   }
   await reportScheduledObservation(
-    { stream, outcome },
+    {
+      stream,
+      outcome,
+      reportReason: outcome === "HEALTHY" || outcome === "DEFERRED"
+        ? undefined
+        : knownBackupReportReason(resultReason?.(result)),
+    },
     notify,
     log,
     extra?.(result),
   );
   return result;
+}
+
+/** ExecStopPost may run after a launcher failure before the entry point can
+ * notify. Reuse durable diagnostic evidence without replaying its raw text. */
+export async function scheduledStopPostObservation(
+  stream: "oracle-scheduled" | "backblaze-scheduled",
+  read = readPrivateJson,
+): Promise<BackupAlertObservation> {
+  try {
+    if (stream === "oracle-scheduled") {
+      const state = await read<{
+        cycle?: {
+          phase?: unknown;
+          failure?: unknown;
+          retry?: { disposition?: unknown };
+          suffix?: string;
+          updatedAtUtc?: string;
+        };
+      }>(".private/backup-runtime.json");
+      const cycle = state?.cycle;
+      if (cycle?.phase === "failed") {
+        const blocked = cycle.retry?.disposition === "blocked";
+        return {
+          stream,
+          outcome: blocked ? "BACKUP_RETRY_BLOCKED" : "SCHEDULED_BACKUP_FAILED",
+          reportReason: oracleFailureReportReason(cycle.failure) ??
+            (blocked ? "ORACLE_RETRY_CAUSE_UNCLASSIFIED" : undefined),
+          oracleRetry: blocked && cycle.suffix && cycle.updatedAtUtc
+            ? { suffix: cycle.suffix, updatedAtUtc: cycle.updatedAtUtc }
+            : undefined,
+          stopPost: true,
+        };
+      }
+    } else {
+      const report = await read<{
+        status?: unknown;
+        healthy?: unknown;
+        reason?: unknown;
+      }>(".private/reports/backblaze-file-backup.json");
+      if (report?.healthy === false) {
+        return {
+          stream,
+          outcome: backupAlertReason(report.status, "B2_BACKUP_FAILED"),
+          reportReason: knownBackupReportReason(report.reason),
+          stopPost: true,
+        };
+      }
+    }
+  } catch {
+    // The generic fallback still records an early launcher failure.
+  }
+  return { stream, outcome: "SCHEDULED_BACKUP_FAILED", stopPost: true };
 }
 
 if (import.meta.main) {
@@ -578,7 +702,7 @@ if (import.meta.main) {
     throw new Error("Scheduled backup alert stream is invalid");
   }
   await reportScheduledObservation(
-    { stream, outcome: "SCHEDULED_BACKUP_FAILED" },
+    await scheduledStopPostObservation(stream),
     notifyBackupAlerts,
     console.error,
   );

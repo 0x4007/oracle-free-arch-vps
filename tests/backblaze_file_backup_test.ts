@@ -5098,6 +5098,38 @@ Deno.test("cycle: a closed previous-week job must not cut the fresh next-Sunday 
   }
 });
 
+Deno.test("v2 scheduled admission reports the exact Oracle or source custody blocker", async () => {
+  for (const incompleteOracle of [true, false]) {
+    const oracle = structuredClone(ORACLE_STATE_FIXTURE);
+    if (incompleteOracle) oracle.cycle.phase = "failed";
+    const h = harness({
+      now: new Date(WINDOW_START + 1000),
+      seedPrivate(map) {
+        map.set(".private/backup-runtime.json", oracle);
+      },
+      rootResponder() {
+        return { code: 1, stdout: "", stderr: "private provider string" };
+      },
+    });
+    const report = await runBackupV2ControllerCycle(h.deps, {
+      ensure: () => Promise.reject(new Error("Unexpected bridge use")),
+      close: () => Promise.reject(new Error("Unexpected bridge use")),
+    });
+    assert(report.status === "B2_BACKUP_FAILED" && !report.healthy);
+    assert(
+      report.reason === (incompleteOracle
+        ? "B2_BACKUP_ORACLE_CYCLE_INCOMPLETE"
+        : "B2_BACKUP_SOURCE_CUSTODY_UNPROVED"),
+    );
+    assert(!JSON.stringify(report).includes("private provider string"));
+    assert(h.launches.length === 0 && h.installs.length === 0);
+    assert(
+      h.events.filter((event) => event.startsWith("root:")).length ===
+        (incompleteOracle ? 0 : 1),
+    );
+  }
+});
+
 Deno.test("cycle: a blocked next-period launch preserves the closed predecessor and the next run retries the same period", async () => {
   // Regression: job creation for the next due period can fail (Oracle
   // authority or scheduled claim blocked) while the durable state is still

@@ -6,6 +6,114 @@ At the start of the November 17 repair, the deployed Pi controller was under `/h
 
 Follow standard deployment for a settled installation with a clear gate. The supervisor completed the November 18 job after stopping its residual Pi key agent. Use the historical recovery only while the exact blocked verifier and live gate still match. [Standard deployment](#standard-deployment-and-rollback)
 
+## Recover the November 29 blocked weekly Oracle attempt
+
+The Pi recorded the first failure at 05:11:49.737 UTC in the planned phase, before any recorded OCI create intent or group ID. Later Oracle runs reported BACKUP_RETRY_BLOCKED and Backblaze admission stayed fenced. VPS evidence reproduces the inactive daemon guard. The available Pi journal tail omits the originating line.
+
+1. **Confirm the incident before live changes.** As pi in the live controller directory, run the exact saved-error check below. Record the real suffix and predecessor it returns with the failed claim. Stop if the record or reason differs.
+
+   ~~~bash
+   set -euo pipefail
+   test "$(id -un)" = pi
+   cd /home/pi/ops/weekly-backup-controller
+   jq -e --slurpfile claims .private/backup-scheduled-window.json '
+     .cycle as $c | $claims[0] as $w |
+     select($c.mode == "online" and $c.phase == "failed" and
+       $c.retry.disposition == "blocked" and $c.retry.resumePhase == "planned" and
+       $c.retry.firstFailureAtUtc == "2026-11-29T05:11:49.737Z" and
+       $c.failure == "Source service is not active with a bound invocation: user:codex-remote-daemon.service" and
+       $c.volumeGroupBackupIntent == null and $c.volumeGroupBackupId == null and
+       $c.captureIdentity == null and $c.bootId == null and $c.rootId == null and
+       ($c.suffix | test("^[0-9]{8}T[0-9]{6}Z$")) and
+       ($c.previousPair.suffix | test("^[0-9]{8}T[0-9]{6}Z$")) and
+       $w.status == "failed" and $w.windowId == "2026-11-29@America/New_York" and
+       $w.periodId == $w.windowId and $w.updatedAtUtc == "2026-11-29T05:11:49.840Z" and
+       $w.previousCycleSuffix == $c.previousPair.suffix and $w.owner.journalSuffix == $w.previousCycleSuffix) |
+     {suffix: $c.suffix, previousSuffix: $c.previousPair.suffix, period: $w.periodId}
+   ' .private/backup-runtime.json
+   ~~~
+
+2. **Restore the required source control service through its owner.** The enabled VPS user unit codex-remote-daemon.service entered start-limit-hit on November 26 after its PID guard refused a native daemon outside the service. The configured control pathname showed no kernel listener. The service owner must reconcile the exact native process and cgroup, restore the approved unit and control socket, and preserve unrelated sessions, including codex-ubiquity-owner.service. Hold the backup if the approved unit or its real application control response remains unavailable.
+
+   After the service owner restores the approved unit, verify its active invocation and its listening socket as the regular VPS user. The Pi application probe in the next step verifies that this socket answers. If the launcher still refuses another running process, leave that process with its owner.
+
+   ~~~bash
+   set -euo pipefail
+   test "$(id -un)" = codex
+   export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+   export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+   unit=codex-remote-daemon.service
+   systemctl --user show "$unit" -p ActiveState -p SubState -p InvocationID -p MainPID -p ControlGroup -p Result
+   test "$(systemctl --user show "$unit" -p ActiveState --value)" = active
+   systemctl --user show "$unit" -p InvocationID --value | grep -Eq '^[a-f0-9]{32}$'
+   socket=/home/codex/.codex/app-server-control/app-server-control.sock
+   test -S "$socket"
+   awk -v socket="$socket" '$NF == socket && $4 == "00010000" && $5 == "0001" { n++ } END { exit n != 1 }' /proc/net/unix
+   ~~~
+
+3. **Stage, pause, prove idle, then cut over.** Use the release archive, full revision and SHA-256 from the supervisor handback. Apply [standard deployment step 1](#standard-deployment-and-rollback) in protected staging directories on the disk-backed filesystem on each host. Use step 2 to record timer states, disable the three existing timers and wait for their services and queued jobs to settle. On Pi, run the checks below after the pause and before step 4 changes any live release files. Require a clear gate, settled exact B2 worker, verifier, keeper and pruner artifacts, and the existing lock inode. The source observer tests the VPS source lock and checks units, queued jobs, cgroups and escaped processes through the normal Pi SSH route. Its guest checks use the approved source service and actual control socket. The inventory command prints a bounded read-only summary and keeps the provider evidence private.
+
+   ~~~bash
+   set -euo pipefail
+   [[ -f .private/backup-controller.lock && ! -L .private/backup-controller.lock ]]
+   (
+     exec 9<.private/backup-controller.lock
+     flock -n 9
+     [[ ! -e .private/backup-controller-gate.json && ! -L .private/backup-controller-gate.json ]]
+     /usr/local/bin/safepi deno run --no-prompt --cached-only --allow-run=ssh --allow-read=.private - <<'DENO'
+   import { backupGuestControl } from "./scripts/backup-guest.ts";
+   import type { RuntimeConfig } from "./scripts/backup-runtime.ts";
+   import { proveBackblazeSourceIdle, realRemoteRunner, realRemoteSeam } from "./scripts/backblaze-file-backup.ts";
+   import { readPrivateJson } from "./scripts/oci.ts";
+   try {
+     await proveBackblazeSourceIdle(realRemoteSeam(realRemoteRunner));
+     const guest = backupGuestControl((await readPrivateJson<RuntimeConfig>(".private/backup-controller.json")).guest);
+     await guest.observeSource();
+     await guest.acceptSource();
+     console.log("SOURCE_IDLE_AND_GUEST_ACCEPTED");
+   } catch { console.error("SOURCE_PREFLIGHT_REFUSED"); Deno.exitCode = 1; }
+   DENO
+   )
+   /usr/local/bin/safepi deno task backup:inventory 2>/dev/null | jq -e '
+     select(.status == "INVENTORY_RECORDED" and .backupCreated == false and .sourceAttachmentsProved and .sourceVolumeGroupProved) |
+     {observedAtUtc, homeRegion, backups: .totals.backups, groups: .totals.volumeGroupBackups}'
+   ~~~
+
+   Use standard steps 3–4 to verify the source closure, install the immutable VPS runtime, perform the locked Pi cutover and verify all three live revision records and receipt hashes. Keep all schedules paused. Preserve the failed runtime and claim for the candidate's conditional reconciliation. Check the existing notification route in step 5. The candidate must freshly bind the claim, source and prior FULL pair and verify OCI inventory, quota and custody before creating anything.
+
+4. **Complete one Oracle capture.** Follow [standard step 6](#standard-deployment-and-rollback) to rearm Oracle only and let a persistent catch-up count as the single service start. If catch-up did not dispatch, start the service once. Require the same stored suffix in the completed Oracle runtime, a completed claim, and the exact fresh 50/150 GB FULL/AVAILABLE group with home-region inventory, source continuity and headroom. Compare the provider capture timestamp to the currently due weekly period. A refusal, ambiguous provider operation or changed approval stops this procedure. Keep the previous recovery pair until the controller validates the replacement.
+
+5. **Complete one Backblaze capture, then rearm the watchdog.** Record the Pi epoch immediately before rearming B2 with `b2_rearmed_at=$(date -u +%s)`. Follow [standard step 7](#standard-deployment-and-rollback) for Backblaze first, counting persistent catch-up as its one start. Let ordinary timer reconciliation, verification and retention settle. Require a clear gate and source and keeper settlement. From the Pi controller directory, use the accepted state and report check below with the full deployed revision and that epoch before rearming the watchdog.
+
+   ~~~bash
+   set -euo pipefail
+   [[ ! -e .private/backup-controller-gate.json && ! -L .private/backup-controller-gate.json ]]
+   /usr/local/bin/safepi deno run --no-prompt --cached-only --allow-read=.private - "$revision" "$b2_rearmed_at" <<'DENO'
+   import { isDeepStrictEqual } from "node:util";
+   import { acceptedBackupRuntimeCapture, validateBackupV2ControllerState } from "./scripts/backup-v2-controller.ts";
+   import { B2_REPORT_PATH, CONTROLLER_STATE_PATH, type BackblazeRunReport } from "./scripts/backblaze-file-backup.ts";
+   import { readPrivateJson } from "./scripts/oci.ts";
+   try {
+     const [revision, rearmedAt] = Deno.args;
+     const state = validateBackupV2ControllerState(await readPrivateJson(CONTROLLER_STATE_PATH));
+     const report = await readPrivateJson<BackblazeRunReport>(B2_REPORT_PATH);
+     const accepted = acceptedBackupRuntimeCapture(state, new Date());
+     const entry = accepted.current?.entry, job = state.job, verified = job?.verified;
+     if (accepted.unknown || !accepted.periodKey || entry?.schemaVersion !== 2 || job?.phase !== "COMPLETE" || !verified) throw new Error();
+     const { request, requestSha256 } = entry.envelope;
+     if (request.periodKey !== accepted.periodKey || request.sourceRevision !== revision || entry.receipt.verifierRevision !== revision ||
+         requestSha256 !== verified.envelope.requestSha256 || job.workerStatus?.phase !== "CLOUD_COMPLETE" || job.verifierStatus?.phase !== "ACCEPTED" ||
+         !isDeepStrictEqual(entry.selectedRoot, verified.selectedRoot) || !isDeepStrictEqual(entry.receipt, verified.receipt) ||
+         !isDeepStrictEqual(entry.receiptReference, verified.receiptReference) || entry.receipt.archives.length !== 7 ||
+         !report.healthy || report.status !== "B2_BACKUP_CURRENT:" + request.jobId || report.jobId !== request.jobId || report.generation !== request.captureId ||
+         ![request.requestedAtUtc, entry.acceptedAtUtc, report.observedAtUtc].every((time) => Date.parse(time) >= Number(rearmedAt) * 1000)) throw new Error();
+     console.log("B2_CURRENT_SEVEN_ROLE_RECEIPT", request.captureId, entry.receipt.verifiedAtUtc);
+   } catch { console.error("B2_CURRENT_RECEIPT_UNPROVED"); Deno.exitCode = 1; }
+   DENO
+   ~~~
+
+   Finish standard step 7 with the watchdog once the gate and custody remain clear. Require the same settled watchdog invocation to report both streams current and healthy, and verify the three restored timer states. Report Oracle metadata proof and B2 archive verification with both receipt identities.
+
 ## Recover the November 18 blocked verifier
 
 Use this sequence for `job-61d5c174-45ff-4d7d-baec-57d06da81e89`. The worker and verifier ran from immutable source `3e7966c1eb1ef690afe0ee89c6d83e1e7f32e1f2`. On the Pi their worker result lists all seven archive roles. The VPS verifier finished at 03:47:18 UTC with status and result files, and the Pi bridge recorded `CLOSED/TERMINAL` at 03:47:21.605 UTC. The deployed keeper requires a matching `ACCEPTED` status and result hash before recording that terminal reason. The Pi controller still had its last `VERIFYING` observation and lacked a catalog entry after the first blocked reconciliation. The previous settlement code could not read the non-dumpable key agent's `/proc/PID/exe` link as user `pi`. Recheck the exact live state before proceeding.

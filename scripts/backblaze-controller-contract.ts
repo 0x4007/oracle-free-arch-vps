@@ -766,6 +766,12 @@ function validateStandingApprovalRecord(value: unknown): void {
   validateSourceRecord(value.source, "policy.standingApproval.source");
 }
 
+export class BackblazeOracleCycleIncompleteError extends Error {
+  constructor() {
+    super("Oracle backup cycle is not complete; Backblaze launch is refused");
+  }
+}
+
 /** Validates the existing BackupPolicy shape; never mutates the input. */
 function validatePolicyRecord(value: unknown): BackupPolicy {
   if (!isRecord(value)) {
@@ -824,9 +830,7 @@ function validateCycleRecord(
     );
   }
   if (value.phase !== "complete") {
-    throw new Error(
-      "Oracle backup cycle is not complete; Backblaze launch is refused",
-    );
+    throw new BackblazeOracleCycleIncompleteError();
   }
   const createdAt = canonicalUtcMillis(
     value.createdAtUtc,

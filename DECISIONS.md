@@ -2,6 +2,12 @@
 
 Recorded 2026-09-22 for the online Backblaze backup path in this repository. These are implementation decisions made under the owner-controlled [PROJECT-VISION.md](PROJECT-VISION.md) charter. They do not amend, replace, or claim the authority of that charter, which wins on any conflict, and they stay inside the resource-budget and request-transport scope described here.
 
+## Scheduled retry after a required source service becomes unavailable — 2026-11-30
+
+A required service with an inactive state or missing invocation ID prevents an online Oracle capture. Before the controller records any capture effect, it rechecks this condition using the existing retry policy. These retries keep a durable requirement to prove the VPS backup source idle at admission and immediately before a new create intent. A failed service check after capture stays blocked so a changed source cannot be accepted.
+
+For a previously blocked weekly attempt, the scheduler may reopen the same suffix under the controller lock after it recognizes the saved service failure, proves the claim owner has exited, checks the standing approval and required services, and verifies the exact previous backup pair and idle source against fresh inventory. It archives the original claim and runtime before updating the journal. The normal capture path then checks authorization and capacity again. A one-time approval, possible create operation, mismatched source, unrecognized failure or unresolved custody keeps its existing fence. Scheduled and watchdog alerts publish recognized reasons using fixed text. [November 29 recovery procedure](BACKUP-REPAIR-RUNBOOK.md#recover-the-november-29-blocked-weekly-oracle-attempt)
+
 ## Backup guest probe uses the VPS repository path — 2026-11-24
 
 Set `guest.activityScriptPath` in the Pi controller configuration to `/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/backup-guest-activity.ts`. The guest controller requires this exact path before dispatching SSH so the activity probe runs from the canonical VPS checkout.

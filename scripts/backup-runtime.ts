@@ -79,6 +79,13 @@ export interface BackupRuntimeControl extends BackupRunControl {
   afterPreparationFailure?: () => Promise<void>;
 }
 
+export async function proveBackupRetrySourceIdle(): Promise<void> {
+  const source = await import("./backblaze-file-backup.ts");
+  await source.proveBackblazeSourceIdle(
+    source.realRemoteSeam(source.realRemoteRunner),
+  );
+}
+
 export async function settleBackupPreparation<T>(
   prepare: () => Promise<T>,
   onFailure: (() => Promise<void>) | undefined,
@@ -313,7 +320,10 @@ export async function main(
     }, control?.afterPreparationFailure);
     const cycle = state.cycle;
     try {
-      await runBackupCycle(state.policy, cycle, operations(), control ?? {});
+      await runBackupCycle(state.policy, cycle, operations(), {
+        ...control,
+        proveRetrySourceIdle: proveBackupRetrySourceIdle,
+      });
     } finally {
       // The engine also mutates the in-memory object before calling save.
       // Preserve its final recovery result in the same authoritative record.

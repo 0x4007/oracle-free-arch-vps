@@ -5,10 +5,13 @@ import {
   type BackupAlertObservation,
   backupRetentionAlert,
   DEFAULT_ALERT_DESTINATION,
+  latestScheduledOracleRetryReason,
   notifyBackupAlerts,
   runWithBackupAlert,
+  scheduledStopPostObservation,
 } from "../scripts/backup-mac-alert.ts";
 import { runAlertingScheduledBackup } from "../scripts/alerting-backup-scheduled.ts";
+import { ScheduledOracleRetryError } from "../scripts/backup-v2-report-reasons.ts";
 import { watchdogAlertOutcome } from "../scripts/backup-watchdog.ts";
 import { readPrivateJson, writePrivateJson } from "../scripts/oci.ts";
 import { runScheduledBackblaze } from "../scripts/scheduled-backblaze-file-backup.ts";
@@ -396,6 +399,140 @@ Deno.test("an alert recording failure leaves the original backup failure intact"
   }
   assert(caught === original);
   assert(logged.length === 1 && logged[0] === "BACKUP_ALERT_RECORD_FAILED");
+});
+
+Deno.test({
+  name: "persisted stop-post reasons are sanitized and deduplicated in ntfy",
+  ignore: !canUseBackupTestFixtures,
+  fn: () =>
+    withLedgerFixture(async (notify) => {
+      const oracleState = {
+        cycle: {
+          phase: "failed",
+          retry: { disposition: "blocked" },
+          failure:
+            "Source service is not active with a bound invocation: user:codex-remote-daemon.service",
+          privateSetting: "never include this in ntfy",
+        },
+      };
+      const b2Report = {
+        status: "B2_BACKUP_FAILED",
+        healthy: false,
+        reason: "B2_BACKUP_ORACLE_CYCLE_INCOMPLETE",
+        message: "never include this in ntfy",
+      };
+      const read = <T>(path: string) => {
+        const value = path === ".private/backup-runtime.json"
+          ? oracleState
+          : b2Report;
+        return Promise.resolve(value as T);
+      };
+      const oracle = await scheduledStopPostObservation(
+        "oracle-scheduled",
+        read,
+      );
+      const backblaze = await scheduledStopPostObservation(
+        "backblaze-scheduled",
+        read,
+      );
+      const messages: string[] = [];
+      const request: typeof fetch = (input, init) => {
+        messages.push(String(init?.body));
+        return Promise.resolve(receipt(input, init));
+      };
+      await notify([oracle, backblaze], { now: at(), request });
+      await notify([oracle, backblaze], { now: at(1000), request });
+      assert(messages.length === 2);
+      assert(messages[0].includes("ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED"));
+      assert(messages[0].includes("codex-remote-daemon.service"));
+      assert(messages[1].includes("B2_BACKUP_ORACLE_CYCLE_INCOMPLETE"));
+      assert(messages.every((message) => !message.includes("never include")));
+
+      oracleState.cycle.failure += " never include this in ntfy";
+      b2Report.reason = "never include this in ntfy";
+      const unknown = await scheduledStopPostObservation(
+        "oracle-scheduled",
+        read,
+      );
+      assert(unknown.reportReason === "ORACLE_RETRY_CAUSE_UNCLASSIFIED");
+      assert(
+        (await scheduledStopPostObservation("backblaze-scheduled", read))
+          .reportReason === undefined,
+      );
+    }),
+});
+
+Deno.test({
+  name:
+    "scheduler and watchdog retain exact, distinct retry reasons without duplicate stop-post alerts",
+  ignore: !canUseBackupTestFixtures,
+  fn: () =>
+    withLedgerFixture(async (notify, ledgerPath) => {
+      const binding = {
+        suffix: "20261117T205100Z",
+        updatedAtUtc: at(-1000).toISOString(),
+      };
+      const stopPost = await scheduledStopPostObservation(
+        "oracle-scheduled",
+        <T>() =>
+          Promise.resolve({
+            cycle: {
+              ...binding,
+              phase: "failed",
+              retry: { disposition: "blocked" },
+              failure:
+                "Source service is not active with a bound invocation: user:codex-remote-daemon.service",
+            },
+          } as T),
+      );
+      const messages: string[] = [];
+      const request: typeof fetch = (input, init) => {
+        messages.push(String(init?.body));
+        return Promise.resolve(receipt(input, init));
+      };
+      for (
+        const [reason, detail] of [
+          ["SCHEDULED_CLAIM_OWNER_LIVE", "still has a live owner"],
+          ["ORACLE_RETRY_GROUP_PRESENT", "exact capture name"],
+          ["ORACLE_RETRY_B2_SOURCE_UNPROVED", "Backblaze source lock"],
+        ] as const
+      ) {
+        const error = new ScheduledOracleRetryError(reason, binding);
+        try {
+          await runAlertingScheduledBackup(
+            () => Promise.reject(error),
+            (observations) => notify(observations, { now: at(), request }),
+          );
+        } catch (caught) {
+          assert(caught === error);
+        }
+        const posted = messages.length;
+        assert(messages.at(-1)?.includes(detail));
+        assert(messages.at(-1)?.includes(reason));
+        assert(!messages.at(-1)?.includes(binding.suffix));
+        await notify([stopPost], { now: at(100), request });
+        assert(messages.length === posted);
+        assert(
+          await latestScheduledOracleRetryReason(
+            binding,
+            at(100),
+            ledgerPath,
+          ) ===
+            reason,
+        );
+      }
+      assert(messages.length === 3);
+      assert(
+        await latestScheduledOracleRetryReason(
+          {
+            ...binding,
+            suffix: "20261124T205100Z",
+          },
+          at(100),
+          ledgerPath,
+        ) === undefined,
+      );
+    }),
 });
 
 Deno.test({

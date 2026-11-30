@@ -11,6 +11,7 @@ import {
   type BackupAlertOutcome,
   backupAlertReason,
   backupRetentionAlert,
+  latestScheduledOracleRetryReason,
   notifyBackupAlerts,
   outstandingBackblazeDamageAlert,
 } from "./backup-mac-alert.ts";
@@ -57,6 +58,8 @@ import {
 import {
   addBackblazeFailureReason,
   backblazeReportExplanation,
+  knownBackupReportReason,
+  oracleFailureReportReason,
 } from "./backup-v2-report-reasons.ts";
 
 export { acceptedBackupRuntimeCapture };
@@ -401,7 +404,9 @@ export function assessHourlyProgress(
 /** Retry is an unresolved backup failure, even when automatic recovery is due.
  * Keep its deadline and prior usable capture visible to the operator. */
 export function assessOracleRetry(
-  cycle: { phase: string; retry?: OnlineBackupRetry } | undefined,
+  cycle:
+    | { phase: string; retry?: OnlineBackupRetry; failure?: unknown }
+    | undefined,
   now: Date,
 ) {
   if (cycle?.phase !== "failed" || !cycle.retry) return undefined;
@@ -417,6 +422,10 @@ export function assessOracleRetry(
     !["planned", "backing-up", "pair-available", "source-accepted", "retiring"]
       .includes(retry.resumePhase)
   ) return { status: "INVALID_RETRY_STATE", healthy: false };
+  const reason = oracleFailureReportReason(cycle.failure) ??
+    (retry.disposition === "blocked"
+      ? "ORACLE_RETRY_CAUSE_UNCLASSIFIED"
+      : undefined);
   return {
     status: retry.disposition === "blocked"
       ? "BACKUP_BLOCKED_RECONCILIATION"
@@ -431,6 +440,7 @@ export function assessOracleRetry(
     retryResumePhase: retry.resumePhase,
     nextAttemptAtUtc: retry.nextAttemptAtUtc,
     retryDeadlineAtUtc: retry.deadlineAtUtc,
+    ...(reason ? backblazeReportExplanation(reason) : {}),
   };
 }
 
@@ -577,6 +587,8 @@ export async function main(): Promise<void> {
           volumeGroupBackupId: string;
         };
         retry?: OnlineBackupRetry;
+        failure?: unknown;
+        suffix?: string;
       };
     } | undefined;
     try {
@@ -584,9 +596,18 @@ export async function main(): Promise<void> {
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
+    const retry = assessOracleRetry(state?.cycle, now);
+    const schedulerReason = retry?.status === "BACKUP_BLOCKED_RECONCILIATION" &&
+        state?.cycle.suffix
+      ? await latestScheduledOracleRetryReason({
+        suffix: state.cycle.suffix,
+        updatedAtUtc: state.cycle.updatedAtUtc,
+      }, now)
+      : undefined;
     oracleReport = {
       ...assessBackupWatchdog(state?.cycle, now, schedule),
-      ...assessOracleRetry(state?.cycle, now),
+      ...retry,
+      ...(schedulerReason ? backblazeReportExplanation(schedulerReason) : {}),
       lastSuccessfulCaptureAtUtc: state?.cycle.phase === "complete"
         ? state.cycle.captureIdentity?.captureTimeUtc ??
           state.lastSuccessfulCaptureAtUtc ?? null
@@ -790,6 +811,17 @@ export async function main(): Promise<void> {
   }
   if (Object.keys(maintenance).length) b2Report.maintenance = maintenance;
   if (damaged.length) b2Report.damagedCaptureIds = damaged;
+  if (
+    typeof b2Report.status === "string" &&
+    b2Report.status.startsWith("B2_PERIOD_MISSED:") &&
+    (oracleReport.retryDisposition === "blocked" ||
+      oracleReport.retryDisposition === "retryable")
+  ) {
+    Object.assign(
+      b2Report,
+      backblazeReportExplanation("B2_BACKUP_ORACLE_CYCLE_INCOMPLETE"),
+    );
+  }
   // Read only the small hourly report; this never restarts or recaptures a job.
   if (b2Report.healthy === true && !v2Dispatch) {
     try {
@@ -830,10 +862,12 @@ export async function main(): Promise<void> {
       {
         stream: "oracle-watchdog",
         outcome: watchdogAlertOutcome(oracleReport, "WATCHDOG_CHECK_FAILED"),
+        reportReason: knownBackupReportReason(oracleReport.reason),
       },
       {
         stream: "backblaze-watchdog",
         outcome: watchdogAlertOutcome(b2Report, "B2_WATCHDOG_CHECK_FAILED"),
+        reportReason: knownBackupReportReason(b2Report.reason),
       },
     ];
     for (const kind of ["retention", "catalog"] as const) {

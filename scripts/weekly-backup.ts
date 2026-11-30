@@ -3,7 +3,10 @@ import type {
   OnlineCaptureIdentity,
   SourceContinuityEvidence,
 } from "./online-backup-contract.ts";
-import { ONLINE_RETRY_POLICY } from "./online-backup-contract.ts";
+import {
+  ONLINE_RETRY_POLICY,
+  SourceServiceContinuityError,
+} from "./online-backup-contract.ts";
 import { type JsonRecord, numberField, stringField } from "./oci.ts";
 
 const SUFFIX_PATTERN = /^\d{8}T\d{6}Z$/;
@@ -109,6 +112,8 @@ export interface BackupJournal {
 
   /** Failed phase remains visible while this metadata controls a safe resume. */
   retry?: OnlineBackupRetry;
+  /** Pre-create service retries recheck the VPS source lock before effects. */
+  requiresSourceIdleProof?: true;
 
   /** Durable group create intent and returned ID. Intent is saved before the
    * provider call and the ID is saved before any waiter is started. */
@@ -152,6 +157,26 @@ export interface BackupSnapshot {
   writersAbsent: boolean;
 }
 
+type BackupPairInventory = Pick<
+  BackupSnapshot,
+  "bootBackups" | "rootBackups" | "volumeGroupBackups"
+>;
+
+/** The planned service check runs before continuity or create is recorded. */
+export function hasNoBackupEffects(journal: BackupJournal): boolean {
+  return journal.volumeGroupBackupIntent === undefined &&
+    journal.volumeGroupBackupId === undefined &&
+    journal.captureIdentity === undefined &&
+    journal.sourceContinuityBeforeCapture === undefined &&
+    journal.sourceContinuityAfterCapture === undefined &&
+    journal.sourceAcceptedAtUtc === undefined &&
+    journal.bootId === undefined && journal.rootId === undefined &&
+    journal.stoppedEpoch === undefined && journal.bootIntent === undefined &&
+    journal.rootIntent === undefined &&
+    journal.outageStartedAtUtc === undefined &&
+    journal.recoveryStatus === undefined;
+}
+
 /** The online provider adapter has no source outage or recovery methods. */
 export interface BackupOperations {
   now(): Date;
@@ -171,6 +196,7 @@ export interface BackupOperations {
 
 export interface BackupRunControl {
   beforeCapture?: () => Promise<void>;
+  proveRetrySourceIdle?: () => Promise<void>;
   /** Runtime-only hook invoked after the final journal write. */
   afterCycle?: (cycle: BackupJournal) => Promise<void>;
 }
@@ -256,7 +282,7 @@ export function newBackupJournal(
 }
 
 function memberFor(
-  snapshot: BackupSnapshot,
+  snapshot: BackupPairInventory,
   id: string,
 ): { item: JsonRecord; kind: "boot" | "root" } | undefined {
   const boot = (snapshot.bootBackups ?? []).filter((item) => item.id === id);
@@ -305,7 +331,7 @@ function exactIds(value: unknown, label: string): string[] {
 }
 
 function findGroup(
-  snapshot: BackupSnapshot,
+  snapshot: BackupPairInventory,
   id: string,
 ): JsonRecord | undefined {
   const matches = (snapshot.volumeGroupBackups ?? []).filter((item) =>
@@ -317,7 +343,7 @@ function findGroup(
 
 function captureIdentityFromSnapshot(
   policy: BackupPolicy,
-  snapshot: BackupSnapshot,
+  snapshot: BackupPairInventory,
   groupBackupId: string,
   expectedSuffix?: string,
 ): OnlineCaptureIdentity {
@@ -385,7 +411,7 @@ function captureIdentityFromSnapshot(
 /** Validate an accepted pair against current inventory. Grouped pairs are
  * validated by actual group membership; names are never used for members. */
 export function validateBackupPairForPolicy(
-  snapshot: BackupSnapshot,
+  snapshot: BackupPairInventory,
   pair: BackupPair,
   source: BackupSource,
   policy?: BackupPolicy,
@@ -700,6 +726,26 @@ export async function runBackupCycle(
     !SUFFIX_PATTERN.test(journal.suffix) ||
     journal.suffix === journal.previousPair.suffix
   ) throw new Error("Backup journal belongs to another source or rotation");
+  const proveRetrySourceIdle = async (phase: ResumableBackupPhase) => {
+    if (journal.requiresSourceIdleProof === undefined) return;
+    if (
+      journal.requiresSourceIdleProof !== true || !control.proveRetrySourceIdle
+    ) {
+      throw new OnlineBackupBlockedError(
+        "Required Oracle retry source custody proof is unavailable",
+        phase,
+      );
+    }
+    try {
+      await control.proveRetrySourceIdle();
+    } catch {
+      throw new OnlineBackupRetryableError(
+        "Backblaze source custody is unproved before Oracle retry",
+        phase,
+        "external-read",
+      );
+    }
+  };
   let failureResumePhase: ResumableBackupPhase | undefined;
   const save = async (phase: BackupPhase = journal.phase) => {
     journal.phase = phase;
@@ -731,6 +777,7 @@ export async function runBackupCycle(
 
   try {
     if (journal.phase === "planned") {
+      await proveRetrySourceIdle("planned");
       const current = await snapshot();
       const limit = ceiling(policy, current);
       // A group creates exactly two member backup objects. Group-wrapper
@@ -764,11 +811,21 @@ export async function runBackupCycle(
         journal,
         current,
       );
+      if (
+        journal.requiresSourceIdleProof === true && groupBackupId &&
+        journal.volumeGroupBackupIntent !== true && !journal.volumeGroupBackupId
+      ) {
+        throw new OnlineBackupBlockedError(
+          "Unbound OCI group present before Oracle retry create",
+          "backing-up",
+        );
+      }
       if (!groupBackupId) {
         const limit = ceiling(policy, current);
         if (current.allBackupCount + 2 > limit) {
           throw new Error("Backup allowance changed before group creation");
         }
+        await proveRetrySourceIdle("backing-up");
         await control.beforeCapture?.();
         // This save is the durable create intent and completes before OCI sees
         // the request. The returned ID is saved by the next save before wait.
@@ -921,8 +978,12 @@ export async function runBackupCycle(
     }
   } catch (error) {
     const attemptedPhase = failureResumePhase ?? resumePhase;
-    const retryable = error instanceof OnlineBackupRetryableError &&
-      (error.resumePhase === undefined || error.resumePhase === attemptedPhase);
+    const serviceRetry = error instanceof SourceServiceContinuityError &&
+      attemptedPhase === "planned" && hasNoBackupEffects(journal);
+    if (serviceRetry) journal.requiresSourceIdleProof = true;
+    const retryable = (error instanceof OnlineBackupRetryableError &&
+      (error.resumePhase === undefined ||
+        error.resumePhase === attemptedPhase)) || serviceRetry;
     journal.failure = failureText(error);
     journal.retry = retryForFailure(
       retryBeforeAttempt,
