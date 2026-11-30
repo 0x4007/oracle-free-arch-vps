@@ -321,21 +321,87 @@ export function backupV2BridgeSourceProgram(
     !directory.startsWith("/var/tmp/arch-vps-file-backup/") ||
     directory.includes("..") || /[\r\n\0]/.test(directory)
   ) fail();
-  return [
+  // Take a second exact sample if the PID or cgroup disappears during the
+  // first one. A read failure alone must never represent terminal custody.
+  const program = [
     "set -eu",
+    "export LC_ALL=C",
     `test "$(cat /proc/sys/kernel/random/boot_id)" = ${
       shellQuote(gate.sourceBootId)
     }`,
-    "printf '__PROPS__\\n'",
-    `systemctl show ${
+    `pid=${id.mainPid}`,
+    `ticks=${shellQuote(id.mainStartTicks)}`,
+    `member=${shellQuote(id.cgroup)}`,
+    `invocation=${shellQuote(id.invocationId)}`,
+    'cgroup="/sys/fs/cgroup$member"',
+    "has_line() { [[ $'\\n'$1$'\\n' == *$'\\n'\"$2\"$'\\n'* ]]; }",
+    "read_manager() {",
+    `  props=$(systemctl show ${
       shellQuote(gate.unitName)
-    } --property=LoadState --property=ActiveState --property=SubState --property=Result --property=MainPID --property=ControlPID --property=InvocationID --property=ControlGroup`,
-    "printf '__PROCESS__\\n'",
-    `if test -r /proc/${id.mainPid}/stat; then cat /proc/${id.mainPid}/stat; cat /proc/${id.mainPid}/cgroup; fi`,
-    "printf '__CGROUP__\\n'",
-    `if test -d ${shellQuote("/sys/fs/cgroup" + id.cgroup)}; then cat ${
-      shellQuote("/sys/fs/cgroup" + id.cgroup + "/cgroup.events")
-    }; else printf 'ABSENT\\n'; fi`,
+    } --all --no-pager --property=LoadState --property=ActiveState --property=SubState --property=Result --property=MainPID --property=ControlPID --property=InvocationID --property=ControlGroup) || return 1`,
+    '  has_line "$props" LoadState=loaded && has_line "$props" "InvocationID=$invocation" || return 1',
+    "  terminal=false",
+    '  if has_line "$props" MainPID=0; then',
+    '    has_line "$props" ControlPID=0 || return 1',
+    '    { has_line "$props" SubState=exited || has_line "$props" SubState=failed; } || return 1',
+    '    { has_line "$props" "ControlGroup=$member" || has_line "$props" ControlGroup=; } || return 1',
+    "    terminal=true",
+    "  else",
+    '    has_line "$props" "MainPID=$pid" && has_line "$props" "ControlGroup=$member" || return 1',
+    "  fi",
+    "}",
+    "start_ticks() {",
+    "  local text=$1",
+    "  local -a fields",
+    '  [[ $text == "$pid ("*") "* ]] || return 75',
+    '  read -r -a fields <<< "${text##*) }"',
+    "  [[ ${fields[19]:-} =~ ^[1-9][0-9]{0,19}$ ]] || return 75",
+    '  printf "%s" "${fields[19]}"',
+    "}",
+    "read_process() {",
+    "  local first last membership start",
+    `  first=$(cat -- /proc/${id.mainPid}/stat 2>/dev/null) || return 75`,
+    '  start=$(start_ticks "$first") || return 75',
+    '  [[ $start == "$ticks" ]] || return 1',
+    `  membership=$(cat -- /proc/${id.mainPid}/cgroup 2>/dev/null) || return 75`,
+    '  [[ $membership == "0::$member" ]] || return 1',
+    `  last=$(cat -- /proc/${id.mainPid}/stat 2>/dev/null) || return 75`,
+    '  start=$(start_ticks "$last") || return 75',
+    '  [[ $start == "$ticks" ]] || return 1',
+    '  process=$(printf \'%s\\n%s\' "$first" "$membership")',
+    "}",
+    "observed=false",
+    "for attempt in 1 2; do",
+    "  if [[ $attempt == 2 ]]; then sleep 0.025; fi",
+    "  read_manager",
+    "  process=",
+    "  if [[ $terminal == false ]]; then",
+    "    if read_process; then :; else",
+    "      [[ $? == 75 ]] || exit 1",
+    "      continue",
+    "    fi",
+    "  fi",
+    "  if [[ -d $cgroup ]]; then",
+    '    events=$(cat -- "$cgroup/cgroup.events" 2>/dev/null) || continue',
+    "    if [[ $terminal == true ]]; then",
+    '      has_line "$events" "populated 0" || continue',
+    "    else",
+    '      has_line "$events" "populated 1" || continue',
+    "    fi",
+    "  elif [[ $terminal == true && ! -L $cgroup ]]; then",
+    '    missing=$(stat -- "$cgroup" 2>&1) && continue',
+    '    [[ $missing == *": No such file or directory" ]] || exit 1',
+    "    events=ABSENT",
+    "  else",
+    "    continue",
+    "  fi",
+    "  observed=true",
+    "  break",
+    "done",
+    "[[ $observed == true ]]",
+    'printf "%s\\n" __PROPS__ "$props" __PROCESS__',
+    'if [[ -n $process ]]; then printf "%s\\n" "$process"; fi',
+    'printf "%s\\n" __CGROUP__ "$events"',
     "printf '__STATUS__\\n'",
     `d=${shellQuote(directory)}`,
     'test "$(realpath "$d")" = "$d"',
@@ -359,6 +425,9 @@ export function backupV2BridgeSourceProgram(
       shellQuote(input.binding.defaultSocket)
     }; else printf 'ABSENT\\n'; fi`,
   ].join("\n");
+  return `exec /usr/bin/timeout --kill-after=1s 19s /bin/bash -s <<< ${
+    shellQuote(program)
+  }`;
 }
 export function decodeBackupV2BridgeSource(
   text: string,
@@ -399,6 +468,7 @@ export function decodeBackupV2BridgeSource(
     if (
       Number(props.MainPID) !== id.mainPid ||
       props.ControlGroup !== id.cgroup || process.length !== 2 ||
+      !process[0].startsWith(`${id.mainPid} (`) ||
       process[0].slice(process[0].lastIndexOf(")") + 2).trim().split(
           /\s+/,
         )[19] !== id.mainStartTicks ||

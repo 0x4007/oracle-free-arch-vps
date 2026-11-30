@@ -8,7 +8,10 @@ import {
 } from "./backup-v2-native-custody.ts";
 import {
   type BackupV2KernelCommand,
+  BackupV2KernelEvidenceError,
   readBackupV2KernelText,
+  readBackupV2MountNamespace,
+  readBackupV2ProcessIdentity,
   realBackupV2KernelCommand,
 } from "./backup-v2-kernel.ts";
 import {
@@ -49,12 +52,6 @@ export type BackupV2NativeSpawn = (
 ) => Promise<BackupV2TrackedProcess>;
 function fail(): never {
   throw new Error("Backup v2 native process custody incomplete");
-}
-function startTicks(stat: string, pid: number): string {
-  if (!stat.startsWith(`${pid} (`)) fail();
-  const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/);
-  if (!/^[1-9][0-9]{0,19}$/.test(fields[19] ?? "")) fail();
-  return fields[19];
 }
 async function acknowledge(stream: ReadableStream<Uint8Array>) {
   const reader = stream.getReader();
@@ -117,6 +114,7 @@ export function createBackupV2NativeProcessStarter(options: {
   const launch = options.launch ??
     ((command, options) => new Deno.Command(command, options).spawn());
   const registered = new Map<number, BackupV2RegisteredChild>();
+  let hadProducer = false;
   let writes: Promise<void> = Promise.resolve();
   const append = (record: BackupV2NativeCustodyRecord) => {
     const checked = validateBackupV2NativeCustodyRecord(record, gate);
@@ -127,26 +125,15 @@ export function createBackupV2NativeProcessStarter(options: {
   };
   const observe = async (pid: number, kind: BackupV2NativeKind) => {
     if (!Number.isSafeInteger(pid) || pid < 1) fail();
-    const before = startTicks(
-      await readBackupV2KernelText(`/proc/${pid}/stat`, run),
-      pid,
+    const boot = await readBackupV2KernelText(
+      "/proc/sys/kernel/random/boot_id",
+      run,
     );
-    const [boot, group] = await Promise.all([
-      readBackupV2KernelText("/proc/sys/kernel/random/boot_id", run),
-      readBackupV2KernelText(`/proc/${pid}/cgroup`, run),
-    ]);
-    const match = /^0::([^\n]+)\n?$/.exec(group);
-    if (
-      !match || before !== startTicks(
-          await readBackupV2KernelText(`/proc/${pid}/stat`, run),
-          pid,
-        )
-    ) fail();
+    const identity = await readBackupV2ProcessIdentity(pid, run);
     return {
       pid,
-      startTicks: before,
+      ...identity,
       bootId: boot.trim(),
-      cgroup: match[1],
       kind,
     };
   };
@@ -154,13 +141,10 @@ export function createBackupV2NativeProcessStarter(options: {
     pid: number,
     kind: Exclude<BackupV2NativeKind, "main">,
   ): Promise<BackupV2RegisteredChild> => {
-    if (registered.has(pid)) fail();
     const identity = await observe(pid, kind);
-    await append({ type: "CHILD", identity });
-    if (
-      identity.cgroup !== gate.custody!.cgroup &&
-      !identity.cgroup.startsWith(gate.custody!.cgroup + "/")
-    ) fail();
+    if (registered.get(pid)?.identity.startTicks === identity.startTicks) {
+      fail();
+    }
     let exited = false;
     const child = {
       identity,
@@ -176,21 +160,15 @@ export function createBackupV2NativeProcessStarter(options: {
       },
     };
     registered.set(pid, child);
+    await append({ type: "CHILD", identity });
+    hadProducer ||= kind === "unshare";
+    if (
+      identity.cgroup !== gate.custody!.cgroup &&
+      !identity.cgroup.startsWith(gate.custody!.cgroup + "/")
+    ) throw new BackupV2KernelEvidenceError("CUSTODY");
     return child;
   };
-  const namespace = async (pid: number) => {
-    const result = await run("/usr/bin/stat", [
-      "-Lc",
-      "%d %i",
-      "--",
-      `/proc/${pid}/ns/mnt`,
-    ]);
-    const match = /^(0|[1-9][0-9]{0,19}) ([1-9][0-9]{0,19})\n?$/.exec(
-      result.stdout,
-    );
-    if (result.code !== 0 || !match) fail();
-    return { device: match[1], inode: match[2] };
-  };
+  const namespace = (pid: number) => readBackupV2MountNamespace(pid, run);
   let unitNamespace: Awaited<ReturnType<typeof namespace>> | undefined;
   let hostNamespace: Awaited<ReturnType<typeof namespace>> | undefined;
   const same = (a: { device: string; inode: string }, b: typeof a) =>
@@ -211,7 +189,13 @@ export function createBackupV2NativeProcessStarter(options: {
       actual = await namespace(identity.pid);
     }
     const current = await observe(identity.pid, identity.kind);
-    if (JSON.stringify(current) !== JSON.stringify(identity)) fail();
+    if (
+      current.pid !== identity.pid ||
+      current.startTicks !== identity.startTicks ||
+      current.bootId !== identity.bootId ||
+      current.cgroup !== identity.cgroup ||
+      current.kind !== identity.kind
+    ) throw new BackupV2KernelEvidenceError("CUSTODY");
     await append({
       type: "MOUNT",
       namespace: {
@@ -309,6 +293,7 @@ export function createBackupV2NativeProcessStarter(options: {
         ? undefined
         : registered.get(child.pid);
       if (!known || known.identity.kind !== "unshare") fail();
+      if ("identity" in child && child.identity !== known.identity) fail();
       await recordNamespace("PRODUCER", known.identity);
     },
     async registerUnitNamespace() {
@@ -320,9 +305,7 @@ export function createBackupV2NativeProcessStarter(options: {
       if (
         !unitNamespace || !hostNamespace ||
         !same(unitNamespace, hostNamespace) ||
-        [...registered.values()].some((child) =>
-          child.identity.kind === "unshare"
-        )
+        hadProducer
       ) fail();
       const actual = await namespace(gate.custody!.mainPid);
       if (!same(actual, hostNamespace)) fail();

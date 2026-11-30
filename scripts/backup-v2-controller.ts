@@ -777,6 +777,7 @@ function logCancellationBlocked(
 type CaptureBackoff = {
   periodKey: string;
   attempts: number;
+  burstAttempts: number;
   failedAt: number;
   periodEnd: number;
   nextAttempt: number;
@@ -855,7 +856,7 @@ async function failedCaptureBackoff(
     const postBurst = next < burstDeadline
       ? burstDeadline + policy.cooldownMs
       : next;
-    if (index === 0 || index > 1 && attempt.requestedAt >= postBurst) {
+    if (index === 0 || attempt.requestedAt >= postBurst) {
       burstAttempts = 0;
       burstDeadline = attempt.failedAt + policy.burstDeadlineMs;
     }
@@ -875,6 +876,7 @@ async function failedCaptureBackoff(
   return {
     periodKey: window.periodKey,
     attempts: attempts.length,
+    burstAttempts,
     failedAt: Date.parse(job.updatedAtUtc),
     periodEnd: end,
     nextAttempt: next,
@@ -890,6 +892,101 @@ function nextCaptureAttemptAt(backoff: CaptureBackoff, now: number): number {
       ? burstDeadline + ONLINE_RETRY_POLICY.cooldownMs
       : nextAttempt;
   return Math.max(failedAt, Math.min(next, periodEnd));
+}
+
+type CutoverCaptureAdmission = {
+  periodKey: string;
+  sourceRevision: string;
+  record(job: BackupV2ControllerJob, checkedAt: Date): Promise<void>;
+};
+
+async function requestBackupV2Capture(
+  input: ControllerState | BackupV2ControllerState,
+  state: BackupV2ControllerState,
+  deps: BackupV2ControllerCapabilities,
+  backoff?: CaptureBackoff,
+  cutover?: CutoverCaptureAdmission,
+): Promise<BackupV2ControllerState> {
+  const eligibleAt = (now: Date) => {
+    const time = now.getTime();
+    return withinCatchUp(now) && !backupV2PeriodSatisfied(state, now) &&
+      (!cutover || weekWindow(now).periodKey === cutover.periodKey) &&
+      (!backoff || (time >= backoff.failedAt &&
+        (nextCaptureAttemptAt(backoff, time) <= time ||
+          cutover &&
+            backoff.burstAttempts < ONLINE_RETRY_POLICY.maximumAttempts)));
+  };
+  if (!eligibleAt(deps.now())) return state;
+  if (await deps.gate.read() !== null) {
+    throw new BackblazeReportError("B2_BACKUP_GATE_HELD");
+  }
+  await withBackblazeReportReason(
+    "B2_BACKUP_ADMISSION_BLOCKED",
+    () => deps.admit(state.legacy, !cutover),
+  );
+  await deps.archive(input);
+  const admissionTime = deps.now();
+  if (!eligibleAt(admissionTime)) return state;
+  const window = weekWindow(admissionTime);
+  const settings = validateBackupV2WorkerSettings(
+    await deps.create(window.periodKey),
+  );
+  const request = settings.envelope.request;
+  if (
+    request.periodKey !== window.periodKey ||
+    cutover && request.sourceRevision !== cutover.sourceRevision
+  ) fail();
+  // A request being prepared during rollover has no launch intent yet.
+  const requestedAt = Date.parse(request.requestedAtUtc);
+  if (
+    requestedAt >= Date.parse(window.endAtUtc) ||
+    requestedAt < Date.parse(window.startAtUtc) ||
+    !cutover && backoff &&
+      nextCaptureAttemptAt(backoff, requestedAt) > requestedAt
+  ) return state;
+  if (state.job) {
+    const previous = state.job.settings;
+    const oldGates = [previous.workerGate.gateId, previous.verifierGate.gateId];
+    if (
+      request.jobId === previous.envelope.request.jobId ||
+      request.captureId === previous.envelope.request.captureId ||
+      oldGates.includes(settings.workerGate.gateId) ||
+      oldGates.includes(settings.verifierGate.gateId)
+    ) fail();
+  }
+  const predecessor = {
+    format: input.schemaVersion === 1
+      ? "backup-v1" as const
+      : "backup-v2" as const,
+    jobId: state.job?.settings.envelope.request.jobId ??
+      state.legacy.job?.envelope.request.jobId ?? null,
+    sha256: backupV2ArtifactSha256(backupV2ArtifactBytes(input)),
+  };
+  const checkedAt = deps.now();
+  const next = validateBackupV2ControllerState({
+    ...state,
+    job: {
+      settings,
+      phase: "REQUESTED",
+      activeKind: "worker",
+      predecessor,
+      workerGate: settings.workerGate,
+      verifierGate: settings.verifierGate,
+      workerStatus: null,
+      verifierStatus: null,
+      workerResult: null,
+      workerResultBytes: null,
+      verified: null,
+      updatedAtUtc: checkedAt.toISOString(),
+    },
+  });
+  if (cutover) {
+    if (!eligibleAt(checkedAt)) return state;
+    await cutover.record(next.job!, checkedAt);
+    if (!eligibleAt(deps.now())) return state;
+  }
+  await deps.persist(next);
+  return next;
 }
 
 export function normalizeBackupV2ControllerState(
@@ -982,76 +1079,7 @@ export async function stepBackupV2Controller(
       state.job.settings.envelope.request.periodKey !==
         weekWindow(now).periodKey
   ) {
-    if (!withinCatchUp(now) || backupV2PeriodSatisfied(state, now)) {
-      return state;
-    }
-    if (await deps.gate.read() !== null) {
-      throw new BackblazeReportError("B2_BACKUP_GATE_HELD");
-    }
-    await withBackblazeReportReason(
-      "B2_BACKUP_ADMISSION_BLOCKED",
-      () => deps.admit(state.legacy, true),
-    );
-    await deps.archive(input);
-    const admissionTime = deps.now();
-    const admissionMs = admissionTime.getTime();
-    if (
-      retryFailed &&
-        nextCaptureAttemptAt(retryFailed, admissionMs) > admissionMs ||
-      backupV2PeriodSatisfied(state, admissionTime)
-    ) return state;
-    const window = weekWindow(admissionTime);
-    const settings = validateBackupV2WorkerSettings(
-      await deps.create(window.periodKey),
-    );
-    if (settings.envelope.request.periodKey !== window.periodKey) {
-      fail();
-    }
-    // A request being prepared during rollover has no launch intent yet.
-    const requestedAt = Date.parse(settings.envelope.request.requestedAtUtc);
-    if (
-      requestedAt >= Date.parse(window.endAtUtc) ||
-      requestedAt < Date.parse(window.startAtUtc) ||
-      retryFailed &&
-        nextCaptureAttemptAt(retryFailed, requestedAt) > requestedAt
-    ) return state;
-    if (state.job) {
-      const previous = state.job.settings,
-        oldGates = [previous.workerGate.gateId, previous.verifierGate.gateId];
-      if (
-        settings.envelope.request.jobId === previous.envelope.request.jobId ||
-        settings.envelope.request.captureId ===
-          previous.envelope.request.captureId ||
-        oldGates.includes(settings.workerGate.gateId) ||
-        oldGates.includes(settings.verifierGate.gateId)
-      ) fail();
-    }
-    const predecessor = {
-      format: (input as { schemaVersion: number }).schemaVersion === 1
-        ? "backup-v1" as const
-        : "backup-v2" as const,
-      jobId: state.job?.settings.envelope.request.jobId ??
-        state.legacy.job?.envelope.request.jobId ?? null,
-      sha256: backupV2ArtifactSha256(backupV2ArtifactBytes(input)),
-    };
-    state = {
-      ...state,
-      job: {
-        settings,
-        phase: "REQUESTED",
-        activeKind: "worker",
-        predecessor,
-        workerGate: settings.workerGate,
-        verifierGate: settings.verifierGate,
-        workerStatus: null,
-        verifierStatus: null,
-        workerResult: null,
-        workerResultBytes: null,
-        verified: null,
-        updatedAtUtc: deps.now().toISOString(),
-      },
-    };
-    return await save();
+    return await requestBackupV2Capture(input, state, deps, retryFailed);
   }
   const job = state.job;
   job.updatedAtUtc = now.toISOString();
@@ -1656,6 +1684,187 @@ export async function reconcileBackupV2Failure(
   return next;
 }
 
+export interface BackupV2CutoverRetryBinding {
+  failure: BackupV2FailureRecoveryBinding;
+  periodKey: string;
+  replacementRevision: string;
+}
+
+const cutoverRetryPath = (jobId: string) =>
+  `${PIP_JOB_EVIDENCE_PATH}/${jobId}/cutover-retry.json`;
+
+function cutoverRetryReceipt(
+  binding: BackupV2CutoverRetryBinding,
+  job: BackupV2ControllerJob,
+  preparedAtUtc: string,
+  normalNextAttemptAtUtc: string,
+) {
+  const { request, requestSha256 } = job.settings.envelope;
+  if (
+    job.predecessor.format !== "backup-v2" ||
+    job.predecessor.jobId !== binding.failure.jobId ||
+    request.jobId === binding.failure.jobId ||
+    request.sourceRevision !== binding.replacementRevision ||
+    request.periodKey !== binding.periodKey
+  ) fail();
+  for (const time of [preparedAtUtc, normalNextAttemptAtUtc]) {
+    if (typeof time !== "string" || new Date(time).toISOString() !== time) {
+      fail();
+    }
+  }
+  return {
+    schemaVersion: 1,
+    binding,
+    predecessorSha256: job.predecessor.sha256,
+    replacementJobId: request.jobId,
+    replacementCaptureId: request.captureId,
+    replacementRequestSha256: requestSha256,
+    preparedAtUtc,
+    normalNextAttemptAtUtc,
+  };
+}
+
+async function verifyBackupV2CutoverRelease(
+  deps: PiDeps,
+  revision: string,
+): Promise<void> {
+  if ((await loadDeployment(deps)).sourceRevision !== revision) fail();
+  const piRelease = await installBackupV2PiRelease(deps, revision);
+  const bytes = await Deno.readFile(`${piRelease}/release.json`);
+  const manifest = validateReleaseManifest(
+    JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+    revision,
+  );
+  const digests = manifest.files.map(({ path, sha256 }) => `${sha256}  ${path}`)
+    .join("\n");
+  const check = [
+    "set -euo pipefail",
+    "release=" + shellQuote(`${RELEASES_ROOT}/${revision}`),
+    'for dir in "${release%/*/*}" "${release%/*}" "$release" "$release/scripts"; do',
+    '  [[ -d "$dir" && ! -L "$dir" && $(realpath -e -- "$dir") == "$dir" && $(stat -c %u:%g:%a -- "$dir") == 0:0:700 ]]',
+    "done",
+    'cd "$release"',
+    "check_file() {",
+    '  [[ -f "$1" && ! -L "$1" && $(stat -c %u:%g:%a:%h -- "$1") == 0:0:600:1 ]]',
+    "}",
+    "check_file release.json",
+    "printf '%s\\n' " +
+    shellQuote(`${backupV2ArtifactSha256(bytes)}  release.json`) +
+    " | sha256sum --check --strict --status",
+    "digests=" + shellQuote(digests),
+    'while read -r digest path; do check_file "$path"; done <<< "$digests"',
+    'sha256sum --check --strict --status <<< "$digests"',
+  ].join("\n");
+  if ((await deps.remote.root(check)).code !== 0) fail();
+}
+
+/** Only the explicit supervisor CLI calls this. Publish one ordinary request
+ * under the existing lock. The scheduled service owns launch and retention. */
+export async function admitBackupV2CutoverRetry(
+  binding: BackupV2CutoverRetryBinding,
+  {
+    deps = realPiDeps(),
+    controllerDir = async () => {
+      const lock = await Deno.lstat(CONTROLLER_LOCK_PATH);
+      if (!lock.isFile || lock.isSymlink) fail();
+      return await Deno.realPath(".");
+    },
+    verifyRelease = verifyBackupV2CutoverRelease,
+    caps,
+  }: {
+    deps?: PiDeps;
+    controllerDir?: () => Promise<string>;
+    verifyRelease?: (deps: PiDeps, revision: string) => Promise<void>;
+    caps?: BackupV2ControllerCapabilities;
+  } = {},
+) {
+  const { failure, periodKey, replacementRevision } = binding;
+  if (
+    !/^[0-9a-f]{40}$/.test(replacementRevision) ||
+    replacementRevision === failure.sourceRevision ||
+    await controllerDir() !== PI_CONTROLLER_CWD
+  ) fail();
+  return await deps.lock(CONTROLLER_LOCK_PATH, async () => {
+    const input = await deps.private.read<BackupV2ControllerState>(
+      CONTROLLER_STATE_PATH,
+    );
+    if (!input) fail();
+    const state = validateBackupV2ControllerState(input), job = state.job;
+    if (!job || weekWindow(deps.now()).periodKey !== periodKey) fail();
+    const request = job.settings.envelope.request;
+    if (request.jobId !== failure.jobId) {
+      const saved = await deps.private.read<
+        ReturnType<typeof cutoverRetryReceipt>
+      >(
+        cutoverRetryPath(request.jobId),
+      );
+      if (!saved) fail();
+      const receipt = cutoverRetryReceipt(
+        binding,
+        job,
+        saved.preparedAtUtc,
+        saved.normalNextAttemptAtUtc,
+      );
+      same(saved, receipt);
+      return {
+        status: "B2_CUTOVER_RETRY_ALREADY_ADMITTED" as const,
+        ...receipt,
+      };
+    }
+    if (
+      job.phase !== "FAILED" || request.periodKey !== periodKey ||
+      backupV2PeriodSatisfied(state, deps.now())
+    ) fail();
+    const { gate, status } = checkFailureBinding(state, failure);
+    if (await readBackupRuntimeGate(deps.private) !== null) {
+      throw new BackblazeReportError("B2_BACKUP_GATE_HELD");
+    }
+    if (!await backupV2MaintenanceSettled(deps.private)) {
+      throw new BackblazeReportError("B2_RETENTION_CUSTODY_UNPROVED");
+    }
+    const { realBackupV2BridgeRuntime } = await import(
+      "./backup-v2-bridge-runtime.ts"
+    );
+    const runtime = caps ?? realBackupV2ControllerCapabilities(
+      { ...deps, reconcileScheduledClaim: undefined },
+      realBackupV2BridgeRuntime(deps),
+    );
+    if (!await runtime.failure.proved(gate, status)) {
+      throw new BackblazeReportError("B2_BACKUP_SOURCE_CUSTODY_UNPROVED");
+    }
+    const backoff = await withBackblazeReportReason(
+      "B2_CONTROLLER_STATE_UNREADABLE",
+      () => failedCaptureBackoff(job, runtime),
+    );
+    await withBackblazeReportReason(
+      "B2_DEPLOYMENT_UNPROVED",
+      () => verifyRelease(deps, replacementRevision),
+    );
+    let receipt: ReturnType<typeof cutoverRetryReceipt> | undefined;
+    const next = await requestBackupV2Capture(input, state, runtime, backoff, {
+      periodKey,
+      sourceRevision: replacementRevision,
+      async record(successor, checkedAt) {
+        receipt = cutoverRetryReceipt(
+          binding,
+          successor,
+          checkedAt.toISOString(),
+          new Date(nextCaptureAttemptAt(backoff, checkedAt.getTime()))
+            .toISOString(),
+        );
+        // The intent is durable before the controller can expose this request.
+        // A crash before publication leaves the old failure eligible for re-entry.
+        await deps.private.write(
+          cutoverRetryPath(receipt.replacementJobId),
+          receipt,
+        );
+      },
+    });
+    if (!receipt || !next.job || next.job.phase !== "REQUESTED") fail();
+    return { status: "B2_CUTOVER_RETRY_ADMITTED" as const, ...receipt };
+  });
+}
+
 /** Explicit recovery after exact cancellation/settlement. Unknown failures are
  * never automatically retried. The complete failed state remains archived. */
 export async function resumeBackupV2ControllerJob(
@@ -2065,12 +2274,21 @@ const observeReadOnly = async (command, args) => {
     return [BigInt("0x" + entry[1]), BigInt("0x" + entry[2]), BigInt(entry[3])]
       .every((part, index) => part === wanted[index]);
   }) : false;
-  const deleted = await read("/usr/bin/find", [
+  const deletedArgs = [
     "/proc", "-ignore_readdir_race", "-maxdepth", "3", "-regextype", "posix-extended",
     "(", "-path", "/proc", "-o", "-regex", "/proc/[0-9]+(/fd)?", ")", "-o",
     "(", "-regex", "/proc/[0-9]+/fd/[0-9]+", "-lname",
     gate.sourceLockPath + " (deleted)", "-printf", "x", "-quit", ")", "-o", "-prune"
-  ]);
+  ];
+  let deleted;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await realBackupV2KernelCommand("/usr/bin/find", deletedArgs);
+    if (result.code === 0 && result.stderr === "") {
+      deleted = result.stdout;
+      break;
+    }
+    if (result.stdout !== "") throw Error("Changed deleted lock custody");
+  }
   if (await inode() !== before || !["", "x"].includes(deleted)) {
     throw Error("Changed lock custody");
   }

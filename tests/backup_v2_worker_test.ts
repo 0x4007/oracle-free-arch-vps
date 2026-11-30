@@ -4,6 +4,7 @@ import {
   observeBackupV2Capacity,
 } from "../scripts/backup-v2-worker.ts";
 import { BACKUP_V2_RUNTIME_LEASE_BYTES } from "../scripts/backup-v2-runtime-lease.ts";
+import { classifyBackupV2Failure } from "../scripts/backup-v2-supervisor.ts";
 
 function equal(actual: unknown, expected: unknown) {
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
@@ -212,5 +213,41 @@ Deno.test("capacity never retries a missing or denied primary root, or continues
     };
     await rejects(() => observeBackupV2Capacity(f.gate, "cgroup", [], f.io));
     equal(fault === "replaced" ? removed : primaryReads === 1, true);
+  }
+});
+
+Deno.test("capacity classifies own-root, workspace deadline and statfs errors without copying private messages", async () => {
+  for (
+    const kind of [
+      "WORKSPACE_IDENTITY_UNPROVED",
+      "WORKSPACE_OBSERVATION_BOUNDED",
+      "WORKSPACE_STATFS_UNPROVED",
+    ]
+  ) {
+    const { io, gate } = fixture();
+    if (kind === "WORKSPACE_IDENTITY_UNPROVED") {
+      io.lstat = () => {
+        throw new Deno.errors.NotFound("private workspace path");
+      };
+    }
+    if (kind === "WORKSPACE_OBSERVATION_BOUNDED") {
+      let clock = 0;
+      io.now = () => clock += 5001;
+    }
+    if (kind === "WORKSPACE_STATFS_UNPROVED") {
+      io.statfs = () => {
+        throw Error("private filesystem path");
+      };
+    }
+    try {
+      await observeBackupV2Capacity(gate, "cgroup", [], io);
+    } catch (error) {
+      equal(classifyBackupV2Failure(error), {
+        errorClass: "BackupV2CapacityObservationError",
+        kind,
+      });
+      continue;
+    }
+    throw Error("Expected a typed observation refusal");
   }
 });

@@ -103,6 +103,7 @@ function fixture(options: {
   let errors!: ReadableStreamDefaultController<Uint8Array>;
   let output!: ReadableStreamDefaultController<Uint8Array>;
   let ended = false, first = true, namespaceReads = 0;
+  let childStart = 124;
   const finish = (code = 0) => {
     if (ended) return;
     ended = true;
@@ -175,9 +176,9 @@ function fixture(options: {
       let stdout = "";
       if (command === "/usr/bin/stat") {
         const pid = Number(/\/proc\/(\d+)\//.exec(args.at(-1)!)![1]);
-        stdout = `4 ${
+        stdout = `4:${
           pid === 1 ? 1 : pid === 101 ? 10 : ++namespaceReads === 1 ? 10 : 11
-        }\n`;
+        }`;
       } else {
         const path = args.at(-1)!;
         if (path.endsWith("boot_id")) stdout = id + "\n";
@@ -186,15 +187,45 @@ function fixture(options: {
         } else {
           const pid = Number(/\/proc\/(\d+)\//.exec(path)![1]);
           stdout = `${pid} (fixture) S 101 ${Array(17).fill("0").join(" ")} ${
-            pid === 101 ? 123 : 124
+            pid === 101 ? 123 : childStart
           }\n`;
         }
       }
       return Promise.resolve({ code: 0, stdout, stderr: "" });
     },
   });
-  return { starter, records, events, raw, finish };
+  return {
+    starter,
+    records,
+    events,
+    raw,
+    finish,
+    setChildStart: (value: number) => childStart = value,
+  };
 }
+
+Deno.test("native registration distinguishes a fresh use of the same PID from duplicate custody", async () => {
+  const f = fixture();
+  const first = await f.starter.registerChild(102, "curl");
+  await first.exit({ code: 0 });
+  await rejects(() => f.starter.registerChild(102, "curl"));
+  f.setChildStart(125);
+  const second = await f.starter.registerChild(102, "curl");
+  await second.exit({ code: 0 });
+  deepEqual(
+    f.records.map((entry) =>
+      "identity" in entry
+        ? [entry.type, entry.identity.pid, entry.identity.startTicks]
+        : [entry.type]
+    ),
+    [
+      ["CHILD", 102, "124"],
+      ["EXIT", 102, "124"],
+      ["CHILD", 102, "125"],
+      ["EXIT", 102, "125"],
+    ],
+  );
+});
 
 Deno.test("native starter fsyncs birth before START and preserves split ACK binary bytes and EOF", async () => {
   const birth = deferred<void>(), exit = deferred<void>();

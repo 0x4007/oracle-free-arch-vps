@@ -78,9 +78,11 @@ import {
 import { createBackupV2FileObjectReader } from "./backup-v2-recovery.ts";
 import {
   type BackupV2CapacityObservation,
+  BackupV2CapacityObservationError,
   backupV2FailureEvidence,
   BackupV2Supervisor,
   type BackupV2SupervisorFailure,
+  type BackupV2SupervisorIdentity,
   type BackupV2SupervisorObservation,
   createBackupV2Notifier,
 } from "./backup-v2-supervisor.ts";
@@ -109,9 +111,11 @@ import { createBackupV2NativeProcessStarter } from "./backup-v2-native-process.t
 import { spawnBackupV2GpgDecrypt } from "./backup-v2-decrypt.ts";
 import {
   backupV2DeletedHandleBytes,
+  BackupV2KernelEvidenceError,
   type BackupV2KernelObservationOptions,
   observeBackupV2Kernel,
   readBackupV2KernelText,
+  readBackupV2ProcessIdentity,
 } from "./backup-v2-kernel.ts";
 import {
   BACKUP_V2_PROTECTION_SOURCE_BASE,
@@ -1103,17 +1107,13 @@ async function atomicArtifact(
 async function ownExecution(gate: BackupV2Gate): Promise<BackupV2Gate> {
   const boot = (await readBackupV2KernelText("/proc/sys/kernel/random/boot_id"))
     .trim();
-  const cgroup = (await readBackupV2KernelText(`/proc/${Deno.pid}/cgroup`))
-    .trim().split(
-      "\n",
-    ).find((line) => line.startsWith("0::"))?.slice(3);
-  const process = await readBackupV2KernelText(`/proc/${Deno.pid}/stat`),
-    mainStartTicks = process.slice(process.lastIndexOf(")") + 2).split(" ")[19];
+  const { startTicks: mainStartTicks, cgroup } =
+    await readBackupV2ProcessIdentity(Deno.pid);
   const invocationId = Deno.env.get("INVOCATION_ID");
   if (
     boot !== gate.sourceBootId ||
     cgroup !== `${GATE_BACKUP_CGROUP_ROOT}/${gate.unitName}`
-  ) fail();
+  ) throw new BackupV2KernelEvidenceError("CUSTODY");
   return validateBackupV2Gate({
     ...gate,
     state: "ACTIVE",
@@ -1229,7 +1229,7 @@ export function backupV2CapacityRoots(
       !/^\/(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+$/.test(path) ||
       path.split("/").some((part) => part === "." || part === "..")
     )
-  ) fail();
+  ) throw new BackupV2CapacityObservationError("WORKSPACE_IDENTITY_UNPROVED");
   return roots.filter((path) =>
     !roots.some((parent) => parent !== path && path.startsWith(parent + "/"))
   );
@@ -1242,11 +1242,22 @@ export async function observeBackupV2Capacity(
   cgroup: string,
   additionalRoots: readonly string[] = [],
   io: BackupV2CapacityIO = capacityIO,
+  expectedMain?: Pick<BackupV2SupervisorIdentity, "mainPid" | "mainStartTicks">,
 ): Promise<BackupV2CapacityObservation> {
-  const clock = io.now ?? (() => performance.now()), deadline = clock() + 5000;
+  const clock = io.now ?? (() => performance.now());
+  let latest = clock();
+  const deadline = latest + 5000;
   const budget = () => {
     const now = clock();
-    if (!Number.isFinite(now) || now < 0 || now >= deadline) fail();
+    if (
+      !Number.isFinite(latest) || latest < 0 || !Number.isFinite(now) ||
+      now < latest || now >= deadline
+    ) {
+      throw new BackupV2CapacityObservationError(
+        "WORKSPACE_OBSERVATION_BOUNDED",
+      );
+    }
+    latest = now;
   };
   const absent = (error: unknown) =>
     error instanceof Deno.errors.NotFound ||
@@ -1254,37 +1265,58 @@ export async function observeBackupV2Capacity(
   let allocated = 0, entries = 0;
   const seen = new Set<string>();
   budget();
-  const primary = await io.lstat(directory);
-  if (!primary.isDirectory() || primary.isSymbolicLink()) fail();
+  const primaryStat = async () => {
+    try {
+      const value = await io.lstat(directory);
+      if (value.isDirectory() && !value.isSymbolicLink()) return value;
+    } catch { /* No usable identity was read. */ }
+    throw new BackupV2CapacityObservationError("WORKSPACE_IDENTITY_UNPROVED");
+  };
+  const primary = await primaryStat();
   const assertPrimary = async () => {
     budget();
-    const current = await io.lstat(directory);
-    if (
-      !current.isDirectory() || current.isSymbolicLink() ||
-      current.dev !== primary.dev || current.ino !== primary.ino
-    ) fail();
+    const current = await primaryStat();
+    if (current.dev !== primary.dev || current.ino !== primary.ino) {
+      throw new BackupV2CapacityObservationError("WORKSPACE_IDENTITY_UNPROVED");
+    }
     budget();
   };
   const vanished = new Set<unknown>();
   const walk = async (path: string, depth: number): Promise<void> => {
     budget();
-    if (++entries > 10_000 || depth > 32) fail();
+    if (++entries > 10_000 || depth > 32) {
+      throw new BackupV2CapacityObservationError(
+        "WORKSPACE_OBSERVATION_BOUNDED",
+      );
+    }
     try {
       const info = await io.lstat(path);
       budget();
       if (
         info.isSymbolicLink() || info.dev !== primary.dev || info.blocks < 0n
-      ) fail();
+      ) {
+        throw new BackupV2CapacityObservationError(
+          "WORKSPACE_IDENTITY_UNPROVED",
+        );
+      }
       const key = `${info.dev}:${info.ino}`;
       if (seen.has(key)) return;
       seen.add(key);
       allocated += Number(info.blocks * 512n);
-      if (!Number.isSafeInteger(allocated)) fail();
+      if (!Number.isSafeInteger(allocated)) {
+        throw new BackupV2CapacityObservationError(
+          "WORKSPACE_ACCOUNTING_UNPROVED",
+        );
+      }
       if (info.isDirectory()) {
         for await (const child of io.entries(path)) {
           if (
             !child || child.includes("/") || child === "." || child === ".."
-          ) fail();
+          ) {
+            throw new BackupV2CapacityObservationError(
+              "WORKSPACE_IDENTITY_UNPROVED",
+            );
+          }
           await walk(`${path}/${child}`, depth + 1);
         }
       }
@@ -1318,7 +1350,10 @@ export async function observeBackupV2Capacity(
     } catch (error) {
       // WAL/shm removal restarts the entire walk with fresh inode accounting,
       // sharing one time/entry budget; no partial count is accepted.
-      if (!vanished.has(error) || attempt >= 2) throw error;
+      if (error instanceof BackupV2CapacityObservationError) throw error;
+      if (!vanished.has(error) || attempt >= 2) {
+        throw new BackupV2CapacityObservationError("WORKSPACE_READ_UNPROVED");
+      }
       await assertPrimary();
     }
   }
@@ -1326,27 +1361,35 @@ export async function observeBackupV2Capacity(
   const {
     workspaceHeldDeletedBytes: workspaceDeleted,
     sourceHeldDeletedBytes: sourceDeleted,
-  } = await io.deleted(directory, cgroup);
+  } = await io.deleted(directory, cgroup, undefined, undefined, expectedMain);
   budget();
   if (
     ![workspaceDeleted, sourceDeleted].every((value) =>
       Number.isSafeInteger(value) && value >= 0
     )
-  ) fail();
+  ) throw new BackupV2CapacityObservationError("WORKSPACE_ACCOUNTING_UNPROVED");
   const workspaceHeldDeletedBytes = workspaceDeleted + sourceDeleted;
-  const fs = await io.statfs(directory);
-  budget();
-  const availableBytes = Number(fs.bavail * fs.bsize),
+  let availableBytes: number, freeInodes: number;
+  try {
+    const fs = await io.statfs(directory);
+    availableBytes = Number(fs.bavail * fs.bsize);
     freeInodes = Number(fs.ffree);
+  } catch {
+    throw new BackupV2CapacityObservationError("WORKSPACE_STATFS_UNPROVED");
+  }
+  budget();
   if (
-    ![
+    ![availableBytes, freeInodes].every((value) =>
+      Number.isSafeInteger(value) && value >= 0
+    )
+  ) {
+    throw new BackupV2CapacityObservationError("WORKSPACE_STATFS_UNPROVED");
+  }
+  if (
+    !Number.isSafeInteger(
       allocated + workspaceHeldDeletedBytes + BACKUP_V2_RUNTIME_LEASE_BYTES,
-      availableBytes,
-      freeInodes,
-    ].every((
-      value,
-    ) => Number.isSafeInteger(value) && value >= 0)
-  ) fail();
+    )
+  ) throw new BackupV2CapacityObservationError("WORKSPACE_ACCOUNTING_UNPROVED");
   return {
     observedMonotonicMs: performance.now(),
     availableBytes,
@@ -1571,6 +1614,8 @@ export async function runBackupV2RemoteWorker(
           directory,
           gate.custody!.cgroup,
           [...activeRoots],
+          capacityIO,
+          gate.custody!,
         );
         lastObservation = {
           identity: gate.custody!,

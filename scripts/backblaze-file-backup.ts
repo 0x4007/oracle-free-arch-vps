@@ -4111,6 +4111,15 @@ export async function proveBackblazeSourceIdle(
       return `  [[ ! -e ${path} && ! -L ${path} ]]`;
     })
     : [];
+  const deletedLockProbe = [
+    "for attempt in 1 2; do",
+    `  if found=$(find /proc -ignore_readdir_race -maxdepth 3 -regextype posix-extended \\( -path /proc -o -regex '/proc/[0-9]+(/fd)?' \\) -o \\( -regex '/proc/[0-9]+/fd/[0-9]+' -lname "$1 (deleted)" -printf DELETED_SOURCE_LOCK -quit \\) -o -prune 2>&1); then`,
+    '    test -z "$found"; exit $?',
+    "  fi",
+    '  case "$found" in *DELETED_SOURCE_LOCK*) exit 1 ;; esac',
+    "done",
+    "exit 1",
+  ].join("\n");
   const probe = (historical: LegacyTerminalUnit[] = []) =>
     remote.root([
       "set -euo pipefail",
@@ -4176,13 +4185,14 @@ export async function proveBackblazeSourceIdle(
           "  fi",
           "}",
           "prove_loaded_units() {",
-          "  local deleted loaded unit",
+          "  local loaded unit",
           "  local -a unknown=()",
           '  test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"',
           // Descend from the stable procfs root. A PID or descriptor can
           // disappear between directory enumeration and lookup.
-          `  deleted=$(timeout 10s find /proc -ignore_readdir_race -maxdepth 3 -regextype posix-extended \\( -path /proc -o -regex '/proc/[0-9]+(/fd)?' \\) -o \\( -regex '/proc/[0-9]+/fd/[0-9]+' -lname "$lock (deleted)" -printf x -quit \\) -o -prune)`,
-          '  test -z "$deleted"',
+          `  timeout 10s bash -c ${
+            shellQuote(deletedLockProbe)
+          } deleted-source-lock "$lock"`,
           "  loaded=$(systemctl list-units --all --type=service --no-legend --plain --no-pager 'arch-vps-b2-*.service')",
           "  while read -r unit _; do",
           '    test -n "$unit" || continue',

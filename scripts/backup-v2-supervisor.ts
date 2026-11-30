@@ -13,7 +13,10 @@ import {
 import {
   type BackupV2KernelDiagnostic,
   backupV2KernelDiagnostic,
+  type BackupV2KernelObservationFailure,
+  backupV2KernelObservationFailure,
   validateBackupV2KernelDiagnostic,
+  validateBackupV2KernelObservationFailure,
 } from "./backup-v2-kernel.ts";
 
 /** Internal service plumbing only; m08 must grant this exact FFI path, never -A. */
@@ -231,8 +234,16 @@ const failureClasses = [
   "BackupV2KernelEvidenceError",
   "BackupV2TransportError",
   "BackupV2CapacityGuardError",
+  "BackupV2CapacityObservationError",
   "BackupV2TarDiagnosticError",
 ];
+const capacityObservationReasons = [
+  "WORKSPACE_IDENTITY_UNPROVED",
+  "WORKSPACE_READ_UNPROVED",
+  "WORKSPACE_OBSERVATION_BOUNDED",
+  "WORKSPACE_ACCOUNTING_UNPROVED",
+  "WORKSPACE_STATFS_UNPROVED",
+] as const;
 const failureKinds = [
   "ABSENT",
   "UNREADABLE",
@@ -254,6 +265,7 @@ const failureKinds = [
   "TAR_EXIT_STATUS",
   "TAR_UNCLASSIFIED_DIAGNOSTIC",
   "TAR_DRIFT_UNPROVED",
+  ...capacityObservationReasons,
 ];
 const failureReasons = [
   "CANCELLED",
@@ -266,15 +278,28 @@ const failureReasons = [
   "PROGRESS_TIMESTAMP_REUSED",
   "OBSERVATION_OR_NOTIFICATION_UNPROVED",
 ];
+const kernelFailureReasons: Readonly<Record<string, string>> = Object.freeze({
+  ABSENT: "KERNEL_EVIDENCE_ABSENT",
+  UNREADABLE: "KERNEL_EVIDENCE_UNREADABLE",
+  BOUNDED: "KERNEL_EVIDENCE_BOUNDED",
+  MALFORMED: "KERNEL_EVIDENCE_MALFORMED",
+  CUSTODY: "KERNEL_EVIDENCE_CUSTODY",
+});
 export interface BackupV2SupervisorFailure {
   stage: typeof failureStages[number];
   errorClass: string;
   kind: string | null;
   kernelEvidence?: BackupV2KernelDiagnostic;
+  kernelObservation?: BackupV2KernelObservationFailure;
 }
 class BackupV2CapacityGuardError extends Error {
   constructor(readonly kind: string) {
     super("Backup capacity guard rejected");
+  }
+}
+export class BackupV2CapacityObservationError extends Error {
+  constructor(readonly kind: typeof capacityObservationReasons[number]) {
+    super("Backup capacity observation unproved");
   }
 }
 /** Never retain message, stack, URLs, headers or arbitrary exception fields. */
@@ -282,6 +307,7 @@ export function classifyBackupV2Failure(error: unknown): {
   errorClass: string;
   kind: string | null;
   kernelEvidence?: BackupV2KernelDiagnostic;
+  kernelObservation?: BackupV2KernelObservationFailure;
 } {
   let errorClass = "UNKNOWN", kind: string | null = null;
   try {
@@ -301,7 +327,13 @@ export function classifyBackupV2Failure(error: unknown): {
     return { errorClass: "UNKNOWN", kind: null };
   }
   const kernelEvidence = backupV2KernelDiagnostic(error);
-  return { errorClass, kind, ...(kernelEvidence ? { kernelEvidence } : {}) };
+  const kernelObservation = backupV2KernelObservationFailure(error);
+  return {
+    errorClass,
+    kind,
+    ...(kernelEvidence ? { kernelEvidence } : {}),
+    ...(kernelObservation ? { kernelObservation } : {}),
+  };
 }
 export function backupV2FailureEvidence(input: {
   identity: BackupV2SupervisorIdentity;
@@ -347,6 +379,19 @@ export function backupV2FailureEvidence(input: {
   }
   const detail = input.supervisorFailure;
   const classified = detail ?? classifyBackupV2Failure(input.reason);
+  const kernelReason =
+    classified.errorClass === "BackupV2KernelEvidenceError" &&
+      classified.kind !== null &&
+      Object.hasOwn(kernelFailureReasons, classified.kind)
+      ? kernelFailureReasons[classified.kind]
+      : undefined;
+  const kernelObservation = validateBackupV2KernelObservationFailure(
+    classified.kernelObservation,
+  );
+  const capacityReason =
+    classified.errorClass === "BackupV2CapacityObservationError"
+      ? capacityObservationReasons.find((reason) => reason === classified.kind)
+      : undefined;
   return {
     schemaVersion: 1,
     format: "backup-v2-failure",
@@ -359,10 +404,13 @@ export function backupV2FailureEvidence(input: {
       ? age(observation.progress.observedMonotonicMs)
       : null,
     identity,
-    reason:
+    reason: kernelReason ?? capacityReason ?? (
       typeof input.reason === "string" && failureReasons.includes(input.reason)
         ? input.reason
-        : "UNCLASSIFIED_FAILURE",
+        : detail?.stage === "observation"
+        ? "OBSERVATION_OR_NOTIFICATION_UNPROVED"
+        : "UNCLASSIFIED_FAILURE"
+    ),
     stage: detail && failureStages.includes(detail.stage)
       ? detail.stage
       : "worker",
@@ -380,6 +428,7 @@ export function backupV2FailureEvidence(input: {
         ),
       }
       : {}),
+    ...(kernelObservation ? { kernelObservation } : {}),
     observation,
   };
 }

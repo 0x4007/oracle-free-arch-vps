@@ -102,8 +102,106 @@ export class BackupV2KernelEvidenceError extends Error {
       | "MALFORMED"
       | "CUSTODY",
     readonly silent = false,
+    readonly fault?: typeof observationFaults[number],
   ) {
     super(`Backup kernel evidence ${kind.toLowerCase()}`);
+  }
+}
+const observationChecks = [
+  "BOOT_ID",
+  "UNIT_SHOW",
+  "PROC_STAT",
+  "PROC_CGROUP",
+  "CGROUP_DIRECTORIES",
+  "CGROUP_PROCS",
+  "CGROUP_EVENTS",
+  "DELETED_FD_LIST",
+  "DELETED_FD_STAT",
+  "DELETED_FD_TARGET",
+  "PROC_LIST",
+  "PROC_FD_LIST",
+  "MOUNT_NAMESPACE",
+  "MOUNT_NAMESPACE_FD",
+] as const;
+const observationFaults = [
+  "NO_SUCH_FILE",
+  "NO_SUCH_PROCESS",
+  "ACCESS_DENIED",
+  "COMMAND_FAILED",
+  "INVALID_OUTPUT",
+  "IDENTITY_CHANGED",
+  "BUDGET_EXHAUSTED",
+] as const;
+type KernelCheck = typeof observationChecks[number];
+export interface BackupV2KernelObservationFailure {
+  check: KernelCheck;
+  fault: typeof observationFaults[number];
+  pid?: number;
+  fd?: number;
+}
+const observationFault = new WeakMap<
+  object,
+  BackupV2KernelObservationFailure
+>();
+export function validateBackupV2KernelObservationFailure(
+  value: unknown,
+): BackupV2KernelObservationFailure | undefined {
+  if (!value || typeof value !== "object") return;
+  const v = value as BackupV2KernelObservationFailure;
+  const validId = (id: number, minimum: number) =>
+    Number.isInteger(id) && id >= minimum && id <= 2147483647;
+  if (
+    !observationChecks.includes(v.check) ||
+    !observationFaults.includes(v.fault) ||
+    v.pid !== undefined && !validId(v.pid, 1) ||
+    v.fd !== undefined && (v.pid === undefined || !validId(v.fd, 0))
+  ) return;
+  return {
+    check: v.check,
+    fault: v.fault,
+    ...(v.pid === undefined ? {} : { pid: v.pid }),
+    ...(v.fd === undefined ? {} : { fd: v.fd }),
+  };
+}
+export function backupV2KernelObservationFailure(
+  error: unknown,
+): BackupV2KernelObservationFailure | undefined {
+  return error && typeof error === "object"
+    ? validateBackupV2KernelObservationFailure(observationFault.get(error))
+    : undefined;
+}
+async function atKernelCheck<T>(
+  check: KernelCheck,
+  work: () => T | Promise<T>,
+  pid?: number,
+  fd?: number,
+): Promise<T> {
+  try {
+    return await work();
+  } catch (failure) {
+    const error = failure instanceof BackupV2KernelEvidenceError
+      ? failure
+      : failure instanceof TypeError
+      ? new BackupV2KernelEvidenceError("MALFORMED")
+      : failure instanceof Deno.errors.PermissionDenied ||
+          failure instanceof Deno.errors.NotCapable
+      ? new BackupV2KernelEvidenceError("UNREADABLE", false, "ACCESS_DENIED")
+      : new BackupV2KernelEvidenceError("UNREADABLE");
+    if (!observationFault.has(error)) {
+      observationFault.set(error, {
+        check,
+        pid,
+        fd,
+        fault: error.fault ?? {
+          ABSENT: "NO_SUCH_FILE",
+          UNREADABLE: "COMMAND_FAILED",
+          MALFORMED: "INVALID_OUTPUT",
+          CUSTODY: "IDENTITY_CHANGED",
+          BOUNDED: "BUDGET_EXHAUSTED",
+        }[error.kind] as BackupV2KernelObservationFailure["fault"],
+      });
+    }
+    throw error;
   }
 }
 const kernelHelpers = [
@@ -297,7 +395,15 @@ export function createBackupV2KernelCommand(
         bytes.set(item, at);
         at += item.length;
       }
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      // Linux permits arbitrary bytes in process comm names and FD targets.
+      // Their numeric stat fields and fixed ASCII workspace prefix remain
+      // parseable, independently of the name bytes.
+      const opaqueName = stream === "stdoutBytes" && (
+        command === "/usr/bin/cat" &&
+          /^\/proc\/[0-9]+\/stat$/.test(args.at(-1) ?? "") ||
+        command === "/usr/bin/readlink" && args[0] === "-z"
+      );
+      return new TextDecoder("utf-8", { fatal: !opaqueName }).decode(bytes);
     };
     const terminal = child.status.then((status) => {
       detail.childSettled = true;
@@ -395,13 +501,30 @@ function result(
   value: BackupV2KernelCommandResult,
   maximum = MAX_BYTES,
 ): string {
-  if (value.code !== 0) {
+  if (value.code !== 0 || value.stderr !== "") {
+    const errors = value.stderr.trimEnd().split("\n");
     if (
-      value.stderr.trimEnd().split("\n").every((line) =>
-        line.endsWith("No such file or directory")
+      value.code !== 0 && errors.every((line) =>
+        /(?:No such file or directory|No such process)$/.test(line)
       )
-    ) fail("ABSENT");
-    throw new BackupV2KernelEvidenceError("UNREADABLE", value.stderr === "");
+    ) {
+      throw new BackupV2KernelEvidenceError(
+        "ABSENT",
+        false,
+        errors.some((line) => line.endsWith("No such process"))
+          ? "NO_SUCH_PROCESS"
+          : "NO_SUCH_FILE",
+      );
+    }
+    throw new BackupV2KernelEvidenceError(
+      "UNREADABLE",
+      value.stderr === "",
+      errors.some((line) =>
+          /(?:Permission denied|Operation not permitted)$/.test(line)
+        )
+        ? "ACCESS_DENIED"
+        : "COMMAND_FAILED",
+    );
   }
   if (new TextEncoder().encode(value.stdout).length > maximum) {
     fail("BOUNDED");
@@ -447,19 +570,86 @@ export async function readBackupV2KernelText(
   run: BackupV2KernelCommand = realBackupV2KernelCommand,
 ): Promise<string> {
   kernelPath(path);
-  return result(await bounded(run)("/usr/bin/cat", ["--", path]));
+  const process = /^\/proc\/([0-9]+)\/(stat|cgroup)$/.exec(path);
+  const read = async () =>
+    result(await bounded(run)("/usr/bin/cat", ["--", path]));
+  if (process) {
+    return await atKernelCheck(
+      process[2] === "stat" ? "PROC_STAT" : "PROC_CGROUP",
+      read,
+      Number(process[1]),
+    );
+  }
+  return path === "/proc/sys/kernel/random/boot_id"
+    ? await atKernelCheck("BOOT_ID", read)
+    : await read();
 }
-function fields(
+export function parseBackupV2ProcessStat(
   text: string,
   expectedPid: number,
-): { start: string; parent: number } {
+): {
+  start: string;
+  parent: number;
+  state: string;
+  noNamespaceExpected: boolean;
+} {
+  const close = text.lastIndexOf(") ");
+  if (!text.endsWith("\n") || close < 0 || !/^[1-9][0-9]* \(/.test(text)) {
+    fail("MALFORMED");
+  }
   if (!text.startsWith(`${expectedPid} (`)) fail("CUSTODY");
-  const values = text.slice(text.lastIndexOf(")") + 2).trim().split(/\s+/);
+  const values = text.slice(close + 2, -1).split(" ");
   if (
-    values.length < 20 || !/^[1-9][0-9]{0,19}$/.test(values[19]) ||
-    !/^[0-9]+$/.test(values[1])
+    values.length < 20 || !/^[A-Za-z]$/.test(values[0]) ||
+    values.slice(1).some((value) => !/^-?[0-9]+$/.test(value)) ||
+    !/^(?:0|[1-9][0-9]{0,19})$/.test(values[19]) ||
+    !/^[0-9]+$/.test(values[1]) || !/^[0-9]+$/.test(values[6])
   ) fail("MALFORMED");
-  return { start: values[19], parent: Number(values[1]) };
+  // A kernel thread has no userspace namespace. An exiting thread can drop
+  // its namespace link before /proc/stat reports a zombie.
+  const flags = BigInt(values[6]), state = values[0];
+  const noNamespaceExpected = (flags & (0x00200000n | 0x00000004n)) !== 0n ||
+    /^[ZX]$/.test(state);
+  return {
+    start: values[19],
+    parent: Number(values[1]),
+    state,
+    noNamespaceExpected,
+  };
+}
+async function processStat(current: number, run: BackupV2KernelCommand) {
+  return await atKernelCheck("PROC_STAT", async () =>
+    parseBackupV2ProcessStat(
+      result(await run("/usr/bin/cat", ["--", `/proc/${current}/stat`])),
+      current,
+    ), current);
+}
+export function readBackupV2ProcessStat(
+  current: number,
+  command: BackupV2KernelCommand = realBackupV2KernelCommand,
+) {
+  const run = bounded(command);
+  return reobserveKernelRead(() => processStat(pid(current), run));
+}
+async function processGroup(current: number, run: BackupV2KernelCommand) {
+  return await atKernelCheck("PROC_CGROUP", async () => {
+    const text = result(
+      await run("/usr/bin/cat", ["--", `/proc/${current}/cgroup`]),
+    );
+    const match = /^0::(\/[^\r\n\0]*)\n$/.exec(text);
+    if (!match) fail("MALFORMED");
+    return match[1];
+  }, current);
+}
+export function readBackupV2ProcessCgroup(
+  current: number,
+  command: BackupV2KernelCommand = realBackupV2KernelCommand,
+): Promise<string> {
+  const run = bounded(command);
+  return reobserveKernelRead(() => processGroup(pid(current), run));
+}
+function inGroup(member: string, expected: string): boolean {
+  return member === expected || member.startsWith(expected + "/");
 }
 function lines(text: string): string[] {
   return text.trim() === "" ? [] : text.trim().split("\n");
@@ -470,33 +660,41 @@ async function pids(
 ): Promise<number[]> {
   group(cgroup);
   const root = ROOT + cgroup;
-  const dirs = result(
-    await run("/usr/bin/find", [
-      root,
-      "-maxdepth",
-      "32",
-      "-type",
-      "d",
-      "-printf",
-      "%P\\0",
-    ]),
-  ).split("\0");
-  if (dirs.pop() !== "" || dirs.length > MAX_GROUPS || dirs[0] !== "") {
-    fail("BOUNDED");
-  }
+  const dirs = await atKernelCheck("CGROUP_DIRECTORIES", async () => {
+    const entries = result(
+      await run("/usr/bin/find", [
+        root,
+        "-maxdepth",
+        "32",
+        "-type",
+        "d",
+        "-printf",
+        "%P\\0",
+      ]),
+    ).split("\0");
+    if (entries.pop() !== "" || entries[0] !== "") fail("MALFORMED");
+    if (entries.length > MAX_GROUPS) fail("BOUNDED");
+    return entries;
+  });
   const found = new Set<number>();
   for (const directory of dirs) {
     if (directory && directory.split("/").length >= 32) fail("BOUNDED");
     const path = directory ? group(cgroup + "/" + directory) : cgroup;
-    const response = await run("/usr/bin/cat", [
-      "--",
-      ROOT + path + "/cgroup.procs",
-    ]);
-    for (const value of lines(result(response))) {
-      const current = pid(value);
-      if (current !== response.observerPid) found.add(current);
-      if (found.size > MAX_PIDS) fail("BOUNDED");
-    }
+    await atKernelCheck("CGROUP_PROCS", async () => {
+      const response = await run("/usr/bin/cat", [
+        "--",
+        ROOT + path + "/cgroup.procs",
+      ]);
+      const text = result(response);
+      if (text !== "" && !/^(?:[1-9][0-9]{0,9}\n)+$/.test(text)) {
+        fail("MALFORMED");
+      }
+      for (const value of lines(text)) {
+        const current = pid(value);
+        if (current !== response.observerPid) found.add(current);
+        if (found.size > MAX_PIDS) fail("BOUNDED");
+      }
+    });
   }
   return [...found].sort((a, b) => a - b);
 }
@@ -540,6 +738,7 @@ export async function backupV2DeletedHandleBytes(
   cgroup: string,
   command: BackupV2KernelCommand = realBackupV2KernelCommand,
   clock: BackupV2KernelRetryClock = retryClock,
+  expectedMain?: Pick<BackupV2SupervisorIdentity, "mainPid" | "mainStartTicks">,
 ): Promise<
   { workspaceHeldDeletedBytes: number; sourceHeldDeletedBytes: number }
 > {
@@ -558,98 +757,172 @@ export async function backupV2DeletedHandleBytes(
   // Child exit and our bounded metadata readers can change a live census.
   // Start over with fresh facts, sharing one original time/call/byte budget;
   // exhausted or unreadable observations never become an accounting zero.
-  const run = bounded(command, 4000, 256, 8 * MAX_BYTES, () => clock.now()),
-    changed = new BackupV2KernelEvidenceError("CUSTODY");
+  const run = bounded(command, 4000, 256, 8 * MAX_BYTES, () => clock.now());
   const delays = [25, 50, 100, 200, 400, 500, 500];
+  const reobserved = new Set<string>();
   for (let attempt = 0;; attempt++) {
-    let processes: number[] | undefined;
+    let changed = false, start: string | undefined;
+    const checkIdentity = (
+      current: number,
+      actual: string,
+      expected: string,
+    ) => {
+      if (actual === expected) return;
+      changed = current !== expectedMain?.mainPid;
+      fail("CUSTODY");
+    };
     try {
-      processes = await pids(cgroup, run);
+      const processes = await pids(cgroup, run);
+      if (expectedMain && !processes.includes(expectedMain.mainPid)) {
+        await atKernelCheck(
+          "CGROUP_PROCS",
+          () => fail("CUSTODY"),
+          expectedMain.mainPid,
+        );
+      }
       const held = new Map<string, { bytes: number; workspace: boolean }>();
       for (const current of processes) {
-        const before = result(
-          await run("/usr/bin/cat", ["--", `/proc/${current}/stat`]),
-        );
-        const start = fields(before, current).start;
-        const membership = result(
-          await run("/usr/bin/cat", ["--", `/proc/${current}/cgroup`]),
-        ).trim();
-        if (
-          membership !== `0::${cgroup}` &&
-          !membership.startsWith(`0::${cgroup}/`)
-        ) fail("CUSTODY");
+        start = undefined;
+        const before = await processStat(current, run);
+        start = before.start;
+        if (current === expectedMain?.mainPid) {
+          await atKernelCheck(
+            "PROC_STAT",
+            () =>
+              checkIdentity(current, before.start, expectedMain.mainStartTicks),
+            current,
+          );
+        }
+        const checkMember = () =>
+          atKernelCheck("PROC_CGROUP", async () => {
+            const member = await processGroup(current, run);
+            if (
+              current === expectedMain?.mainPid
+                ? member === cgroup
+                : inGroup(member, cgroup)
+            ) return;
+            const after = await processStat(current, run);
+            checkIdentity(current, after.start, before.start);
+            // The PID may still be present until reaped. Its membership no
+            // longer proves an escape after it has closed its descriptors.
+            changed = current !== expectedMain?.mainPid &&
+              /^[ZX]$/.test(after.state);
+            fail("CUSTODY");
+          }, current);
+        const checkProcess = async () => {
+          await checkMember();
+          await atKernelCheck(
+            "PROC_STAT",
+            async () =>
+              checkIdentity(
+                current,
+                (await processStat(current, run)).start,
+                before.start,
+              ),
+            current,
+          );
+        };
+        await checkMember();
         // Observer-created pipes can close before the next metadata read.
         // Only unlinked regular files can contribute retained disk blocks.
-        const descriptors = result(
-          await run("/usr/bin/find", [
-            "-L",
-            `/proc/${current}/fd`,
-            "-mindepth",
-            "1",
-            "-maxdepth",
-            "1",
-            "-type",
-            "f",
-            "-links",
-            "0",
-            "-printf",
-            "%f\\0",
-          ]),
-        ).split("\0");
-        if (
-          descriptors.pop() !== "" || descriptors.length > MAX_FDS ||
-          descriptors.some((fd) => !/^[0-9]{1,10}$/.test(fd))
-        ) fail("BOUNDED");
-        if (descriptors.length === 0) {
+        const descriptors = await atKernelCheck("DELETED_FD_LIST", async () => {
+          const entries = result(
+            await run("/usr/bin/find", [
+              "-L",
+              `/proc/${current}/fd`,
+              "-mindepth",
+              "1",
+              "-maxdepth",
+              "1",
+              "-type",
+              "f",
+              "-links",
+              "0",
+              "-printf",
+              "%f\\0",
+            ]),
+          ).split("\0");
           if (
-            fields(
-              result(
-                await run("/usr/bin/cat", ["--", `/proc/${current}/stat`]),
-              ),
-              current,
-            ).start !== start
-          ) fail("CUSTODY");
+            entries.pop() !== "" ||
+            entries.some((fd) => !/^[0-9]{1,10}$/.test(fd))
+          ) {
+            fail("MALFORMED");
+          }
+          if (entries.length > MAX_FDS) fail("BOUNDED");
+          return entries;
+        }, current);
+        if (descriptors.length === 0) {
+          await checkProcess();
           continue;
         }
         const paths = descriptors.map((fd) => `/proc/${current}/fd/${fd}`);
         const statArgs = ["-L", "--printf=%d:%i:%b:%h:%F\\0", "--", ...paths];
-        const first = stats(result(await run("/usr/bin/stat", statArgs)));
+        const fd = descriptors.length === 1
+          ? Number(descriptors[0])
+          : undefined;
+        const readStats = () =>
+          atKernelCheck(
+            "DELETED_FD_STAT",
+            async () => {
+              const values = stats(
+                result(await run("/usr/bin/stat", statArgs)),
+              );
+              if (values.length !== descriptors.length) fail("MALFORMED");
+              return values;
+            },
+            current,
+            fd,
+          );
+        const first = await readStats();
         // GNU readlink is otherwise silent when an FD closes in a live PID.
         // Verbose ENOENT reaches the existing bounded whole-census retry.
-        const targets = result(
-          await run("/usr/bin/readlink", ["-z", "-v", "--", ...paths]),
-        ).split("\0");
-        if (
-          targets.pop() !== "" || targets.length !== descriptors.length ||
-          first.length !== descriptors.length
-        ) fail("MALFORMED");
-        const after = stats(result(await run("/usr/bin/stat", statArgs)));
-        if (
-          after.length !== first.length ||
-          fields(
-              result(
-                await run("/usr/bin/cat", ["--", `/proc/${current}/stat`]),
-              ),
-              current,
-            ).start !== start
-        ) fail("CUSTODY");
+        const targets = await atKernelCheck(
+          "DELETED_FD_TARGET",
+          async () => {
+            const values = result(
+              await run("/usr/bin/readlink", ["-z", "-v", "--", ...paths]),
+            ).split("\0");
+            if (
+              values.pop() !== "" || values.length !== descriptors.length
+            ) fail("MALFORMED");
+            return values;
+          },
+          current,
+          fd,
+        );
+        const after = await readStats();
+        await checkProcess();
         for (let index = 0; index < first.length; index++) {
           const info = after[index];
-          if (!info.regular || info.links !== 0) continue;
-          if (first[index].key !== info.key || !first[index].regular) {
-            fail("CUSTODY");
+          if (
+            first[index].key !== info.key || !first[index].regular ||
+            !info.regular || first[index].links !== 0 || info.links !== 0
+          ) {
+            changed = true;
+            await atKernelCheck(
+              "DELETED_FD_STAT",
+              () => fail("CUSTODY"),
+              current,
+              Number(descriptors[index]),
+            );
           }
           const workspace = targets[index].startsWith(directory + "/");
           const prior = held.get(info.key);
-          if (prior && prior.bytes !== info.blocks) fail("CUSTODY");
           held.set(info.key, {
-            bytes: info.blocks,
+            bytes: Math.max(
+              info.blocks,
+              first[index].blocks,
+              prior?.bytes ?? 0,
+            ),
             workspace: workspace || prior?.workspace === true,
           });
         }
       }
       const after = await pids(cgroup, run);
-      if (JSON.stringify(after) !== JSON.stringify(processes)) throw changed;
+      if (JSON.stringify(after) !== JSON.stringify(processes)) {
+        changed = true;
+        await atKernelCheck("CGROUP_PROCS", () => fail("CUSTODY"));
+      }
       let workspaceHeldDeletedBytes = 0, sourceHeldDeletedBytes = 0;
       for (const value of held.values()) {
         if (value.workspace) workspaceHeldDeletedBytes += value.bytes;
@@ -663,15 +936,45 @@ export async function backupV2DeletedHandleBytes(
       return { workspaceHeldDeletedBytes, sourceHeldDeletedBytes };
     } catch (error) {
       if (attempt >= delays.length) throw error;
-      if (error !== changed && !absent(error)) {
-        // readlink may report only exit 1 when its process vanishes. A fresh
-        // changed PID list proves that race; ordinary permission failures stay
-        // unknown rather than being ignored or repeatedly sampled as zero.
+      if (!changed && !absent(error)) {
         if (
-          !processes || !(error instanceof BackupV2KernelEvidenceError) ||
-          error.kind !== "UNREADABLE" || !error.silent ||
-          JSON.stringify(await pids(cgroup, run)) === JSON.stringify(processes)
+          !(error instanceof BackupV2KernelEvidenceError) ||
+          !["UNREADABLE", "MALFORMED"].includes(error.kind)
         ) throw error;
+        const detail = backupV2KernelObservationFailure(error);
+        if (!detail) throw error;
+        // Recheck this PID instance, not the rest of the host. A full new
+        // census is required after exit/reuse. Otherwise allow one reread
+        // of this checkpoint and fail closed if it stays unreadable.
+        let fresh: Awaited<ReturnType<typeof processStat>> | undefined;
+        if (detail.pid !== undefined && detail.check !== "PROC_STAT") {
+          try {
+            fresh = await processStat(detail.pid, run);
+          } catch (failure) {
+            if (absent(failure)) changed = true;
+            else if (
+              !(failure instanceof BackupV2KernelEvidenceError) ||
+              !["UNREADABLE", "MALFORMED"].includes(failure.kind)
+            ) throw failure;
+          }
+          if (fresh && start && fresh.start !== start) {
+            if (detail.pid === expectedMain?.mainPid) {
+              await atKernelCheck(
+                "PROC_STAT",
+                () => fail("CUSTODY"),
+                detail.pid,
+              );
+            }
+            changed = true;
+          }
+        }
+        if (!changed) {
+          const checkpoint = `${detail.check}:${detail.pid ?? 0}:${
+            start ?? fresh?.start ?? ""
+          }`;
+          if (reobserved.has(checkpoint)) throw error;
+          reobserved.add(checkpoint);
+        }
       }
       run.check();
       await clock.sleep(delays[attempt]);
@@ -801,7 +1104,8 @@ function retained(
 }
 function numbers(text: string, descriptors = false): number[] {
   const values = text.split("\0");
-  if (values.pop() !== "" || values.length > MAX_PIDS) fail("BOUNDED");
+  if (values.pop() !== "") fail("MALFORMED");
+  if (values.length > MAX_PIDS) fail("BOUNDED");
   return [
     ...new Set(
       values.map((value) => descriptors && value === "0" ? 0 : pid(value)),
@@ -840,68 +1144,157 @@ async function namespaceId(
   path: string,
   run: BackupV2KernelCommand,
 ): Promise<string> {
-  const value = result(
-    await run("/usr/bin/stat", ["-L", "--printf=%d:%i", "--", path]),
+  const [, , current, kind, descriptor] = path.split("/");
+  return await atKernelCheck(
+    kind === "fd" ? "MOUNT_NAMESPACE_FD" : "MOUNT_NAMESPACE",
+    async () => {
+      const value = result(
+        await run("/usr/bin/stat", ["-L", "--printf=%d:%i", "--", path]),
+      );
+      if (!/^[0-9]{1,20}:[1-9][0-9]{0,19}$/.test(value)) fail("MALFORMED");
+      return value;
+    },
+    Number(current),
+    kind === "fd" ? Number(descriptor) : undefined,
   );
-  if (!/^[0-9]{1,20}:[1-9][0-9]{0,19}$/.test(value)) fail("MALFORMED");
-  return value;
+}
+function retryableRead(error: unknown): boolean {
+  return error instanceof BackupV2KernelEvidenceError &&
+    ["ABSENT", "UNREADABLE", "MALFORMED"].includes(error.kind);
+}
+async function reobserveKernelRead<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    if (!retryableRead(error)) throw error;
+    return await read();
+  }
+}
+/** Values from different process instances may never be combined. An empty
+ * result means the original PID instance was absent or has been replaced. */
+async function processSnapshot<T>(
+  current: number,
+  run: BackupV2KernelCommand,
+  collect: (before: Awaited<ReturnType<typeof processStat>>) => Promise<T>,
+  expectedStart?: string,
+): Promise<{ start: string; value: T } | null> {
+  for (let attempt = 0;; attempt++) {
+    let before: Awaited<ReturnType<typeof processStat>> | undefined;
+    try {
+      before = await processStat(current, run);
+      if (expectedStart && before.start !== expectedStart) return null;
+      const value = await collect(before);
+      const after = await processStat(current, run);
+      if (after.start === before.start) return { start: before.start, value };
+      if (expectedStart) return null;
+      if (attempt >= 1) fail("CUSTODY");
+    } catch (error) {
+      if (!retryableRead(error)) throw error;
+      if (!before && absent(error)) return null;
+      if (before) {
+        try {
+          const after = await processStat(current, run);
+          if (expectedStart && after.start !== expectedStart) return null;
+        } catch (failure) {
+          if (absent(failure)) return null;
+          if (!retryableRead(failure)) throw failure;
+        }
+      }
+      if (attempt >= 1) throw error;
+    }
+  }
+}
+export async function readBackupV2ProcessIdentity(
+  current: number,
+  command: BackupV2KernelCommand = realBackupV2KernelCommand,
+): Promise<{ startTicks: string; cgroup: string }> {
+  pid(current);
+  const run = bounded(command);
+  return await atKernelCheck("PROC_STAT", async () => {
+    const observed = await processSnapshot(
+      current,
+      run,
+      () => processGroup(current, run),
+    );
+    if (!observed) fail("ABSENT");
+    return { startTicks: observed.start, cgroup: observed.value };
+  }, current);
+}
+export async function readBackupV2MountNamespace(
+  current: number,
+  command: BackupV2KernelCommand = realBackupV2KernelCommand,
+): Promise<{ device: string; inode: string }> {
+  pid(current);
+  const run = bounded(command);
+  const value = await reobserveKernelRead(() =>
+    namespaceId(`/proc/${current}/ns/mnt`, run)
+  );
+  const [device, inode] = value.split(":");
+  return { device, inode };
 }
 async function namespaceCensus(
   privateIds: Set<string>,
   allPids: number[],
   run: BackupV2KernelCommand,
 ): Promise<{ references: number; manager: number }> {
-  const matches = async (path: string) => {
-    try {
-      return privateIds.has(await namespaceId(path, run));
-    } catch (error) {
-      if (!absent(error)) throw error;
-      return false;
-    }
-  };
   const descriptors = async (current: number) =>
-    result(
-      await run("/usr/bin/find", [
-        `/proc/${current}/fd`,
-        "-mindepth",
-        "1",
-        "-maxdepth",
-        "1",
-        "-type",
-        "l",
-        "-lname",
-        "mnt:[[]*[]]",
-        "-printf",
-        "%f\\0",
-      ]),
-    );
+    await atKernelCheck("PROC_FD_LIST", async () => {
+      const fds = numbers(
+        result(
+          await run("/usr/bin/find", [
+            `/proc/${current}/fd`,
+            "-mindepth",
+            "1",
+            "-maxdepth",
+            "1",
+            "-type",
+            "l",
+            "-lname",
+            "mnt:[[]*[]]",
+            "-printf",
+            "%f\\0",
+          ]),
+        ),
+        true,
+      );
+      if (fds.length > MAX_FDS) fail("BOUNDED");
+      return fds;
+    }, current);
   let references = 0, manager = 0;
   for (const current of allPids) {
-    // A task can retain namespace FDs after its mount link disappears.
-    if (await matches(`/proc/${current}/ns/mnt`)) references++;
-    let found: string;
-    try {
-      found = await descriptors(current);
-    } catch (error) {
-      if (!absent(error)) throw error;
+    const sample = await processSnapshot(current, run, async (before) => {
+      let linked = false, unresolved: unknown;
       try {
-        result(await run("/usr/bin/cat", ["--", `/proc/${current}/stat`]));
-      } catch (processError) {
-        if (absent(processError)) continue;
-        throw processError;
+        linked = privateIds.has(
+          await namespaceId(`/proc/${current}/ns/mnt`, run),
+        );
+      } catch (error) {
+        if (!absent(error)) throw error;
+        if (!before.noNamespaceExpected || current === 1) unresolved = error;
       }
-      // Retry one scan when an FD may have closed during find. Suppressing
-      // readdir races in find would also hide a missing starting directory.
-      found = await descriptors(current);
-    }
-    const fds = numbers(found, true);
-    if (fds.length > MAX_FDS) fail("BOUNDED");
-    for (const fd of fds) {
-      // Closing one FD does not invalidate the remaining descriptor list.
-      if (await matches(`/proc/${current}/fd/${fd}`)) {
-        references++;
-        if (current === 1) manager++;
+      let handles = 0;
+      for (const fd of await descriptors(current)) {
+        // Preserve visibility into the remaining descriptors before deciding
+        // whether this process's view needs to be sampled again.
+        try {
+          if (
+            privateIds.has(await namespaceId(`/proc/${current}/fd/${fd}`, run))
+          ) {
+            handles++;
+          }
+        } catch (error) {
+          if (!absent(error)) throw error;
+          unresolved ??= error;
+        }
       }
+      if (unresolved) throw unresolved;
+      return { linked, handles };
+    });
+    if (!sample && current === 1) fail("CUSTODY");
+    if (sample) {
+      const { linked, handles } = sample.value;
+      references += Number(linked) + handles;
+      if (current === 1) manager += handles;
     }
   }
   return { references, manager };
@@ -960,103 +1353,87 @@ async function custodyFacts(
       (await privateArtifact(`${directory}/result.json`, command, MAX_BYTES))
           .sha256 !== proof.resultSha256
     ) fail("CUSTODY");
-    const enumerated = await command("/usr/bin/find", [
-      "/proc",
-      "-mindepth",
-      "1",
-      "-maxdepth",
-      "1",
-      "-type",
-      "d",
-      "-regex",
-      "/proc/[1-9][0-9]*",
-      "-printf",
-      "%f\\0",
-    ]);
-    const allPids = numbers(result(enumerated)).filter((current) =>
-        current !== enumerated.observerPid
+    const allPids = await reobserveKernelRead(() =>
+        atKernelCheck("PROC_LIST", async () => {
+          const enumerated = await command("/usr/bin/find", [
+            "/proc",
+            "-ignore_readdir_race",
+            "-mindepth",
+            "1",
+            "-maxdepth",
+            "1",
+            "-type",
+            "d",
+            "-regex",
+            "/proc/[1-9][0-9]*",
+            "-printf",
+            "%f\\0",
+          ]);
+          const found = numbers(result(enumerated)).filter((current) =>
+            current !== enumerated.observerPid
+          );
+          if (!found.includes(1)) fail("MALFORMED");
+          return found;
+        })
       ),
       present = new Set(allPids);
     const known = [{
       identity: { pid: identity.mainPid, startTicks: identity.mainStartTicks },
       exit: null,
     }, ...journal.children];
-    const live = new Set<number>();
+    const live = new Map<number, string>();
     let escaped = 0, handles = 0, complete = true;
     for (let at = 0; at < known.length; at++) {
-      const entry = known[at];
-      let exists = false;
-      if (present.has(entry.identity.pid) || cancelled) {
-        try {
-          exists = fields(
-            result(
-              await command("/usr/bin/cat", [
-                "--",
-                `/proc/${entry.identity.pid}/stat`,
-              ]),
-            ),
-            entry.identity.pid,
-          ).start === entry.identity.startTicks;
-        } catch (error) {
-          if (!absent(error)) throw error;
-        }
-      }
-      if (at === 0) facts.mainGone = !exists;
-      if (!exists) {
+      const entry = known[at],
+        current = entry.identity.pid,
+        sample = present.has(current) || cancelled
+          ? await processSnapshot(current, command, async () => {
+            const member = await processGroup(current, command);
+            const fds = await atKernelCheck("PROC_FD_LIST", async () =>
+              numbers(
+                result(
+                  await command("/usr/bin/find", [
+                    `/proc/${current}/fd`,
+                    "-mindepth",
+                    "1",
+                    "-maxdepth",
+                    "1",
+                    "-type",
+                    "l",
+                    "(",
+                    "-lname",
+                    "pipe:[[]*[]]",
+                    "-o",
+                    "-lname",
+                    "socket:[[]*[]]",
+                    "-o",
+                    "-lname",
+                    `${directory}/*`,
+                    ")",
+                    "-printf",
+                    "%f\\0",
+                  ]),
+                ),
+                true,
+              ), current);
+            return { member, fds };
+          }, entry.identity.startTicks)
+          : null;
+      if (at === 0) facts.mainGone = sample === null;
+      if (!sample) {
         if (at !== 0 && !entry.exit && !cancelled) complete = false;
         continue;
       }
       if (entry.exit) complete = false;
-      live.add(entry.identity.pid);
-      const member = result(
-        await command("/usr/bin/cat", [
-          "--",
-          `/proc/${entry.identity.pid}/cgroup`,
-        ]),
-      ).trim();
-      if (
-        member !== `0::${identity.cgroup}` &&
-        !member.startsWith(`0::${identity.cgroup}/`)
-      ) escaped++;
-      const fds = result(
-        await command("/usr/bin/find", [
-          `/proc/${entry.identity.pid}/fd`,
-          "-mindepth",
-          "1",
-          "-maxdepth",
-          "1",
-          "-type",
-          "l",
-          "(",
-          "-lname",
-          "pipe:[[]*[]]",
-          "-o",
-          "-lname",
-          "socket:[[]*[]]",
-          "-o",
-          "-lname",
-          `${directory}/*`,
-          ")",
-          "-printf",
-          "%f\\0",
-        ]),
-      );
-      handles += numbers(fds, true).length;
-      if (
-        fields(
-          result(
-            await command("/usr/bin/cat", [
-              "--",
-              `/proc/${entry.identity.pid}/stat`,
-            ]),
-          ),
-          entry.identity.pid,
-        ).start !== entry.identity.startTicks
-      ) fail("CUSTODY");
+      live.set(current, sample.start);
+      if (!inGroup(sample.value.member, identity.cgroup)) escaped++;
+      handles += sample.value.fds.length;
     }
     let groupMembers: number[] = [];
     try {
-      groupMembers = await pids(identity.cgroup, command);
+      groupMembers = await reobserveKernelRead(() =>
+        pids(identity.cgroup, command)
+      );
     } catch (error) {
       if (!(absent(error) && descendants === 0)) throw error;
     }
@@ -1084,9 +1461,13 @@ async function custodyFacts(
     );
     for (const mount of journal.mounts) {
       if (
-        live.has(mount.leader.pid) &&
-        await namespaceId(`/proc/${mount.leader.pid}/ns/mnt`, command) !==
-          `${mount.device}:${mount.inode}`
+        live.get(mount.leader.pid) === mount.leader.startTicks &&
+        (await processSnapshot(
+            mount.leader.pid,
+            command,
+            () => namespaceId(`/proc/${mount.leader.pid}/ns/mnt`, command),
+            mount.leader.startTicks,
+          ))?.value !== `${mount.device}:${mount.inode}`
       ) return { ...facts, namespaces: null, manager: null };
     }
     if (privateIds.size === 0) {
@@ -1141,19 +1522,44 @@ export async function observeBackupV2Kernel(
     proof = retained(gate, options),
     cancelled = cancellation(gate, options),
     stopped = proof !== null || cancelled !== null;
-  const sourceBootId = result(
-    await run("/usr/bin/cat", ["--", "/proc/sys/kernel/random/boot_id"]),
-  ).trim();
+  const sourceBootId = await atKernelCheck("BOOT_ID", async () =>
+    result(
+      await run("/usr/bin/cat", ["--", "/proc/sys/kernel/random/boot_id"]),
+    ).trim());
   if (!new RegExp(`^${UUID}$`).test(sourceBootId)) fail("MALFORMED");
-  const response = await run("/usr/bin/systemctl", [
-    "show",
-    gate.unitName,
-    "--no-pager",
-    "--property=LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ControlGroup,InvocationID",
-  ]);
-  const props = properties(response.stdout);
-  if (response.code !== 0 && props.LoadState !== "not-found") {
-    fail("UNREADABLE");
+  const manager = () =>
+    atKernelCheck("UNIT_SHOW", async () => {
+      const response = await run("/usr/bin/systemctl", [
+        "show",
+        gate.unitName,
+        "--no-pager",
+        "--property=LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ControlGroup,InvocationID",
+      ]);
+      const props = properties(response.stdout);
+      if (response.code === 0 || props.LoadState !== "not-found") {
+        result(response);
+      }
+      return props;
+    });
+  let props = await manager();
+  let main: Awaited<ReturnType<typeof processSnapshot<string>>> = null;
+  if (sourceBootId === gate.sourceBootId && !stopped) {
+    for (
+      let attempt = 0;
+      attempt < 2 && /^[1-9][0-9]*$/.test(props.MainPID);
+      attempt++
+    ) {
+      const current = pid(props.MainPID);
+      main = await processSnapshot(
+        current,
+        run,
+        () => processGroup(current, run),
+      );
+      if (main) break;
+      // A tracked unit may exit between manager and procfs reads. The same
+      // observation can still use a fresh invocation-bound terminal state.
+      props = await manager();
+    }
   }
   const unit = props.LoadState === "not-found" ||
       stopped && props.LoadState === "loaded" &&
@@ -1195,21 +1601,15 @@ export async function observeBackupV2Kernel(
   if (controlPid > 0) pid(controlPid);
   if (mainPid > 0) {
     pid(mainPid);
-    const start = fields(
-      result(await run("/usr/bin/cat", ["--", `/proc/${mainPid}/stat`])),
-      mainPid,
-    ).start;
-    const membership = result(
-      await run("/usr/bin/cat", ["--", `/proc/${mainPid}/cgroup`]),
-    ).trim();
-    if (membership !== `0::${cgroup}` || props.ControlGroup !== cgroup) {
+    if (!main) return unknown;
+    if (main.value !== cgroup || props.ControlGroup !== cgroup) {
       fail("CUSTODY");
     }
     identity = {
       unitName: gate.unitName,
       invocationId: props.InvocationID,
       mainPid,
-      mainStartTicks: start,
+      mainStartTicks: main.start,
       cgroup,
     };
     validateBackupV2Gate({ ...gate, state: "ACTIVE", custody: identity });
@@ -1222,13 +1622,16 @@ export async function observeBackupV2Kernel(
   if (!identity) return unknown;
   let descendants: number | null = null, cgroupPopulated: boolean | null = null;
   try {
-    descendants = (await pids(cgroup, run)).length;
-    const events = result(
-      await run("/usr/bin/cat", ["--", ROOT + cgroup + "/cgroup.events"]),
-    );
+    descendants = (await reobserveKernelRead(() => pids(cgroup, run))).length;
+    const events = await atKernelCheck("CGROUP_EVENTS", async () =>
+      result(
+        await run("/usr/bin/cat", ["--", ROOT + cgroup + "/cgroup.events"]),
+      ));
     const values = [...events.matchAll(/^populated ([01])$/gm)];
     if (values.length === 1) cgroupPopulated = values[0][1] === "1";
-    if (cgroupPopulated === true && descendants === 0) descendants = null;
+    if (cgroupPopulated !== null && cgroupPopulated !== (descendants > 0)) {
+      descendants = null;
+    }
   } catch (error) {
     descendants = null;
     // Only exact retained successful terminal custody permits original group
