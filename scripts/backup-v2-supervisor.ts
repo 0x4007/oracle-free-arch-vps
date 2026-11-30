@@ -231,6 +231,7 @@ const failureClasses = [
   "BackupV2KernelEvidenceError",
   "BackupV2TransportError",
   "BackupV2CapacityGuardError",
+  "BackupV2TarDiagnosticError",
 ];
 const failureKinds = [
   "ABSENT",
@@ -249,6 +250,10 @@ const failureKinds = [
   "FREE_INODES",
   "WORKSPACE_DELETED_ACCOUNTING",
   "SOURCE_DELETED_LIMIT",
+  "TAR_DIAGNOSTIC_BOUND",
+  "TAR_EXIT_STATUS",
+  "TAR_UNCLASSIFIED_DIAGNOSTIC",
+  "TAR_DRIFT_UNPROVED",
 ];
 const failureReasons = [
   "CANCELLED",

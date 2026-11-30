@@ -54,6 +54,7 @@ import {
   backupRuntimeCatalog,
   type BackupV2ControllerCapabilities,
   type BackupV2ControllerObservation,
+  backupV2ControllerReport,
   type BackupV2ControllerState,
   backupV2LaunchArguments,
   backupV2ObservationProgram,
@@ -900,13 +901,52 @@ Deno.test("exact blocked verifier accepts only after fresh native proof and retr
   await rejects(() => stepBackupV2Controller(complete, f.deps, binding));
   equal(f.calls.slice(before.length), ["archive", "stop", "clear", "protect"]);
 });
+Deno.test("controller keeps healthy capture and verification across long v2 runtime", async () => {
+  for (const kind of ["worker", "verify"] as const) {
+    const { f, state: initial } = kind === "worker"
+      ? await launched()
+      : await verifying();
+    let state = initial;
+    const phase = kind === "worker" ? "WORKER" : "VERIFY",
+      gate = kind === "worker" ? state.job!.workerGate : state.job!.verifierGate;
+    for (const hours of [3, 13, 25]) {
+      const elapsedMs = hours * 3_600_000;
+      const now = new Date(Date.parse(START) + elapsedMs);
+      f.deps.now = () => now;
+      const source = status(
+        gate,
+        kind === "worker" ? "CAPTURING_AND_UPLOADING" : "VERIFYING",
+      );
+      if (kind === "worker") {
+        source.activeRoleAttempt = { role: "root", attemptId: uuid(4) };
+        source.progress.sourceBytes = elapsedMs;
+        source.progress.compressionInputBytes = elapsedMs;
+      } else {
+        source.progress.decodedBytes = elapsedMs;
+      }
+      source.updatedAtUtc = now.toISOString();
+      source.progress.observedMonotonicMs = elapsedMs;
+      source.lease.observedMonotonicMs = elapsedMs;
+      source.lease.usefulProgressAtMs = elapsedMs;
+      source.lease.usefulProgressExpiresAtMs = elapsedMs + 300_000;
+      f.observation = { ...f.observation, status: source };
+      state = await stepBackupV2Controller(state, f.deps);
+      equal(state.job?.phase, phase);
+      equal(f.live, gate);
+      assert(backupV2ControllerReport(state, now).healthy);
+      assert(!backupV2ControllerReport(state, new Date(now.getTime() + 61_000))
+        .healthy);
+    }
+    assert(!f.calls.includes("cancel"));
+  }
+});
+
 Deno.test("actual generated source launch is finite notify custody with pinned scoped FFI", () => {
   const s = settings(), argv = backupV2LaunchArguments(s, "worker");
   for (const kind of ["worker", "verify"] as const) {
+    const launch = backupV2LaunchArguments(s, kind);
     equal(
-      backupV2LaunchArguments(s, kind).filter((arg) =>
-        arg.startsWith("--property=Memory")
-      ),
+      launch.filter((arg) => arg.startsWith("--property=Memory")),
       [
         "--property=MemoryHigh=infinity",
         "--property=MemoryMax=6255601664",
@@ -914,23 +954,29 @@ Deno.test("actual generated source launch is finite notify custody with pinned s
       ],
     );
     equal(
-      backupV2LaunchArguments(s, kind).filter((arg) =>
-        arg.startsWith("--allow-sys")
-      ),
+      launch.filter((arg) => arg.startsWith("--allow-sys")),
       ["--allow-sys=statfs"],
     );
+    for (
+      const part of [
+        "--property=Type=notify",
+        "--property=NotifyAccess=main",
+        "--property=RuntimeMaxSec=30000ms",
+        "--property=RuntimeRandomizedExtraSec=0",
+        "--property=TimeoutStartSec=30000ms",
+        "--property=TimeoutStopSec=30s",
+        "--property=KillMode=control-group",
+        "--property=SendSIGKILL=yes",
+        "--allow-ffi=/usr/lib/libsystemd.so.0",
+      ]
+    ) assert(launch.includes(part));
   }
   for (
     const part of [
-      "--property=Type=notify",
-      "--property=NotifyAccess=main",
       "--property=RemainAfterExit=yes",
-      "--property=RuntimeMaxSec=30000ms",
-      "--property=RuntimeRandomizedExtraSec=0",
       "--property=LimitCORE=0",
       `--property=Environment=DENO_DIR=/var/tmp/arch-vps-file-backup-runtime/jobs/${s.envelope.request.jobId}/deno-cache`,
       "--no-code-cache",
-      "--allow-ffi=/usr/lib/libsystemd.so.0",
     ]
   ) assert(argv.includes(part));
   const runGrant = argv.find((arg) => arg.startsWith("--allow-run="))!;
