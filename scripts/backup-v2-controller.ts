@@ -1014,7 +1014,7 @@ export async function stepBackupV2Controller(
   recover?: BackupV2VerifierRecoveryBinding,
   recoverFailure?: BackupV2FailureRecoveryBinding,
 ): Promise<BackupV2ControllerState> {
-  let state = normalizeBackupV2ControllerState(input);
+  const state = normalizeBackupV2ControllerState(input);
   if (recoverFailure) checkFailureBinding(state, recoverFailure);
   if (recover) {
     const job = state.job, gate = job?.verifierGate;
