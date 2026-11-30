@@ -33,25 +33,16 @@ The Pi saved the first failure at 05:11:49.737 UTC in the planned phase, before 
    ' .private/backup-runtime.json | tee "$stage/nov29-binding.json"
    ~~~
 
-2. **Pause, prove custody and cut over.** Use [standard deployment step 2](#standard-deployment-and-rollback) to pause the three existing timers and settle their services and queued jobs. Require a clear gate, settled exact B2 worker, verifier, keeper and pruner artifacts, and both existing lock inodes. A legacy unit can remain loaded as `active/exited` after completing its work. Use its bound terminal evidence and fresh PID and cgroup checks to confirm settlement. From the live Pi controller directory, run the checked stage's preflight under the Pi lock. It reads the live private configuration and checks the VPS on the normal SSH route. The inventory command prints a bounded read-only summary and keeps the provider evidence private.
+2. **Pause, prove custody and cut over.** Use [standard deployment step 2](#standard-deployment-and-rollback) to pause the three existing timers and settle their services and queued jobs. Require a clear gate, settled exact B2 worker, verifier, keeper and pruner artifacts, and both existing lock inodes. Run the [dry source and guest preflight](#dry-source-and-guest-preflight) from the live Pi controller directory against the checked stage. Then run the separate inventory command. It writes its private reports on the Pi and prints a bounded read-only provider summary.
 
    ~~~bash
    set -euo pipefail
    cd "$controller"
-   [[ -f .private/backup-controller.lock && ! -L .private/backup-controller.lock ]]
-   (
-     exec 9<.private/backup-controller.lock
-     flock -n 9
-     [[ ! -e .private/backup-controller-gate.json && ! -L .private/backup-controller-gate.json ]]
-     /usr/local/bin/safepi deno run --no-prompt --cached-only \
-       --allow-run=ssh --allow-read=.private,"$stage/tree" \
-       "$stage/tree/config/backup-repair/preflight-guest.ts"
-   )
    /usr/local/bin/safepi deno run --no-prompt --cached-only \
      --allow-read=.private,"$stage/tree" --allow-write=.private --allow-run \
      "$stage/tree/scripts/oci-backup-inventory.ts" 2>/dev/null | jq -e '
      select(.status == "INVENTORY_RECORDED" and .backupCreated == false and .sourceAttachmentsProved and .sourceVolumeGroupProved) |
-     {observedAtUtc, homeRegion, backups: .totals.backups, groups: .totals.volumeGroupBackups}'
+     {observedAtUtc, homeRegion, instances: .totals.instances, ocpus: .totals.ocpus, memoryGb: .totals.memoryGb, liveVolumeGb: .totals.liveVolumeGb, publicIps: .totals.publicIps, backups: .totals.backups, groups: .totals.volumeGroupBackups}'
    ~~~
 
    Use standard steps 3–4 to verify the source closure, install the immutable VPS runtime, perform the locked Pi cutover and verify all three live revision records and receipt hashes. Keep all schedules paused. Preserve the failed runtime and claim for the candidate's conditional reconciliation. Check the existing notification route in step 5. The candidate must freshly bind the claim, source and prior FULL pair and verify OCI inventory, quota and custody before creating anything.
@@ -106,6 +97,75 @@ The Pi saved the first failure at 05:11:49.737 UTC in the planned phase, before 
    ~~~
 
    Finish standard step 7 with the watchdog once the gate and custody remain clear. Require the same settled watchdog invocation to report both streams current and healthy, and verify the three restored timer states. Report Oracle metadata proof and B2 archive verification with both receipt identities.
+
+### Dry source and guest preflight
+
+Run as `pi` from `/home/pi/ops/weekly-backup-controller` after verifying the staged archive in [standard deployment step 1](#standard-deployment-and-rollback). For this check alone the timers may stay armed. If the nonblocking lock refuses or a gate is present, retry after the existing invocation settles. Installation still requires pausing the three timers.
+
+~~~bash
+(
+  set -euo pipefail
+  test "$(id -un)" = pi
+  cd /home/pi/ops/weekly-backup-controller
+  [[ -f .private/backup-controller.lock && ! -L .private/backup-controller.lock ]]
+  exec 9<.private/backup-controller.lock
+  flock -n 9
+  [[ /proc/self/fd/9 -ef .private/backup-controller.lock ]]
+  [[ ! -e .private/backup-controller-gate.json && ! -L .private/backup-controller-gate.json ]]
+  /usr/local/bin/safepi deno run --no-prompt --cached-only --no-config --no-lock --no-code-cache \
+    --allow-run=ssh --allow-read=.private,"$stage/tree" \
+    "$stage/tree/config/backup-repair/preflight-guest.ts"
+)
+~~~
+
+Require exit zero and `SOURCE_IDLE_AND_GUEST_ACCEPTED`. The check takes transient flocks on existing Pi and VPS inodes and checks boot files in a private VPS mount namespace using a transient `ro,norecovery` staging mount. The ordinary safepi/SSH execution can produce access logs and runtime cache activity. The check has no Deno write grant and disables source lock initialization. Run inventory separately when its private report writes are authorized.
+
+### Evidence for an older loaded V1 unit
+
+If an older `arch-vps-b2-worker-<uuid>.service` or `arch-vps-b2-verify-<uuid>.service` remains loaded, use its exact retained Pi V1 controller checkpoint from after that job reached `COMPLETE`. The checkpoint must include both saved invocation IDs, terminal worker and verifier records, completed cleanup, and the accepted catalog entry. The candidate requires matching root-owned VPS request, worker result, verifier status and receipt bytes, then checks the actual loaded invocation, process count and cgroup. It leaves the unit, current controller and catalog records in place.
+
+Only use the block below when that checkpoint and its independently recorded SHA-256 are available. Run as `pi` with the three timers paused. Set `checkpoint` to the exact private archived V1 file, `checkpoint_sha256` to its independently retained digest, and `job_id` to the exact job associated with the loaded service. The command installs a byte-identical proof in the existing private job directory. A differing existing proof requires review.
+
+~~~bash
+(
+  set -euo pipefail
+  umask 077
+  test "$(id -un)" = pi
+  cd /home/pi/ops/weekly-backup-controller
+  [[ -f .private/backup-controller.lock && ! -L .private/backup-controller.lock ]]
+  exec 9<.private/backup-controller.lock
+  flock -n 9
+  [[ /proc/self/fd/9 -ef .private/backup-controller.lock ]]
+  [[ ! -e .private/backup-controller-gate.json && ! -L .private/backup-controller-gate.json ]]
+  [[ "$job_id" =~ ^job-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
+  [[ "$checkpoint_sha256" =~ ^[0-9a-f]{64}$ ]]
+  [[ -f "$checkpoint" && ! -L "$checkpoint" && $(stat -c '%u:%a:%h' -- "$checkpoint") == "$(id -u):600:1" ]]
+  digest=$(sha256sum -- "$checkpoint" | cut -d ' ' -f1)
+  [[ "$digest" = "$checkpoint_sha256" ]]
+  jq -e --arg job "$job_id" '
+    .schemaVersion == 1 and .job.envelope.request.jobId == $job and
+    .job.phase == "COMPLETE" and .job.cleanup.status == "DONE"
+  ' "$checkpoint" >/dev/null
+  directory=".private/file-backup/jobs/$job_id"
+  [[ $(realpath -e -- "$directory") == "$PWD/$directory" &&
+     $(LC_ALL=C stat -c '%u:%a:%F' -- "$directory") == "$(id -u):700:directory" ]]
+  evidence="$directory/settled-controller.json"
+  if [[ -e "$evidence" || -L "$evidence" ]]; then
+    [[ -f "$evidence" && ! -L "$evidence" &&
+       $(stat -c '%u:%a:%h' -- "$evidence") == "$(id -u):600:1" ]]
+    cmp -s -- "$checkpoint" "$evidence"
+  else
+    candidate=$(mktemp -- "$directory/.settled-controller.XXXXXX")
+    trap 'rm -f -- "$candidate"' EXIT
+    cp -- "$checkpoint" "$candidate"
+    digest=$(sha256sum -- "$candidate" | cut -d ' ' -f1)
+    [[ "$digest" = "$checkpoint_sha256" ]]
+    ln -T -- "$candidate" "$evidence"
+  fi
+)
+~~~
+
+Rerun the dry source and guest preflight. If the exact saved invocation or source artifacts are missing, keep that unit fenced and have the supervisor reconcile its exact historical custody from independent retained evidence. A catalog entry alone contains no historical worker invocation ID. Discovery of historical identities is capped at 256 previously unrecognized loaded V1 units, matching the source gate census bound. An over-limit census requires exact operator reconciliation.
 
 ## Recover the November 18 blocked verifier
 
