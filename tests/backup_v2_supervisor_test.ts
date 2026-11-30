@@ -24,7 +24,10 @@ import {
   type BackupV2TransferEpisode,
   backupV2TransferWindowMs,
 } from "../scripts/backup-v2-contract.ts";
-import { BackupV2KernelEvidenceError } from "../scripts/backup-v2-kernel.ts";
+import {
+  BackupV2KernelEvidenceError,
+  readBackupV2KernelText,
+} from "../scripts/backup-v2-kernel.ts";
 
 function assert(value: unknown): asserts value {
   if (!value) throw new Error("Assertion failed");
@@ -208,6 +211,54 @@ Deno.test("supervisor observer diagnostics retain only whitelisted kernel kind a
     errorClass: "BackupV2KernelEvidenceError",
     kind: "UNREADABLE",
   }]);
+});
+
+Deno.test("failure evidence keeps exact typed kernel and workspace reasons across cancellation callers", async () => {
+  const secret = "private diagnostic path";
+  let kernelFailure: unknown;
+  try {
+    await readBackupV2KernelText(
+      "/proc/123/stat",
+      () =>
+        Promise.resolve({
+          code: 1,
+          stdout: "",
+          stderr: secret + ": Permission denied\n",
+        }),
+    );
+  } catch (error) {
+    kernelFailure = error;
+  }
+  const input = {
+    identity,
+    reason: new DOMException(secret, "AbortError"),
+    observation: null,
+    observedAtUtc: "2026-10-18T22:10:00.000Z",
+    observedMonotonicMs: 10,
+  };
+  const kernel = backupV2FailureEvidence({
+    ...input,
+    supervisorFailure: {
+      stage: "observation",
+      ...classifyBackupV2Failure(kernelFailure),
+    },
+  });
+  equal(kernel.reason, "KERNEL_EVIDENCE_UNREADABLE");
+  equal(kernel.kernelObservation, {
+    check: "PROC_STAT",
+    fault: "ACCESS_DENIED",
+    pid: 123,
+  });
+  assert(!JSON.stringify(kernel).includes(secret));
+  const workspace = backupV2FailureEvidence({
+    ...input,
+    supervisorFailure: {
+      stage: "observation",
+      errorClass: "BackupV2CapacityObservationError",
+      kind: "WORKSPACE_STATFS_UNPROVED",
+    },
+  });
+  equal(workspace.reason, "WORKSPACE_STATFS_UNPROVED");
 });
 
 Deno.test("failure evidence drops exception text, private fields and unclassified reasons while preserving last observed counters", () => {

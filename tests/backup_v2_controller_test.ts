@@ -12,7 +12,9 @@ import {
   type ControllerState,
   GATE_PATH,
   newJobState,
+  PI_CONTROLLER_CWD,
   type PiDeps,
+  PIP_JOB_EVIDENCE_PATH,
 } from "../scripts/backblaze-file-backup.ts";
 import {
   BACKUP_V2_BOOT_SAMPLES,
@@ -52,6 +54,7 @@ import {
   validateBackupV2WorkerSettings,
 } from "../scripts/backup-v2-worker.ts";
 import {
+  admitBackupV2CutoverRetry,
   backupRuntimeCatalog,
   type BackupV2ControllerCapabilities,
   type BackupV2ControllerObservation,
@@ -1849,6 +1852,219 @@ Deno.test({
       equal(created, attemptedRequests);
       equal(new Set(ids).size, ids.length);
     }),
+});
+
+async function failedReplacementFixture(
+  secondRequestedAt = "2026-11-30T21:16:19.545Z",
+  secondFailedAt = "2026-11-30T23:05:16.119Z",
+) {
+  const f = fixture();
+  const periodKey = "2026-11-29";
+  const replacementRevision = "c".repeat(40);
+  const files = new Map<string, unknown>();
+  let now = new Date("2026-11-30T16:45:29.342Z");
+  let issued = 0;
+  f.deps.now = () => now;
+  f.deps.create = async (periodKey) => {
+    const id = ++issued;
+    return settings(now.toISOString(), {
+      jobUuid: uuid(100 + id),
+      gateIndex: 100 + 3 * id,
+      periodKey,
+      sourceRevision: id > 2 ? replacementRevision : "b".repeat(40),
+    });
+  };
+  f.deps.failure.proved = async () => true;
+  const terminate = async (
+    state: BackupV2ControllerState,
+    failedAt: string,
+  ) => {
+    now = new Date(failedAt);
+    const job = state.job!;
+    job.workerGate = bound(job.workerGate);
+    job.workerStatus = {
+      ...status(job.workerGate, "CANCELLATION_BLOCKED"),
+      updatedAtUtc: failedAt,
+    };
+    job.phase = "FAILED";
+    job.updatedAtUtc = failedAt;
+    await f.deps.persist(state);
+  };
+  // The first V2 attempt still has its original V1 predecessor archive.
+  const first = await stepBackupV2Controller(legacy(), f.deps);
+  await terminate(first, "2026-11-30T19:20:09.663Z");
+  now = new Date(secondRequestedAt);
+  const second = await stepBackupV2Controller(first, f.deps);
+  await terminate(second, secondFailedAt);
+  const gate = second.job!.workerGate;
+  const failure = {
+    kind: "worker" as const,
+    jobId: gate.envelope.request.jobId,
+    requestSha256: gate.envelope.requestSha256,
+    gateId: gate.gateId,
+    sourceRevision: gate.envelope.request.sourceRevision,
+    invocationId: gate.custody!.invocationId,
+  };
+  const pi = {
+    now: f.deps.now,
+    sleep: async () => {},
+    lock: async (_path: string, run: () => Promise<unknown>) => await run(),
+    private: {
+      read: async (path: string) =>
+        structuredClone(
+          path === CONTROLLER_STATE_PATH
+            ? f.saved.at(-1)
+            : path === GATE_PATH
+            ? f.live ?? undefined
+            : files.get(path),
+        ),
+      write: async (path: string, value: unknown) => {
+        files.set(path, structuredClone(value));
+      },
+    },
+  } as unknown as PiDeps;
+  const binding = { failure, periodKey, replacementRevision };
+  const options = {
+    deps: pi,
+    controllerDir: async () => PI_CONTROLLER_CWD,
+    caps: f.deps,
+    verifyRelease: async (_pi: PiDeps, revision: string) => {
+      equal(revision, replacementRevision);
+    },
+  };
+  return {
+    f,
+    files,
+    second,
+    binding,
+    options,
+    issued: () => issued,
+    setNow: (time: string) => {
+      now = new Date(time);
+    },
+    cycle: () =>
+      runBackupV2ControllerCycle(pi, f.deps.bridge, "scheduled", f.deps),
+  };
+}
+
+Deno.test("the November 30 second capture exhausts its first-failure burst before a third can run", async () => {
+  const { f, second, cycle, issued, setNow } = await failedReplacementFixture();
+  const report = await cycle();
+  equal(report.captureRetry, {
+    periodKey: "2026-11-29",
+    attempts: 2,
+    nextAttemptAtUtc: "2026-12-01T23:05:16.119Z",
+  });
+  setNow("2026-11-30T23:35:16.119Z");
+  equal(await stepBackupV2Controller(second, f.deps), second);
+  equal(issued(), 2);
+});
+
+Deno.test("a first replacement after the full quiet interval starts a fresh burst and keeps its weekly ordinal", async () => {
+  const { cycle, f, second, setNow } = await failedReplacementFixture(
+    "2026-12-01T23:20:09.663Z",
+    "2026-12-02T01:00:00.000Z",
+  );
+  equal((await cycle()).captureRetry, {
+    periodKey: "2026-11-29",
+    attempts: 2,
+    nextAttemptAtUtc: "2026-12-02T01:15:00.000Z",
+  });
+  setNow("2026-12-02T01:15:00.000Z");
+  equal((await stepBackupV2Controller(second, f.deps)).job?.phase, "REQUESTED");
+});
+
+Deno.test("exact cutover retry saves a non-secret intent before admission and replays without a second request", async () => {
+  const { f, files, binding, options, second, issued } =
+    await failedReplacementFixture();
+  const command = () => admitBackupV2CutoverRetry(binding, options);
+  await rejects(() =>
+    admitBackupV2CutoverRetry({
+      ...binding,
+      failure: { ...binding.failure, invocationId: "9".repeat(32) },
+    }, options)
+  );
+  await rejects(() =>
+    admitBackupV2CutoverRetry({
+      ...binding,
+      replacementRevision: binding.failure.sourceRevision,
+    }, options)
+  );
+  await rejects(() =>
+    admitBackupV2CutoverRetry({
+      ...binding,
+      periodKey: "2026-11-22",
+    }, options)
+  );
+  f.live = second.job!.workerGate;
+  await rejects(command);
+  f.live = null;
+  f.deps.failure.proved = async () => false;
+  await rejects(command);
+  f.deps.failure.proved = async () => true;
+  await rejects(() =>
+    admitBackupV2CutoverRetry(binding, {
+      ...options,
+      verifyRelease: async () => {
+        throw new Error("Missing verified VPS release");
+      },
+    })
+  );
+  equal(issued(), 2);
+  equal(files.size, 0);
+
+  const persist = f.deps.persist;
+  f.deps.persist = async () => {
+    throw new Error("Interrupted before publishing new controller state");
+  };
+  await rejects(command);
+  equal(f.saved.at(-1), second);
+  equal(files.size, 1);
+  equal(issued(), 3);
+  f.deps.persist = persist;
+  const result = await command();
+  equal(result.status, "B2_CUTOVER_RETRY_ADMITTED");
+  equal(result.normalNextAttemptAtUtc, "2026-12-01T23:05:16.119Z");
+  const saved = f.saved.at(-1)!;
+  equal(saved.job?.phase, "REQUESTED");
+  equal(saved.job?.predecessor.jobId, binding.failure.jobId);
+  equal(saved.job?.predecessor.sha256, result.predecessorSha256);
+  equal(
+    saved.job?.settings.envelope.request.sourceRevision,
+    binding.replacementRevision,
+  );
+  equal(saved.catalog, second.catalog);
+  equal(f.archives.get(result.predecessorSha256), second);
+  equal(f.live, null);
+  const { status: _status, ...audit } = result;
+  const path =
+    `${PIP_JOB_EVIDENCE_PATH}/${result.replacementJobId}/cutover-retry.json`;
+  equal(files.get(path), audit);
+  assert(!JSON.stringify(audit).includes("secretAccessKey"));
+  const replay = await command();
+  equal(replay, { ...result, status: "B2_CUTOVER_RETRY_ALREADY_ADMITTED" });
+  equal(issued(), 4);
+  assert(!f.calls.includes("launch:worker"));
+
+  const launched = await stepBackupV2Controller(saved, f.deps);
+  equal(launched.job?.phase, "WORKER");
+  equal((await command()).replacementJobId, result.replacementJobId);
+  equal(f.calls.filter((call) => call === "launch:worker").length, 1);
+});
+
+Deno.test("cutover retry rechecks the weekly period after the last awaited request preparation", async () => {
+  const { f, files, binding, options, second, setNow } =
+    await failedReplacementFixture();
+  const create = f.deps.create;
+  f.deps.create = async (periodKey) => {
+    const candidate = await create(periodKey);
+    setNow("2026-12-06T05:05:00.000Z");
+    return candidate;
+  };
+  await rejects(() => admitBackupV2CutoverRetry(binding, options));
+  equal(f.saved.at(-1), second);
+  equal(f.live, null);
+  equal(files.size, 0);
 });
 
 Deno.test("post-stop namespace holders or changed native journal retain the exact gate", async () => {

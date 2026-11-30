@@ -118,7 +118,7 @@ Run as `pi` from `/home/pi/ops/weekly-backup-controller` after verifying the sta
 )
 ~~~
 
-Require exit zero and `SOURCE_IDLE_AND_GUEST_ACCEPTED`. The check takes transient flocks on existing Pi and VPS inodes and checks boot files in a private VPS mount namespace using a transient `ro,norecovery` staging mount. The ordinary safepi/SSH execution can produce access logs and runtime cache activity. The check has no Deno write grant and disables source lock initialization. Run inventory separately when its private report writes are authorized.
+Require exit zero and `SOURCE_IDLE_AND_GUEST_ACCEPTED`. On refusal retain the fixed `SOURCE_PREFLIGHT_CHECK_FAILED` stage. The check takes transient flocks on existing Pi and VPS inodes and checks boot files in a private VPS mount namespace using a transient `ro,norecovery` staging mount. The ordinary safepi/SSH execution can produce access logs and runtime cache activity. The check has no Deno write grant and disables source lock initialization. Run inventory separately when its private report writes are authorized.
 
 ### Evidence for an older loaded V1 unit
 
@@ -377,6 +377,120 @@ Use this procedure for `job-410e8074-6064-44d7-8d5c-73351a012076`, its worker ga
        $receipt.captureId == $r.captureId and $receipt.verifierRevision == $revision and ($receipt.archives | length) == 7) |
      {captureId: $r.captureId, ciphertextBytes: ($receipt.archives | map(.ciphertextBytes) | add),
       archives: ($receipt.archives | map({role, ciphertextBytes}))}
+   ' .private/file-backup/controller.json
+   ~~~
+
+## Deploy after the November 30 kernel observation failure
+
+Use this procedure for the settled `job-3d359976-1d47-45ed-9c18-305658fb070c` in period `2026-11-29`. The source recorded `CANCELLATION_BLOCKED` at 23:04:17.046 UTC and the Pi recorded `FAILED` at 23:05:16.119 UTC after the worker timed out. The saved Pi receipt binds the exact stop, status and native journal. The VPS worker was unloaded with zero main and control PIDs. The gate observed at 23:18 UTC belonged to retention transaction `bc1958e7-addf-4e2c-aab7-4b0333275502`. Its VPS PLAN finished `PLAN_PROVED` at 23:06:01.018 UTC and awaited Pi reconciliation. The 23:21:20.360 UTC Pi report recorded `B2_RETENTION_PLAN_ONLY` and the live gate was absent. The capture remained `FAILED`, with attempt 2 and a normal retry at December 1 23:05:16.119 UTC. Installing the new release or starting the ordinary service preserves that cooldown until due.
+
+1. **Verify the archive and pause dispatch.** Apply [standard deployment steps 1–2](#standard-deployment-and-rollback). Record the three timer states, effective service locations and queued jobs. Keep the old selection while reconciling any existing prune. Run the following as `pi` in the deployed controller directory with the newly verified archive in `$stage/tree` and its revision in `$revision`.
+
+   ~~~bash
+   set -euo pipefail
+   umask 077
+   controller=/home/pi/ops/weekly-backup-controller
+   test "$(id -un)" = pi
+   cd "$controller"
+   old_revision=1867732e52f0cfa7840e8c20838f37ef106383c6
+   job_id=job-3d359976-1d47-45ed-9c18-305658fb070c
+   gate_id=fee3be15-9a41-4646-ab37-97998a661f47
+   request_sha256=8ac40c4494f92948765887574cdb2591acfe542dee1485100f1e9b3f02d12fac
+   invocation_id=9297972e1a964643a18f7861785b920a
+   period=2026-11-29
+   binding=("$job_id" "$gate_id" "$request_sha256" worker "$old_revision" "$invocation_id")
+   jq -se --arg revision "$old_revision" 'length == 3 and all(.[]; .sourceRevision == $revision)' \
+     release.json .private/backblaze-deployment.json .private/reports/pi-session-deployment.json
+   controller_gate=.private/backup-controller-gate.json
+   prune_control=.private/file-backup/retention/controller-v2.json
+   prune_transaction=bc1958e7-addf-4e2c-aab7-4b0333275502
+   ~~~
+
+2. **Let the old release finish any remaining prune.** Skip the service start if the gate is clear and the retention controller is already terminal. Otherwise verify the exact gate and transaction below before running the existing Backblaze service once with the timers paused. The old release reconciles the in-progress prune before ordinary capture admission. A service exit of 1 can still follow successful prune settlement because the capture remains failed. Inspect the fresh journal and controller phase. If PLAN moved into EXECUTE under the same transaction, let its exact source unit finish and run the same reconciliation. Keep the original policy and journal through that transition.
+
+   ~~~bash
+   prune_terminal() {
+     jq -e '
+       .phase as $p | ["PLAN_ONLY", "PLAN_BLOCKED", "COMPLETE"] | index($p) != null
+     ' "$prune_control" >/dev/null
+   }
+   if [[ -e $controller_gate || -L $controller_gate ]] || ! prune_terminal; then
+     jq -e --arg txn "$prune_transaction" '
+       .gate.kind == "prune" and .input.transactionId == $txn
+     ' "$prune_control" >/dev/null
+     if [[ -e $controller_gate || -L $controller_gate ]]; then
+       [[ -f $controller_gate && ! -L $controller_gate ]]
+       jq -e --slurpfile live "$controller_gate" '.gate == $live[0]' "$prune_control" >/dev/null
+     fi
+     prune_since=$(date -u +%s)
+     prune_service_exit=0
+     systemctl --user start backblaze-file-backup.service || prune_service_exit=$?
+     printf 'Backblaze reconciliation service exit %s\n' "$prune_service_exit"
+     journalctl --user -u backblaze-file-backup.service --since "@$prune_since" --no-pager -o cat |
+       jq -Rc 'fromjson? | {status, reason, retention: .maintenance.retention.status}'
+   fi
+
+   [[ ! -e $controller_gate && ! -L $controller_gate ]]
+   prune_terminal
+   systemctl --user show backblaze-file-backup.service -p ActiveState -p MainPID -p ControlPID -p Result
+   systemctl --user list-jobs
+   ~~~
+
+   Require a clear gate and an idle service, with zero main and control PIDs and no queued backup activation. A terminal `PLAN_BLOCKED` records finished custody and a retention refusal. Keep that reason for review and require a fresh dry source check. If another gate or unmatched transaction appears, inspect its own controller evidence before proceeding.
+
+3. **Prove the exact failed worker and dry source checks.** Use the candidate's checked `reconcile-failed.ts check` entry. On the already-settled job it verifies the retained proof and runs a fresh read-only kernel census from the original immutable release. Keep the failed controller record, journals, immutable source release and catalog. The expected evidence supports skipping manual settlement.
+
+   ~~~bash
+   proof=.private/file-backup/jobs/$job_id/v2-$gate_id-$invocation_id-cleared.json
+   jq -e --arg g "$gate_id" --arg r "$request_sha256" --arg i "$invocation_id" '
+     .gate.gateId == $g and .gate.envelope.requestSha256 == $r and
+     .gate.custody.invocationId == $i and .exactStop.invocationId == $i and
+     .cancellation == true and .exactStop.completed == true and .exactStop.code == 0 and
+     .failure.result == "timeout"
+   ' "$proof" >/dev/null
+   DENO_DIR=/proc/self /usr/local/bin/safepi deno run --no-prompt --cached-only --no-config --no-lock --no-code-cache \
+     --allow-read=.,"$stage/tree" --allow-run=ssh \
+     "$stage/tree/config/backup-repair/reconcile-failed.ts" check "${binding[@]}"
+   ~~~
+
+   Require `B2_FAILURE_BINDING_PROVED`. Run [dry source and guest preflight](#dry-source-and-guest-preflight). Require exit zero and `SOURCE_IDLE_AND_GUEST_ACCEPTED` before using [standard deployment steps 3–5](#standard-deployment-and-rollback). The previous deployment's one-line `SOURCE_PREFLIGHT_REFUSED` and success seconds later are reported by the supervisor. That revision suppressed the exception for source custody, Pi guest config, guest observation and guest acceptance. The exact failed check and its relation to the worker's kernel error remain unknown. The VPS release installer writes and verifies its immutable release directory. Any causal link to the transient preflight result needs separate evidence. On the new revision retain the fixed failing stage and recheck the relevant evidence before proceeding.
+
+4. **Admit one successor under the new revision.** Confirm the selector, top-level manifest and installer receipt all pin `$revision`, and complete the Oracle acceptance readback in [standard step 6](#standard-deployment-and-rollback). Keep the Backblaze timer paused during admission. The following entry uses the existing Pi controller lock, requires the current due period and exact failed predecessor, revalidates custody and the release on both hosts, and saves the normal controller request. It leaves existing retention controls and failed evidence in place. It permits waiving the time delay for the named replacement while the burst has capacity. At six failed attempts, wait for the normal cooldown. A repeated command with the same binding can return the existing receipt.
+
+   ~~~bash
+   cd "$controller"
+   b2_rearmed_at=$(date -u +%s)
+   /usr/local/bin/safepi deno run --no-prompt --cached-only --no-config --no-lock --no-code-cache \
+     --allow-read=.,.private --allow-write=.private --allow-run=ssh --allow-sys=uid \
+     scripts/retry-backblaze-capture.ts "${binding[@]}" "$period" "$revision" |
+     tee "$stage/cutover-retry-admission.json"
+   jq -e --arg prior "$job_id" --arg rev "$revision" --arg period "$period" '
+     (.status == "B2_CUTOVER_RETRY_ADMITTED" or .status == "B2_CUTOVER_RETRY_ALREADY_ADMITTED") and
+     .binding.failure.jobId == $prior and .binding.replacementRevision == $rev and .binding.periodKey == $period
+   ' "$stage/cutover-retry-admission.json" >/dev/null
+   new_job=$(jq -er '.replacementJobId | select(test("^job-[0-9a-f-]{36}$"))' "$stage/cutover-retry-admission.json")
+   jq -e --arg new "$new_job" --arg prior "$job_id" --arg rev "$revision" '
+     .job as $j | $j.settings.envelope.request as $r |
+     $r.jobId == $new and $r.sourceRevision == $rev and $j.predecessor.jobId == $prior
+   ' .private/file-backup/controller.json >/dev/null
+   ~~~
+
+   The private evidence file `.private/file-backup/jobs/$new_job/cutover-retry.json` contains the non-secret binding, request digest and original next-attempt time. It is written before the request. Use the controller's saved successor and its archive hash to distinguish a published request from a preparation interrupted before publication. Rerun the same bound command after an interruption. A different current job, held gate, unsettled retention or changed revision requires new evidence before further action.
+
+5. **Start the existing service and prove the captured result.** While the Backblaze timer is still paused, start `backblaze-file-backup.service` once if the admitted job is still `REQUESTED`. The existing service performs the worker launch; a job already in `WORKER` or a later phase follows ordinary reconciliation. Verify the exact new immutable request, bound worker invocation and growing useful progress. Restore the previously armed Backblaze timer using [standard step 7](#standard-deployment-and-rollback). Keep the successful start below as the sole manual launch and let the timer reconcile the same job through seven-role verification and ordinary retention. Use [November 29 recovery step 4](#recover-the-november-29-blocked-weekly-oracle-attempt) with `$revision` and `$b2_rearmed_at`. Require the current-period accepted catalog receipt, settled exact worker, verifier and keeper, and a clear gate. Keep the failed generations' artifacts and unresolved uploads under normal retention. Restore the watchdog according to its recorded state and verify both backup streams before cutover completion.
+
+   ~~~bash
+   phase=$(jq -er --arg new "$new_job" '
+     .job | select(.settings.envelope.request.jobId == $new) | .phase
+   ' .private/file-backup/controller.json)
+   if [[ $phase == REQUESTED ]]; then
+     systemctl --user start backblaze-file-backup.service
+   fi
+   systemctl --user show backblaze-file-backup.service -p Result -p ActiveState -p MainPID -p ControlPID
+   jq -e --arg new "$new_job" '
+     .job | select(.settings.envelope.request.jobId == $new and .phase == "WORKER" and
+       .workerGate.state == "ACTIVE" and .workerGate.custody.invocationId != null) |
+     {phase, workerGateId: .workerGate.gateId, invocationId: .workerGate.custody.invocationId}
    ' .private/file-backup/controller.json
    ~~~
 

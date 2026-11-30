@@ -32,6 +32,11 @@ import {
 } from "../scripts/backblaze-controller-contract.ts";
 import type { PiDeps, RemoteRunner } from "../scripts/backblaze-file-backup.ts";
 import { shellQuote } from "../scripts/backup-guest.ts";
+import { createHash } from "node:crypto";
+import {
+  canUseBackupTestFixtures,
+  withBackupTestFixture,
+} from "./backup-test-fixtures.ts";
 
 function assert(value: unknown): asserts value {
   if (!value) throw Error("Assertion failed");
@@ -313,6 +318,170 @@ Deno.test("real source program verifies actual boot, process, private status and
     ]
   ) assert(program.includes(text));
   assert(!program.includes("rm -"));
+});
+
+const canRunBridgeSourceProgram = canUseBackupTestFixtures &&
+  (await Deno.permissions.query({ name: "run", command: "/bin/bash" }))
+      .state ===
+    "granted";
+
+Deno.test({
+  name:
+    "generated bridge source command resamples a verifier that exits between procfs reads",
+  ignore: !canRunBridgeSourceProgram,
+  fn: () =>
+    withBackupTestFixture("bridge-source-observation", async (path) => {
+      const fixture = path.replace(/\/$/, "");
+      const bin = fixture + "/bin", source = fixture + "/source";
+      await Deno.mkdir(bin);
+      await Deno.mkdir(source);
+      const stub = (name: string, lines: string[]) =>
+        Deno.writeTextFile(
+          bin + "/" + name,
+          [
+            "#!/bin/bash",
+            "set -eu",
+            ...lines,
+            "",
+          ].join("\n"),
+          { mode: 0o700 },
+        );
+      const manager = (terminal: boolean) =>
+        observation(terminal).split("\n__PROCESS__\n")[0].slice(
+          "__PROPS__\n".length,
+        ) + "\n";
+      await Promise.all([
+        Deno.writeTextFile(fixture + "/running", manager(false)),
+        Deno.writeTextFile(
+          fixture + "/terminal",
+          manager(true).replace(
+            `ControlGroup=${gate.custody!.cgroup}`,
+            "ControlGroup=",
+          ),
+        ),
+        Deno.writeTextFile(
+          fixture + "/changed",
+          manager(true).replace(gate.custody!.invocationId, "b".repeat(32)),
+        ),
+        Deno.writeTextFile(fixture + "/stat", stat(123, "456") + "\n"),
+        Deno.writeTextFile(fixture + "/reused", stat(123, "789") + "\n"),
+        stub("systemctl", [
+          '[[ "$1" == show && "$2" == ' + shellQuote(gate.unitName) + " ]]",
+          'printf x >> "$BRIDGE_FIXTURE/manager-calls"',
+          'round=$(wc -c < "$BRIDGE_FIXTURE/manager-calls")',
+          'case "$BRIDGE_VARIANT:$round" in',
+          '  gone:2) exec /usr/bin/cat "$BRIDGE_FIXTURE/terminal" ;;',
+          '  changed:2) exec /usr/bin/cat "$BRIDGE_FIXTURE/changed" ;;',
+          '  *) exec /usr/bin/cat "$BRIDGE_FIXTURE/running" ;;',
+          "esac",
+        ]),
+        stub("cat", [
+          'case "${@: -1}" in',
+          "  /proc/sys/kernel/random/boot_id) printf '%s\\n' " +
+          shellQuote(ID) + " ;;",
+          "  /proc/123/stat)",
+          '    printf x >> "$BRIDGE_FIXTURE/stat-calls"',
+          '    if [[ $BRIDGE_VARIANT == reused && $(wc -c < "$BRIDGE_FIXTURE/stat-calls") == 2 ]]; then',
+          '      exec /usr/bin/cat "$BRIDGE_FIXTURE/reused"',
+          "    fi",
+          '    exec /usr/bin/cat "$BRIDGE_FIXTURE/stat" ;;',
+          "  /proc/123/cgroup)",
+          '    printf x >> "$BRIDGE_FIXTURE/cgroup-calls"',
+          '    case "$BRIDGE_VARIANT" in',
+          "      gone|changed) printf '%s\\n' 'No such file or directory' >&2; exit 1 ;;",
+          "      denied) printf '%s\\n' 'Permission denied' >&2; exit 1 ;;",
+          "    esac",
+          "    printf '%s\\n' " + shellQuote("0::" + gate.custody!.cgroup) +
+          " ;;",
+          '  *) exec /usr/bin/cat "$@" ;;',
+          "esac",
+        ]),
+        stub("stat", [
+          'if [[ $1 == -c && $2 == %u:%a && $3 == "$BRIDGE_FIXTURE/source" ]]; then',
+          "  printf '%s\\n' 0:700",
+          'elif [[ $1 == -c && $2 == %u:%a:%h && $3 == "$BRIDGE_FIXTURE/source/"*.json ]]; then',
+          "  printf '%s\\n' 0:600:1",
+          "else",
+          '  exec /usr/bin/stat "$@"',
+          "fi",
+        ]),
+      ]);
+      const result = "fixture result\n";
+      const final = {
+        ...status(true),
+        resultSha256: createHash("sha256").update(result).digest("hex"),
+      };
+      await Deno.writeTextFile(source + "/result.json", result);
+      await Deno.writeTextFile(
+        source + "/status.json",
+        JSON.stringify(final) + "\n",
+      );
+      // Keep the real generated logic and timeout. Substitute only the fixture
+      // paths and the external readers so the test cannot reach live services.
+      const program = backupV2BridgeSourceProgram(input)
+        .replace("/sys/fs/cgroup$member", fixture + "/cgroup")
+        .replace(input.sourceDirectory, source)
+        .replace(input.binding.remoteSocket, fixture + "/custom.socket")
+        .replace(input.binding.defaultSocket, fixture + "/default.socket");
+      for (const variant of ["gone", "denied", "changed", "reused", "steady"]) {
+        if (variant === "steady") {
+          await Deno.mkdir(fixture + "/cgroup");
+          await Deno.writeTextFile(
+            fixture + "/cgroup/cgroup.events",
+            "populated 1\nfrozen 0\n",
+          );
+          await Deno.writeTextFile(
+            source + "/status.json",
+            JSON.stringify(status()) + "\n",
+          );
+          await Deno.remove(source + "/result.json");
+        }
+        for (const name of ["manager-calls", "stat-calls", "cgroup-calls"]) {
+          await Deno.writeTextFile(fixture + "/" + name, "");
+        }
+        const observed = await new Deno.Command("/bin/bash", {
+          args: ["-c", program],
+          clearEnv: true,
+          env: {
+            PATH: bin + ":/usr/bin:/bin",
+            BRIDGE_FIXTURE: fixture,
+            BRIDGE_VARIANT: variant,
+          },
+          stdout: "piped",
+          stderr: "piped",
+          signal: AbortSignal.timeout(5000),
+        }).output();
+        equal(
+          await Deno.readTextFile(fixture + "/manager-calls"),
+          ["reused", "steady"].includes(variant) ? "x" : "xx",
+        );
+        equal(
+          await Deno.readTextFile(fixture + "/cgroup-calls"),
+          variant === "denied" ? "xx" : "x",
+        );
+        if (variant === "gone" || variant === "steady") {
+          if (!observed.success) {
+            throw Error(new TextDecoder().decode(observed.stderr));
+          }
+          const answer = decodeBackupV2BridgeSource(
+            new TextDecoder().decode(observed.stdout),
+            input,
+            now,
+          );
+          equal(
+            [answer.terminal, answer.cancelled, answer.status.resultSha256],
+            [
+              variant === "gone",
+              false,
+              variant === "gone" ? final.resultSha256 : null,
+            ],
+          );
+        } else {
+          assert(!observed.success);
+          equal(observed.stdout.length, 0);
+        }
+      }
+    }),
 });
 
 Deno.test("real source decoder accepts only exact live custody and complete successful terminal result", () => {

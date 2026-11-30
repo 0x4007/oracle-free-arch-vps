@@ -4,8 +4,10 @@ import {
   type BackupV2KernelCommand,
   type BackupV2KernelCommandResult,
   BackupV2KernelEvidenceError,
+  backupV2KernelObservationFailure,
   type BackupV2KernelRetainedTerminalProof,
   observeBackupV2Kernel,
+  parseBackupV2ProcessStat,
   readBackupV2KernelText,
 } from "../scripts/backup-v2-kernel.ts";
 import {
@@ -104,10 +106,11 @@ const missing = (): BackupV2KernelCommandResult => ({
   stdout: "",
   stderr: "No such file or directory",
 });
-function stat(pid: number, start = "456") {
+function stat(pid: number, start = "456", state = "S", flags = "0") {
   const fields = Array(20).fill("0");
-  fields[0] = "S";
+  fields[0] = state;
   fields[1] = "1";
+  fields[6] = flags;
   fields[19] = start;
   return `${pid} (native metadata) ${fields.join(" ")}\n`;
 }
@@ -427,11 +430,18 @@ Deno.test("kernel empty filtered FD result requires successful enumeration and u
       equal(statReads, 2);
     } else {
       await rejects(
-        () => backupV2DeletedHandleBytes(directory, cgroup, empty),
+        () =>
+          backupV2DeletedHandleBytes(
+            directory,
+            cgroup,
+            empty,
+            undefined,
+            gate.custody!,
+          ),
         fault === "denied" ? "UNREADABLE" : "CUSTODY",
       );
     }
-    equal(enumerations, 1);
+    equal(enumerations, fault === "denied" ? 2 : 1);
     assert(!f.calls.some(([command]) => command === "/usr/bin/readlink"));
   }
 });
@@ -459,6 +469,95 @@ Deno.test("kernel deleted accounting restarts the complete census after a disapp
   equal(metadata, 4); // Earlier successful rows are sampled again, never reused.
 });
 
+Deno.test("vanished cgroup child with ESRCH, access error or partial FD output requires a complete replacement census", async () => {
+  for (const fault of ["ESRCH", "EACCES", "PARTIAL"]) {
+    const f = fixture();
+    let counts = 0, failed = false;
+    const run: BackupV2KernelCommand = (command, args) => {
+      const path = args.at(-1)!;
+      if (command === "/usr/bin/cat" && path.endsWith("/cgroup.procs")) {
+        counts++;
+        return Promise.resolve(ok(failed ? "123\n" : "123\n124\n"));
+      }
+      if (command === "/usr/bin/cat" && path === "/proc/124/stat") {
+        if (fault === "ESRCH" && !failed) {
+          failed = true;
+          return Promise.resolve({
+            code: 1,
+            stdout: "",
+            stderr: "cat: -: No such process\n",
+          });
+        }
+        return Promise.resolve(failed ? missing() : ok(stat(124)));
+      }
+      if (command === "/usr/bin/cat" && path === "/proc/124/cgroup") {
+        return Promise.resolve(ok(`0::${cgroup}\n`));
+      }
+      if (command === "/usr/bin/find" && args[1] === "/proc/124/fd") {
+        failed = true;
+        return Promise.resolve(
+          fault === "PARTIAL" ? ok("3") : {
+            code: 1,
+            stdout: "3\0",
+            stderr: "find: '/proc/124/fd': Permission denied\n",
+          },
+        );
+      }
+      return f.run(command, args);
+    };
+    equal(
+      await backupV2DeletedHandleBytes(
+        directory,
+        cgroup,
+        run,
+        undefined,
+        gate.custody!,
+      ),
+      {
+        workspaceHeldDeletedBytes: 1024,
+        sourceHeldDeletedBytes: 4096,
+      },
+    );
+    equal(counts, 3);
+  }
+});
+
+Deno.test("persistent partial output is diagnosed by fixed kernel operation and target identity", async () => {
+  const f = fixture();
+  let reads = 0;
+  const run: BackupV2KernelCommand = (command, args) => {
+    if (command === "/usr/bin/find" && args[1] === "/proc/123/fd") {
+      reads++;
+      return Promise.resolve(ok("3"));
+    }
+    return f.run(command, args);
+  };
+  try {
+    await backupV2DeletedHandleBytes(directory, cgroup, run);
+  } catch (error) {
+    assert(error instanceof BackupV2KernelEvidenceError);
+    equal(error.kind, "MALFORMED");
+    equal(backupV2KernelObservationFailure(error), {
+      check: "DELETED_FD_LIST",
+      fault: "INVALID_OUTPUT",
+      pid: 123,
+    });
+    equal(reads, 2);
+    return;
+  }
+  throw Error("Expected incomplete records to fail closed");
+});
+
+Deno.test("proc stat binds the numeric tail across opaque names and accepts boot-time PID 1", () => {
+  const sample = stat(1, "0").replace("(native metadata)", "(opaque) \nname)");
+  equal(parseBackupV2ProcessStat(sample, 1), {
+    start: "0",
+    parent: 1,
+    state: "S",
+    noNamespaceExpected: false,
+  });
+});
+
 Deno.test("kernel deleted accounting excludes only the exact reader PID even when it changes each sample", async () => {
   const f = fixture();
   let samples = 0;
@@ -477,7 +576,7 @@ Deno.test("kernel deleted accounting excludes only the exact reader PID even whe
   assert(!f.calls.some(([, args]) => /^\/proc\/900[12]\//.test(args.at(-1)!)));
 });
 
-Deno.test("kernel deleted accounting retries a silent readlink failure only after proving its child exited", async () => {
+Deno.test("kernel deleted accounting retries a silent readlink failure after rechecking that exact child", async () => {
   const f = fixture();
   let exited = false, samples = 0;
   const churn: BackupV2KernelCommand = (command, args) => {
@@ -487,7 +586,7 @@ Deno.test("kernel deleted accounting retries a silent readlink failure only afte
       return Promise.resolve(ok(exited ? "123\n" : "123\n124\n"));
     }
     if (command === "/usr/bin/cat" && path === "/proc/124/stat") {
-      return Promise.resolve(ok(stat(124)));
+      return Promise.resolve(exited ? missing() : ok(stat(124)));
     }
     if (command === "/usr/bin/cat" && path === "/proc/124/cgroup") {
       return Promise.resolve(ok(`0::${cgroup}\n`));
@@ -502,7 +601,7 @@ Deno.test("kernel deleted accounting retries a silent readlink failure only afte
     workspaceHeldDeletedBytes: 1024,
     sourceHeldDeletedBytes: 4096,
   });
-  equal(samples, 4);
+  equal(samples, 3);
 });
 
 Deno.test("kernel deleted accounting retries a changed final PID list but bounds persistent churn", async () => {
@@ -669,10 +768,10 @@ Deno.test("kernel verbose readlink permission failure in a stable live PID remai
     () => backupV2DeletedHandleBytes(directory, cgroup, denied),
     "UNREADABLE",
   );
-  equal(readlinks, 1);
+  equal(readlinks, 2);
 });
 
-Deno.test("kernel permission failure never enters backoff even when another PID changed", async () => {
+Deno.test("kernel persistent permission failure is fatal even when another PID changed", async () => {
   const f = fixture();
   let samples = 0, sleeps = 0;
   const denied: BackupV2KernelCommand = (command, args) => {
@@ -696,11 +795,11 @@ Deno.test("kernel permission failure never enters backoff even when another PID 
         return Promise.resolve();
       },
     }), "UNREADABLE");
-  equal(samples, 1);
-  equal(sleeps, 0);
+  equal(samples, 2);
+  equal(sleeps, 1);
 });
 
-Deno.test("kernel deleted accounting never retries permission failure as a topology race", async () => {
+Deno.test("kernel persistent same-PID permission failure stops after one fresh re-observation", async () => {
   const f = fixture();
   let denied = 0;
   const unreadable: BackupV2KernelCommand = (command, args) => {
@@ -718,7 +817,7 @@ Deno.test("kernel deleted accounting never retries permission failure as a topol
     () => backupV2DeletedHandleBytes(directory, cgroup, unreadable),
     "UNREADABLE",
   );
-  equal(denied, 1);
+  equal(denied, 2);
 });
 
 Deno.test("kernel deleted accounting rejects another generation or gate before scanning", async () => {
@@ -751,14 +850,18 @@ Deno.test("kernel FD replacement, excessive enumeration and unavailable group bl
     command === "/usr/bin/stat" && args.includes("-L")
       ? Promise.resolve(
         ok(
-          ++stats === 1
+          ++stats % 2 === 1
             ? "1:5:2:0:regular file\0".repeat(3)
             : "1:9:2:0:regular file\0".repeat(3),
         ),
       )
       : f.run(command, args);
   await rejects(
-    () => backupV2DeletedHandleBytes(directory, cgroup, race),
+    () =>
+      backupV2DeletedHandleBytes(directory, cgroup, race, {
+        now: () => 0,
+        sleep: () => Promise.resolve(),
+      }),
     "CUSTODY",
   );
   const many: BackupV2KernelCommand = (command, args) =>
@@ -893,6 +996,9 @@ async function nativeFixture(
     }
     if (command === "/usr/bin/cat" && path === journal) {
       return Promise.resolve(ok(body));
+    }
+    if (command === "/usr/bin/cat" && path === "/proc/1/stat") {
+      return Promise.resolve(ok(stat(1, "0")));
     }
     if (command === "/usr/bin/find" && args[0] === "/proc") {
       return Promise.resolve(
@@ -1071,9 +1177,10 @@ Deno.test("kernel exact manager namespace FD is counted then fresh post-stop pro
 
 Deno.test("a closed mount FD cannot hide a later manager namespace reference", async () => {
   const f = await nativeFixture({ privateMount: true });
+  let enumerations = 0;
   const run: BackupV2KernelCommand = (command, args) => {
     if (command === "/usr/bin/find" && args[0] === "/proc/1/fd") {
-      return Promise.resolve(ok("7\0" + "8\0"));
+      return Promise.resolve(ok(++enumerations === 1 ? "7\0" + "8\0" : "8\0"));
     }
     if (command === "/usr/bin/stat" && args.at(-1) === "/proc/1/fd/7") {
       return Promise.resolve(missing());
@@ -1084,25 +1191,39 @@ Deno.test("a closed mount FD cannot hide a later manager namespace reference", a
   equal(observed.tree?.namespaceReferences, 1);
   equal(observed.managerNamespaceReferences, 1);
   assert(f.calls.some(([, args]) => args.at(-1) === "/proc/1/fd/8"));
+  equal(enumerations, 2);
 });
 
-Deno.test("a missing mount namespace link does not hide still-visible namespace descriptors", async () => {
-  const f = await nativeFixture({ privateMount: true });
-  const run: BackupV2KernelCommand = (command, args) => {
-    if (command === "/usr/bin/find" && args[0] === "/proc") {
-      return Promise.resolve(ok("1\0" + "45\0"));
-    }
-    if (command === "/usr/bin/stat" && args.at(-1) === "/proc/45/ns/mnt") {
-      return Promise.resolve(missing());
-    }
-    if (command === "/usr/bin/find" && args[0] === "/proc/45/fd") {
-      return Promise.resolve(ok("9\0"));
-    }
-    return f.run(command, args);
-  };
-  const observed = await observeBackupV2Kernel(gate, run);
-  equal(observed.tree?.namespaceReferences, 2);
-  equal(observed.managerNamespaceReferences, 1);
+Deno.test("a missing namespace link on a PF_EXITING task still requires complete descriptor visibility", async () => {
+  for (const fds of ["empty", "pinned", "denied"] as const) {
+    const f = await nativeFixture({ privateMount: true });
+    const run: BackupV2KernelCommand = (command, args) => {
+      if (command === "/usr/bin/find" && args[0] === "/proc") {
+        return Promise.resolve(ok("1\0" + "45\0"));
+      }
+      if (command === "/usr/bin/stat" && args.at(-1) === "/proc/45/ns/mnt") {
+        return Promise.resolve(missing());
+      }
+      if (command === "/usr/bin/cat" && args.at(-1) === "/proc/45/stat") {
+        // A live state still appears after the mount link disappears.
+        return Promise.resolve(ok(stat(45, "456", "S", "4")));
+      }
+      if (command === "/usr/bin/find" && args[0] === "/proc/45/fd") {
+        return Promise.resolve(
+          fds === "denied"
+            ? { code: 1, stdout: "", stderr: "Permission denied" }
+            : ok(fds === "pinned" ? "9\0" : ""),
+        );
+      }
+      return f.run(command, args);
+    };
+    const observed = await observeBackupV2Kernel(gate, run);
+    equal(
+      observed.tree?.namespaceReferences,
+      fds === "denied" ? null : fds === "pinned" ? 2 : 1,
+    );
+    equal(observed.managerNamespaceReferences, fds === "denied" ? null : 1);
+  }
 });
 
 Deno.test("namespace census retries a live FD enumeration and rejects lost visibility", async () => {
@@ -1130,7 +1251,7 @@ Deno.test("namespace census retries a live FD enumeration and rejects lost visib
       }
       if (command === "/usr/bin/cat" && args.at(-1) === "/proc/45/stat") {
         return Promise.resolve(
-          fault === "live" || fault === "raced" ? ok(stat(45)) : missing(),
+          fault === "gone" && attempts > 0 ? missing() : ok(stat(45)),
         );
       }
       return f.run(command, args);
@@ -1144,8 +1265,30 @@ Deno.test("namespace census retries a live FD enumeration and rejects lost visib
       observed.managerNamespaceReferences,
       fault === "gone" || fault === "raced" ? 1 : null,
     );
-    equal(attempts, fault === "live" || fault === "raced" ? 2 : 1);
+    equal(attempts, fault === "gone" ? 1 : 2);
   }
+});
+
+Deno.test("namespace census never combines a reused PID's namespace with its predecessor's descriptors", async () => {
+  const f = await nativeFixture({ privateMount: true });
+  let reads = 0;
+  const run: BackupV2KernelCommand = (command, args) => {
+    const path = args.at(-1)!;
+    if (command === "/usr/bin/find" && args[0] === "/proc") {
+      return Promise.resolve(ok("1\0" + "45\0"));
+    }
+    if (command === "/usr/bin/cat" && path === "/proc/45/stat") {
+      return Promise.resolve(ok(stat(45, ++reads === 1 ? "456" : "789")));
+    }
+    if (command === "/usr/bin/stat" && path === "/proc/45/ns/mnt") {
+      return Promise.resolve(ok(reads === 1 ? "4:5000" : "4:1000"));
+    }
+    return f.run(command, args);
+  };
+  const observed = await observeBackupV2Kernel(gate, run);
+  equal(observed.tree?.namespaceReferences, 1);
+  equal(observed.managerNamespaceReferences, 1);
+  equal(reads, 4);
 });
 
 Deno.test("kernel malformed exact-stop proof and another invocation cannot authorize absent-unit reconciliation", async () => {

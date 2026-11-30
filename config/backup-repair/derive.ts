@@ -25,6 +25,7 @@ const pending = [
   "scripts/backup-recovery.ts",
   "scripts/oci-group-restore-run.ts",
   "scripts/scheduled-backblaze-file-backup.ts",
+  "scripts/retry-backblaze-capture.ts",
   "scripts/plan-backblaze-retention.ts",
   "scripts/verify-backblaze-catalog.ts",
   "scripts/install-b2-credential.ts",

@@ -9,8 +9,10 @@ import {
   type BackupV2KernelCommand,
   type BackupV2KernelDiagnostic,
   backupV2KernelDiagnostic,
+  BackupV2KernelEvidenceError,
   backupV2KernelSettlement,
-  readBackupV2KernelText,
+  readBackupV2ProcessCgroup,
+  readBackupV2ProcessStat,
   realBackupV2KernelCommand,
   tagBackupV2KernelFailure,
 } from "./backup-v2-kernel.ts";
@@ -249,11 +251,11 @@ export async function observeBackupV2RuntimeLease(
         ])),
       tagged(
         "PROC_STAT",
-        () => readBackupV2KernelText(`/proc/${identity.mainPid}/stat`, run),
+        () => readBackupV2ProcessStat(identity.mainPid, run),
       ),
       tagged(
         "PROC_CGROUP",
-        () => readBackupV2KernelText(`/proc/${identity.mainPid}/cgroup`, run),
+        () => readBackupV2ProcessCgroup(identity.mainPid, run),
       ),
     ]);
     const unit = results[0].status === "fulfilled" ? results[0].value : null;
@@ -265,17 +267,14 @@ export async function observeBackupV2RuntimeLease(
         return [line.slice(0, at), line.slice(at + 1)];
       }),
     );
-    const ticks = stat?.slice(stat.lastIndexOf(")") + 2).trim().split(
-      /\s+/,
-    )[19];
     if (
       unit && (unit.code !== 0 || fields.MainPID !== String(identity.mainPid) ||
           fields.InvocationID !== identity.invocationId ||
           fields.ControlGroup !== identity.cgroup ||
           !/^[0-9]{1,20}$/.test(fields.ActiveEnterTimestampMonotonic)) ||
-      stat !== null && ticks !== identity.mainStartTicks ||
-      cgroup !== null && cgroup.trim() !== `0::${identity.cgroup}`
-    ) throw new Error("Runtime lease live custody unproved");
+      stat !== null && stat.start !== identity.mainStartTicks ||
+      cgroup !== null && cgroup !== identity.cgroup
+    ) throw new BackupV2KernelEvidenceError("CUSTODY");
     const failures = results.filter((value) => value.status === "rejected").map(
       (value) => value.reason,
     );
