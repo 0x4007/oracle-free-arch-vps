@@ -1,14 +1,12 @@
 import { backupGuestControl } from "../../scripts/backup-guest.ts";
-import type { RuntimeConfig } from "../../scripts/backup-runtime.ts";
 import {
-  proveBackblazeSourceIdle,
-  realRemoteRunner,
-  realRemoteSeam,
-} from "../../scripts/backblaze-file-backup.ts";
+  proveBackupRetrySourceIdle,
+  type RuntimeConfig,
+} from "../../scripts/backup-runtime.ts";
 import { readPrivateJson } from "../../scripts/oci.ts";
 
 try {
-  await proveBackblazeSourceIdle(realRemoteSeam(realRemoteRunner));
+  await proveBackupRetrySourceIdle({ initializeMissingLock: false });
   const config = await readPrivateJson<RuntimeConfig>(
     ".private/backup-controller.json",
   );

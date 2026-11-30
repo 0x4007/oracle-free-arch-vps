@@ -3907,15 +3907,29 @@ export async function backblazeScheduledClaim(
   );
 }
 
+export type OperatorSourceIdleEvidence =
+  | { missing: string[] }
+  | {
+    invocation: string;
+    state: "ACCEPTED" | "FAILED";
+    artifacts: { file: string; sha256: string; maxBytes: number }[];
+  };
+
 export interface SourceIdleOptions {
   initializeMissingLock?: boolean;
+  proveLoadedUnits?: boolean;
   legacyJob?: ControllerJob;
+  operator?: OperatorSourceIdleEvidence;
   now?: Date;
 }
 
 /** V1 has no clear tombstone. Bind the saved terminal status to the
  * immutable request and the source's own status or result file. */
-function legacySourceIdleEvidence(job: ControllerJob, now: Date) {
+function legacySourceIdleEvidence(
+  job: ControllerJob,
+  operator: OperatorSourceIdleEvidence | undefined,
+  now: Date,
+) {
   const { envelope } = job;
   const directory = BACKUP_BASE + "/jobs/" + envelope.request.jobId;
   const check = (file: string, hash: string, bound: number) =>
@@ -3959,10 +3973,11 @@ function legacySourceIdleEvidence(job: ControllerJob, now: Date) {
         MAX_RECEIPT_BYTES,
       ));
     }
-    return { name, invocation, status, checks };
+    return { name, invocation, state: status.state, status, checks };
   };
   if (
-    !["FAILED", "COMPLETE"].includes(job.phase) || job.operatorRecovery ||
+    !["FAILED", "COMPLETE"].includes(job.phase) ||
+    (job.phase === "FAILED" && !operator) ||
     (job.prune?.plan.length && !job.prune.completedAtUtc) ||
     (job.cleanup && job.cleanup.status !== "DONE")
   ) return undefined;
@@ -3980,32 +3995,54 @@ function legacySourceIdleEvidence(job: ControllerJob, now: Date) {
       (!job.verifierInvocationId && job.verifierStatus)
     )
   ) return undefined;
-  const known =
+  const known: { name: string; invocation: string; state: string; checks: string[] }[] =
     job.phase === "COMPLETE" && verifier?.status.state !== "ACCEPTED"
       ? []
       : [worker, verifier].filter((evidence) => evidence !== undefined);
+  const required = job.phase === "FAILED"
+    ? [...new Set([...(worker?.checks ?? []), ...last!.checks])]
+    : [];
+  if (operator && "artifacts" in operator) {
+    const checks = operator.artifacts.map(({ file, sha256, maxBytes }) =>
+      check(file, sha256, maxBytes)
+    );
+    known.push({
+      name: verifyUnitName(envelope.request.generation),
+      invocation: operator.invocation,
+      state: operator.state,
+      checks,
+    });
+    required.push(...checks);
+  }
   return {
     known,
-    required: job.phase === "FAILED"
-      ? [...new Set([...(worker?.checks ?? []), ...last!.checks])]
-      : [],
+    required,
   };
 }
 
 export async function proveBackblazeSourceIdle(
   remote: Pick<RemoteSeam, "root">,
-  { initializeMissingLock = false, legacyJob, now = new Date() }:
+  { initializeMissingLock = false, proveLoadedUnits = false, legacyJob, operator, now = new Date() }:
     SourceIdleOptions = {},
 ): Promise<void> {
   let legacy: ReturnType<typeof legacySourceIdleEvidence>;
-  if (initializeMissingLock && legacyJob) {
+  if ((initializeMissingLock || proveLoadedUnits) && legacyJob) {
     try {
-      legacy = legacySourceIdleEvidence(legacyJob, now);
+      legacy = legacySourceIdleEvidence(legacyJob, operator, now);
     } catch {
       // The existing inode can still prove idle custody.
     }
   }
   const recoverLock = initializeMissingLock && (!legacyJob || legacy);
+  const inspectLoaded = recoverLock || proveLoadedUnits;
+  const operatorAbsence = operator && "missing" in operator && legacyJob
+    ? operator.missing.map((file) => {
+      const path = shellQuote(
+        `${BACKUP_BASE}/jobs/${legacyJob.envelope.request.jobId}/${file}`,
+      );
+      return `  [[ ! -e ${path} && ! -L ${path} ]]`;
+    })
+    : [];
   const result = await remote.root([
     "set -euo pipefail",
     `lock=${shellQuote(SOURCE_LOCK_PATH)}`,
@@ -4027,10 +4064,10 @@ export async function proveBackblazeSourceIdle(
     '  $2 == "tar" && $0 ~ / (-C |--directory=)\\/( |$)/ { escaped = 1 }',
     "  $2 ~ /^(deno|bash|sh|tar|zstd|gpg|unshare)$/ &&",
     "    ($0 ~ /\\/var\\/tmp\\/arch-vps-file-(backup|recovery|verification)[-\\/ ]/ ||",
-    "     $0 ~ / (entry-(worker|verify)\\.ts|backup-v2-(worker|bridge-runtime)\\.ts)( |$)/) { escaped = 1 }",
+    "     $0 ~ / (entry-(worker|verify|operator)\\.ts|backup-v2-(worker|bridge-runtime)\\.ts)( |$)/) { escaped = 1 }",
     "  END { exit !init || escaped }'",
     "}",
-    ...(recoverLock
+    ...(inspectLoaded
       ? [
         "owned_source_dir() {",
         '  [[ $(realpath -e -- "$1") == "$1" && $(LC_ALL=C stat -c %u:%a:%F -- "$1") == 0:700:directory ]]',
@@ -4065,10 +4102,11 @@ export async function proveBackblazeSourceIdle(
         '    test "$tasks" = 0',
         '    grep -qx "populated 0" "/sys/fs/cgroup$group/cgroup.events"',
         "  else",
-        '    test -z "$group" && grep -Fxq ControlGroup= <<< "$props" && test "$tasks" = "[not set]"',
+        '    [[ -z "$group" && ( "$tasks" == "[not set]" || "$tasks" == 0 ) ]]',
+        '    grep -Fxq ControlGroup= <<< "$props"',
         "  fi",
         "}",
-        "prove_bootstrap() {",
+        "prove_loaded_units() {",
         "  local deleted loaded unit",
         '  test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"',
         '  deleted=$(timeout 10s find /proc/[0-9]*/fd -ignore_readdir_race -maxdepth 1 -lname "$lock (deleted)" -printf x -quit)',
@@ -4078,11 +4116,11 @@ export async function proveBackblazeSourceIdle(
         '    test -n "$unit" || continue',
         '    case "$unit" in',
         ...(legacy?.known ?? []).flatMap((
-          { name, invocation, status, checks },
+          { name, invocation, state, checks },
         ) => [
           "      " + shellQuote(name) + ")",
           "        prove_terminal_unit " +
-          [name, invocation, status.state, ...backupUnitCgroupPaths(name)]
+          [name, invocation, state, ...backupUnitCgroupPaths(name)]
             .map(shellQuote).join(" "),
           ...checks.map((line) => "        " + line),
           "        ;;",
@@ -4090,13 +4128,21 @@ export async function proveBackblazeSourceIdle(
         "      *) exit 1 ;;",
         "    esac",
         '  done <<< "$loaded"',
-        ...(legacy?.required ?? []).map((line) => "  " + line),
+        ...operatorAbsence,
         '  test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"',
+        "}",
+        "boot=$(cat /proc/sys/kernel/random/boot_id)",
+        '[[ "$boot" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]',
+      ]
+      : []),
+    ...(recoverLock
+      ? [
+        "prove_bootstrap() {",
+        "  prove_loaded_units",
+        ...(legacy?.required ?? []).map((line) => "  " + line),
         "}",
         'if [[ ! -e "$lock" && ! -L "$lock" ]]; then',
         "  base=${lock%/*}",
-        "  boot=$(cat /proc/sys/kernel/random/boot_id)",
-        '  [[ "$boot" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]',
         "  prove_settled",
         "  prove_bootstrap",
         '  if [[ ! -e "$base" && ! -L "$base" ]]; then',
@@ -4123,6 +4169,7 @@ export async function proveBackblazeSourceIdle(
     '  exec 9<"$lock"',
     "  flock -n 9",
     "  prove_settled",
+    ...(proveLoadedUnits ? ["  prove_loaded_units"] : []),
     ...(recoverLock ? ["fi"] : []),
     'test /proc/self/fd/9 -ef "$lock"',
     "echo SOURCE_IDLE",
@@ -6101,6 +6148,10 @@ export async function runBackblazePiController(
   deps: PiDeps = realPiDeps(),
   controllerDir = () => Deno.realPath("."),
   invocationId?: string,
+  beforeScheduledReport?: (
+    report: Record<string, unknown>,
+    write: PrivateSeam["write"],
+  ) => Promise<void>,
 ): Promise<BackblazeRunReport> {
   if (mode === "scheduled") {
     const store = deps.private;
@@ -6114,13 +6165,13 @@ export async function runBackblazePiController(
       ...deps,
       private: {
         ...store,
-        write: (path, value) =>
-          store.write(
-            path,
-            path === B2_REPORT_PATH && isRecord(value)
-              ? { ...value, ...provenance }
-              : value,
-          ),
+        async write(path, value) {
+          if (path === B2_REPORT_PATH && isRecord(value)) {
+            await beforeScheduledReport?.(value, (path, data) =>
+              store.write(path, data));
+            await store.write(path, { ...value, ...provenance });
+          } else await store.write(path, value);
+        },
       },
     };
   }

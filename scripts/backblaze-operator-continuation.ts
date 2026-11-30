@@ -3,6 +3,7 @@
  * holds its controller lock; the detached source unit holds source.lock.
  * Only small JSON evidence traverses SSH. Payload and keys never do. */
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { CaptureResult } from "./backblaze-capture.ts";
 import {
   canonicalRequestString,
@@ -35,7 +36,10 @@ import {
   JOBS_RUNTIME_ROOT,
   loadRuntimeSettings,
   makeDecryptArchive,
+  type OperatorSourceIdleEvidence,
   type PiDeps,
+  PIP_JOB_EVIDENCE_PATH,
+  type PrivateSeam,
   PUBLIC_HOME_BASE,
   realPiDeps,
   RECOVERY_BASE,
@@ -829,6 +833,75 @@ export function importOperatorRecovery(
       },
     },
   });
+}
+
+/** The Pi preserves these canonical source copies before settling its gate.
+ * The lock recovery script checks the same files on the source. */
+export async function readOperatorSourceIdleEvidence(
+  state: ControllerState,
+  privateIO: Pick<PrivateSeam, "read">,
+  now: Date,
+): Promise<OperatorSourceIdleEvidence | undefined> {
+  const job = state.job;
+  if (!job || job.phase !== "FAILED") {
+    throw new Error("Operator predecessor is not a failed legacy job");
+  }
+  const files = [INTENT, PROVENANCE, STATUS, RESULT];
+  const directory = `${PIP_JOB_EVIDENCE_PATH}/${job.envelope.request.jobId}`;
+  const records = await Promise.all(
+    files.map((file) => privateIO.read<unknown>(`${directory}/${file}`)),
+  );
+  const [intentRaw, provenanceRaw, statusRaw, resultRaw] = records;
+  if (records.every((record) => record === undefined)) {
+    // A retained catalog entry without its old proof can still use a free
+    // existing inode when the live census contains no loaded backup units.
+    return job.operatorRecovery ? undefined : { missing: files };
+  }
+  const intent = validateOperatorIntent(intentRaw);
+  const provenance = validateOperatorProvenance(provenanceRaw, intent);
+  const provenanceSha256 = operatorHash(jsonBytes(provenanceRaw));
+  const status = validateOperatorStatus(statusRaw, provenance, provenanceSha256);
+  if (
+    !isDeepStrictEqual(intent.envelope, job.envelope) ||
+    !isDeepStrictEqual(intent.predecessorStatus, job.workerStatus) ||
+    intent.predecessorStatus.invocationId !== job.workerInvocationId ||
+    intent.originalRequestSha256 !== job.envelope.requestSha256 ||
+    intent.originalStatusSha256 !== operatorHash(jsonBytes(job.workerStatus)) ||
+    job.verifierInvocationId !== null || job.verifierStatus !== undefined ||
+    status.state === "RUNNING" || Date.parse(status.updatedAtUtc) > now.getTime()
+  ) throw new Error("Operator terminal custody is unproved");
+  if (status.state === "ACCEPTED") {
+    if (!job.operatorRecovery || resultRaw === undefined) {
+      throw new Error("Operator accepted result or catalog binding is missing");
+    }
+    const recovered = importOperatorRecovery(
+      state,
+      provenance,
+      provenanceSha256,
+      status,
+      jsonBytes(resultRaw),
+    );
+    const accepted = state.catalog.find((entry) =>
+      entry.index.generation === job.envelope.request.generation
+    );
+    if (
+      !isDeepStrictEqual(recovered.job?.operatorRecovery, job.operatorRecovery) ||
+      !isDeepStrictEqual(recovered.catalog.at(-1), accepted)
+    ) throw new Error("Operator recovery differs from the accepted catalog");
+  } else if (job.operatorRecovery || status.resultSha256 || resultRaw !== undefined) {
+    throw new Error("Failed operator evidence contradicts accepted recovery");
+  }
+  return {
+    invocation: status.invocationId,
+    state: status.state,
+    artifacts: files.flatMap((file, index) =>
+      records[index] === undefined ? [] : [{
+        file,
+        sha256: operatorHash(jsonBytes(records[index])),
+        maxBytes: MAX_JSON,
+      }]
+    ),
+  };
 }
 
 /** Runnable Pi orchestration; resume the SAME intent/unit after transport

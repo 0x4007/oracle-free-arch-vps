@@ -897,10 +897,13 @@ TasksCurrent=[not set]
       await proveRetry();
       assert((await Deno.lstat(lock)).isFile);
       const retained = await Deno.lstat(lock);
-      await proveRetry({
+      const historical = {
         ...failedJob,
         failure: { code: "ORPHANED_TERMINAL_PROOF_MISSING", atUtc: failedAt },
-      });
+      };
+      await rejects(() => proveRetry(historical));
+      await shellFile(systemctl, "exit 0");
+      await proveRetry(historical);
       assert((await Deno.lstat(lock)).ino === retained.ino);
 
       await Deno.remove(lock);

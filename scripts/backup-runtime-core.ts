@@ -6,7 +6,6 @@ import {
 import type {
   ControllerState,
   RemoteSeam,
-  SourceIdleOptions,
 } from "./backblaze-file-backup.ts";
 import type { BackupV2ControllerState } from "./backup-v2-controller.ts";
 import { backupControllerEvidence } from "./backup-controller-evidence.ts";
@@ -158,31 +157,29 @@ export async function proveBackupRetrySourceIdle(
   } = { read: readPrivateJson, readGate },
 ): Promise<void> {
   const source = await import("./backblaze-file-backup.ts");
-  let recovery: SourceIdleOptions | undefined;
   if (initializeMissingLock) {
     assertOracleMutationAllowed(await deps.readGate());
-    try {
-      const v2 = await import("./backup-v2-controller.ts");
-      const saved = await readOptional<
-        ControllerState | BackupV2ControllerState
-      >(
-        source.CONTROLLER_STATE_PATH,
-        deps.read,
-      );
-      const state = saved === undefined
-        ? undefined
-        : v2.normalizeBackupV2ControllerState(saved);
-      const privateIO = {
-        read: <T>(path: string) => readOptional<T>(path, deps.read),
-      };
-      recovery = await v2.backupV2SourceLockRecovery(state, privateIO);
-    } catch {
-      // With unresolved state, only the existing inode can prove custody.
-    }
+  }
+  const v2 = await import("./backup-v2-controller.ts");
+  const privateIO = {
+    read: <T>(path: string) => readOptional<T>(path, deps.read),
+  };
+  let state: BackupV2ControllerState | undefined;
+  let mayInitialize = initializeMissingLock;
+  try {
+    const saved = await privateIO.read<ControllerState | BackupV2ControllerState>(
+      source.CONTROLLER_STATE_PATH,
+    );
+    if (saved !== undefined) state = v2.normalizeBackupV2ControllerState(saved);
+  } catch {
+    // An unreadable record cannot authorize a replacement or a loaded unit.
+    mayInitialize = false;
   }
   await source.proveBackblazeSourceIdle(
     deps.remote ?? source.realRemoteSeam(source.realRemoteRunner),
-    recovery,
+    await v2.backupV2SourceIdleOptions(state, privateIO, {
+      initializeMissingLock: mayInitialize,
+    }),
   );
 }
 

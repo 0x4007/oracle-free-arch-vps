@@ -342,6 +342,8 @@ The old watchdog only queued a changed combined status and sent it to the Mac's 
 
    The existing notification config stays at `.private/backup-notification.json`, mode 0600. Missing config and the valid legacy Mac config migrate to `https://ntfy.pavlovcik.com/alerts`. To override, set `{"destination":"https://ntfy.pavlovcik.com/alerts"}` with the intended HTTPS server/topic. The destination is one HTTPS topic URL without embedded credentials, query, or fragment. The existing ledger is `.private/backup-alerts.json`. A first refusal is queued immediately, repeated observations remain one incident per stream, and reminders are due every six hours while the streams remain unhealthy. Failed sends stay pending with a 15-minute retry interval through the existing timers. For an alert due during the watchdog invocation in step 7, inspect the report and ledger for its send receipt and confirm arrival on a device subscribed to that topic. An unhealthy watchdog can exit nonzero even when ntfy confirmed the alert.
 
+   Before enabling any timer, use [Verify and migrate invocation arguments](#verify-and-migrate-invocation-arguments) to check every effective scheduled command and stop-post handler. The cutover replaces the unit fragments and keeps existing drop-ins, including older custom notification overrides.
+
 6. **Rearm Oracle and verify the pair.** For the normal three-timer rollout, enable and start the Oracle timer first. With that timer active, start `weekly-backup.service` once to give `OnUnitInactiveSec=15min` a fresh anchor. If the persistent calendar catch-up already launched a fresh invocation, let that invocation finish and skip the manual start below. Restore any deliberately disabled timer to its recorded state. If a start reports failure, review the fresh service result and journal before continuing.
 
    ```bash
@@ -397,6 +399,8 @@ The old watchdog only queued a changed combined status and sent it to the Mac's 
    An idle-arm service start before the next weekly window may only recheck the already accepted period. Verify the repair during the next naturally admitted Backblaze job and preserve its exact revision and request evidence. Require a complete independent cloud reconstruction and decryption, all seven verified archives, the exact accepted receipt and root in the catalog, controller phase `COMPLETE`, settled worker, verifier and keeper, and a clear gate after normal retention. Preserve runtime acceptance and the installer receipt hash together in the operator's protected evidence. The managed receipt remains byte-bound to the rollback snapshot. Archive verification supplies `decryptedRestoreProved`. An authorized boot drill supplies machine boot restoration evidence.
 
 8. **Roll back from settled custody.** Pause the same three schedules and repeat the lock, gate, service and remote custody checks in steps 2 and 4. If an operation began on the candidate, reconcile its journal and immutable request on that revision first. Preserve accepted backups, journals, gates, catalog, notification ledger and private configuration.
+
+   Restore any migrated notification drop-ins using the guarded rollback in [Verify and migrate invocation arguments](#verify-and-migrate-invocation-arguments) before reloading the restored service fragments.
 
    ```bash
    bash "$stage/tree/config/backup-repair/cutover.sh" rollback "$stage" "$controller" "$unit_dir" "$rollback" "$revision"
@@ -626,4 +630,110 @@ ExecStart=
 ExecStart=/bin/bash -c 'set -o pipefail; /usr/local/bin/safepi deno run --allow-read=.private --allow-write=.private --allow-run=ssh --allow-net=alerts.example.net:443 scripts/backup-watchdog.ts "$$INVOCATION_ID" 2>&1 | cat'
 ```
 
-Run `systemctl --user daemon-reload`, verify all three effective units with `systemctl --user cat`, then set the matching private HTTPS destination. Backblaze's main process retains the existing dynamic B2 endpoint permission.
+Run `systemctl --user daemon-reload`, verify the effective invocation arguments below, then set the matching private HTTPS destination. Backblaze's main process retains the existing dynamic B2 endpoint permission.
+
+### Verify and migrate invocation arguments
+
+Run these checks as `pi` after the candidate daemon reload with the three timers paused. The default unit fragments already pass. If the effective check fails, use `cat` and `DropInPaths` to locate the existing directive that supplies each affected command. The `$$` in the unit passes a literal dollar sign through systemd so the Bash command can expand the service's invocation ID before starting safepi.
+
+~~~bash
+units=(weekly-backup.service backblaze-file-backup.service weekly-backup-watchdog.service)
+systemctl --user show "${units[@]}" -p Id -p FragmentPath -p DropInPaths -p ExecStart -p ExecStopPost
+
+check_backup_invocation() {
+  local unit=$1 property=$2 effective command entry matched=0
+  local argument='"$$INVOCATION_ID"'
+  shift 2
+  effective=$(systemctl --user show "$unit" -p "$property" --value) || return 1
+  while IFS= read -r command; do
+    for entry; do
+      [[ $command == *"$entry "* ]] || continue
+      if [[ $command != *"$entry $argument "* ]]; then
+        printf '%s %s is missing the invocation argument\n' "$unit" "$property" >&2
+        return 1
+      fi
+      matched=1
+    done
+  done < <(sed -E 's/\}[[:space:]]+\{/\}\n\{/g' <<< "$effective")
+  if (( ! matched )); then
+    printf '%s %s did not expose the backup command\n' "$unit" "$property" >&2
+    return 1
+  fi
+}
+verify_backup_invocations() {
+  check_backup_invocation weekly-backup.service ExecStart \
+    'deno task backup:scheduled' 'scripts/alerting-backup-scheduled.ts' &&
+  check_backup_invocation weekly-backup.service ExecStopPost \
+    'scripts/backup-mac-alert.ts oracle-scheduled' &&
+  check_backup_invocation backblaze-file-backup.service ExecStart \
+    'scripts/scheduled-backblaze-file-backup.ts' &&
+  check_backup_invocation backblaze-file-backup.service ExecStopPost \
+    'scripts/backup-mac-alert.ts backblaze-scheduled' &&
+  check_backup_invocation weekly-backup-watchdog.service ExecStart \
+    'deno task backup:watchdog' 'scripts/backup-watchdog.ts'
+}
+if verify_backup_invocations; then
+  printf '%s\n' 'Invocation arguments verified'
+else
+  printf '%s\n' 'Keep the timers paused and inspect the effective overrides' >&2
+  (exit 1)
+fi
+~~~
+
+If migration is necessary, set `drop_in` to one exact existing Pi user drop-in identified above and run this block for each affected file. It adds the missing argument to the historical backup commands and preserves their flags, custom notification hostname and port, and other directives. For a differently formatted override, make the same single argument insertion in its existing effective command and use the same before and after snapshots. Keep the diff with the cutover evidence.
+
+~~~bash
+(
+  set -euo pipefail
+  umask 077
+  : "${drop_in:?Set the existing drop-in path shown by systemctl}"
+  relative=${drop_in#"$unit_dir/"}
+  [[ "$relative" != "$drop_in" && "$relative" = *.conf &&
+     -f "$drop_in" && ! -L "$drop_in" && $(realpath -e -- "$drop_in") == "$drop_in" ]]
+  before=$rollback/ntfy-dropins-before/$relative
+  after=$rollback/ntfy-dropins-after/$relative
+  [[ ! -e "$before" && ! -L "$before" && ! -e "$after" && ! -L "$after" ]]
+  candidate=$(mktemp -- "$drop_in.XXXXXX")
+  trap 'rm -f -- "$candidate"' EXIT
+  sed -E '
+    /^ExecStart=/s@(deno task backup:(scheduled|watchdog)|scripts/(alerting-backup-scheduled|scheduled-backblaze-file-backup|backup-watchdog)\.ts)([[:space:]]+2>&1[[:space:]]*\|[[:space:]]*cat)@\1 "$$INVOCATION_ID"\4@
+    /^ExecStopPost=/s@(scripts/backup-mac-alert\.ts (oracle-scheduled|backblaze-scheduled))([[:space:]]+2>&1[[:space:]]*\|[[:space:]]*cat)@\1 "$$INVOCATION_ID"\3@
+  ' "$drop_in" > "$candidate"
+  if cmp -s -- "$drop_in" "$candidate"; then exit 0; fi
+  diff -u -- "$drop_in" "$candidate" || test "$?" -eq 1
+  mkdir -p -- "$(dirname -- "$before")" "$(dirname -- "$after")"
+  cp -p -- "$drop_in" "$before"
+  chmod --reference="$before" -- "$candidate"
+  cp -p -- "$candidate" "$after"
+  cmp -s -- "$drop_in" "$before"
+  mv -T -- "$candidate" "$drop_in"
+)
+~~~
+
+After migrating every affected file, reload systemd and verify the effective arguments before proceeding to step 6.
+
+~~~bash
+systemctl --user daemon-reload
+systemctl --user show "${units[@]}" -p Id -p DropInPaths -p ExecStart -p ExecStopPost
+verify_backup_invocations
+~~~
+
+Keep the timers paused until the effective check passes and the allowed endpoint matches `.private/backup-notification.json`. During rollback, restore each touched drop-in only if its current bytes still match the saved migrated version. A later edit requires reconciling that exact file before rolling back. Apply this block to the same `drop_in` paths and then reload and inspect the restored effective commands as directed in step 8.
+
+~~~bash
+(
+  set -euo pipefail
+  relative=${drop_in#"$unit_dir/"}
+  [[ "$relative" != "$drop_in" && "$relative" = *.conf &&
+     -f "$drop_in" && ! -L "$drop_in" && $(realpath -e -- "$drop_in") == "$drop_in" ]]
+  before=$rollback/ntfy-dropins-before/$relative
+  after=$rollback/ntfy-dropins-after/$relative
+  [[ -f "$before" && ! -L "$before" && -f "$after" && ! -L "$after" ]]
+  cmp -s -- "$drop_in" "$after"
+  candidate=$(mktemp -- "$drop_in.XXXXXX")
+  trap 'rm -f -- "$candidate"' EXIT
+  cp -p -- "$before" "$candidate"
+  cmp -s -- "$drop_in" "$after"
+  mv -T -- "$candidate" "$drop_in"
+)
+~~~

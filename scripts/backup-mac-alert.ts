@@ -652,15 +652,34 @@ async function saveScheduledDiagnostic(
 ): Promise<void> {
   const { stream, outcome, reportReason, oracleRetry } = observation;
   if (
-    !observation.invocationId || outcome === "HEALTHY" || outcome === "DEFERRED"
+    !observation.invocationId ||
+    (stream === "oracle-scheduled" &&
+      (outcome === "HEALTHY" || outcome === "DEFERRED"))
   ) return;
   await write(scheduledDiagnosticPath(stream), {
     ...backupReportProvenance(stream, observation.invocationId),
     status: outcome,
-    healthy: false,
+    healthy: outcome === "HEALTHY",
     reason: knownBackupReportReason(reportReason),
     oracleRetry: retryBinding(oracleRetry),
   });
+}
+
+/** The scheduled producer records this before publishing shared health. */
+export function saveBackblazeScheduledDiagnostic(
+  report: Parameters<typeof backblazeScheduledOutcome>[0],
+  invocation: unknown,
+  write: typeof writePrivateJson,
+): Promise<void> {
+  const outcome = backblazeScheduledOutcome(report);
+  return saveScheduledDiagnostic({
+    stream: "backblaze-scheduled",
+    invocationId: backupReportInvocationId(invocation),
+    outcome,
+    reportReason: outcome === "HEALTHY" || outcome === "DEFERRED"
+      ? undefined
+      : knownBackupReportReason(report.reason),
+  }, write);
 }
 
 /** Report each scheduled entry point outcome after releasing its controller
@@ -743,9 +762,13 @@ export async function scheduledStopPostObservation(
         }
       >(path).catch(() => undefined);
       if (
-        report?.producer !== stream || report.invocationId !== invocationId ||
-        report.healthy !== false
+        report?.producer !== stream || report.invocationId !== invocationId
       ) continue;
+      if (
+        path === diagnostic &&
+        (report.status === "HEALTHY" || report.status === "DEFERRED")
+      ) break;
+      if (report.healthy !== false) continue;
       const outcome = path === diagnostic
         ? backupAlertReason(
           report.status,

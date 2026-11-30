@@ -8,6 +8,7 @@ import {
   latestScheduledOracleRetryReason,
   notifyBackupAlerts,
   runWithBackupAlert,
+  saveBackblazeScheduledDiagnostic,
   scheduledStopPostObservation,
 } from "../scripts/backup-mac-alert.ts";
 import { runAlertingScheduledBackup } from "../scripts/alerting-backup-scheduled.ts";
@@ -472,6 +473,35 @@ Deno.test("stop-post attributes a same-invocation deferred B2 report to the laun
   );
   assert(failed.outcome === "B2_CANCELLATION_BLOCKED");
   assert(failed.reportReason === "SOURCE_INVOCATION_UNPROVED");
+});
+
+Deno.test("a healthy or deferred scheduled diagnostic supersedes an older failure from the same invocation", async () => {
+  const failure = {
+    producer: "backblaze-scheduled",
+    invocationId: currentInvocation,
+    status: "B2_BACKUP_FAILED",
+    healthy: false,
+    reason: "B2_CREDENTIAL_SETTINGS_INVALID",
+  };
+  const reports: Record<string, unknown> = { [b2ReportPath]: failure };
+  const write = (path: string, value: unknown) => {
+    reports[path] = value;
+    return Promise.resolve();
+  };
+  for (const latest of [
+    { status: "REQUESTED", healthy: false, reason: "B2_BACKUP_PENDING" },
+    { status: "B2_BACKUP_CURRENT", healthy: true },
+  ]) {
+    await saveBackblazeScheduledDiagnostic(failure, currentInvocation, write);
+    await saveBackblazeScheduledDiagnostic(latest, currentInvocation, write);
+    const observed = await scheduledStopPostObservation(
+      "backblaze-scheduled",
+      currentInvocation,
+      reportReader(reports),
+    );
+    assert(observed.outcome === "SCHEDULED_BACKUP_FAILED");
+    assert(observed.reportReason === undefined);
+  }
 });
 
 Deno.test("an alert recording failure leaves the original backup failure intact", async () => {

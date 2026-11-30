@@ -8,6 +8,7 @@ import {
   backupRetentionAlert,
   notifyBackupAlerts,
   runWithBackupAlert,
+  saveBackblazeScheduledDiagnostic,
 } from "./backup-mac-alert.ts";
 import {
   backblazeReportExplanation,
@@ -30,6 +31,8 @@ export async function runScheduledBackblaze(
           undefined,
           undefined,
           invocationId,
+          (report, write) =>
+            saveBackblazeScheduledDiagnostic(report, invocationId, write),
         )),
     backblazeScheduledOutcome,
     notify,

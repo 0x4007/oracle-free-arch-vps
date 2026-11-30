@@ -60,6 +60,10 @@ import {
   DEFAULT_BACKUP_V2_RETENTION_POLICY,
 } from "../scripts/backup-v2-retention.ts";
 import { createHash } from "node:crypto";
+import {
+  saveBackblazeScheduledDiagnostic,
+  scheduledStopPostObservation,
+} from "../scripts/backup-mac-alert.ts";
 import type {
   WorkerRequest,
   WorkerStatus,
@@ -2731,6 +2735,49 @@ Deno.test("the scheduled Backblaze producer binds an early report before returni
   assert(saved.invocationId === invocationId);
   assert(saved.reason === report.reason);
   assert(!JSON.stringify(saved).includes("private controller state"));
+});
+
+Deno.test("a scheduled B2 failure survives interruption and watchdog replacement of shared health", async () => {
+  const h = harness({ now: new Date(WINDOW_START) });
+  const invocationId = "a".repeat(32);
+  const watchdogId = "b".repeat(32);
+  const diagnostic = ".private/reports/backblaze-scheduled-diagnostic.json";
+  h.deps.private.read = () => {
+    throw new Error("private controller state");
+  };
+  const files = new Map<string, unknown>();
+  const writes: string[] = [];
+  h.deps.private.write = (path, value) => {
+    writes.push(path);
+    if (path === B2_REPORT_PATH) {
+      files.set(path, {
+        producer: "backblaze-watchdog",
+        invocationId: watchdogId,
+        status: "B2_PERIOD_MISSED",
+        healthy: false,
+        reason: "B2_PERIOD_MISSED",
+      });
+      return Promise.reject(new Error("scheduled process interrupted"));
+    }
+    files.set(path, value);
+    return Promise.resolve();
+  };
+  const report = await runBackblazePiController(
+    "scheduled",
+    h.deps,
+    () => Promise.resolve(PI_CONTROLLER_CWD),
+    invocationId,
+    (report, write) => saveBackblazeScheduledDiagnostic(report, invocationId, write),
+  );
+  assert(report.reportWriteError === "B2_REPORT_WRITE_FAILED");
+  assert(writes.join() === [diagnostic, B2_REPORT_PATH].join());
+  const read = <T>(path: string) => Promise.resolve(files.get(path) as T);
+  const exact = await scheduledStopPostObservation("backblaze-scheduled", invocationId, read);
+  assert(exact.reportReason === "B2_CONTROLLER_STATE_UNREADABLE");
+  const watchdog = await scheduledStopPostObservation("backblaze-scheduled", watchdogId, read);
+  assert(watchdog.outcome === "SCHEDULED_BACKUP_FAILED");
+  assert(watchdog.reportReason === undefined);
+  assert(!JSON.stringify(files.get(diagnostic)).includes("private controller state"));
 });
 
 Deno.test("an unfinished legacy deletion intent cannot resume outside the new policy", async () => {
