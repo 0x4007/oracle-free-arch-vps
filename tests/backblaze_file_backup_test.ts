@@ -6611,10 +6611,34 @@ Deno.test("managed retention publishes exact source PLAN before EXECUTE and trim
         WINDOW_START + index * 1000,
       )
     );
-    const old = {
+    const legacy = generationFixture(6, WINDOW_START);
+    const legacyInvocation = "9".repeat(32);
+    const { resultSha256: _pendingResult, ...pending } = workerPendingStatus(
+      legacy,
+      legacyInvocation,
+    );
+    const old = validateControllerState({
       schemaVersion: 1 as const,
       catalog: entries,
-    };
+      ...(planOnly
+        ? {
+          job: {
+            ...newJobState({
+              request: legacy.request,
+              requestSha256: legacy.requestSha256,
+            }, new Date(legacy.request.requestedAtUtc)),
+            phase: "FAILED",
+            workerInvocationId: legacyInvocation,
+            workerStatus: {
+              ...pending,
+              state: "FAILED",
+              errorCode: "UPLOAD_FAILED",
+            },
+            failure: { code: "UPLOAD_FAILED", atUtc: pending.updatedAtUtc },
+          },
+        }
+        : {}),
+    });
     const state: BackupV2ControllerState = {
       schemaVersion: 2,
       format: "backup-v2-controller",
@@ -6687,6 +6711,7 @@ Deno.test("managed retention publishes exact source PLAN before EXECUTE and trim
     const mutations: string[] = [];
     let sourcePlan: Uint8Array | undefined, piPlan: Uint8Array | undefined;
     let live: BackupV2Gate | null = null;
+    let sourceBootstraps = 0;
     let observed: BackupV2ControllerObservation | null = null;
     const cleared = new Set<string>();
     const historicalGates: BackupV2Gate[] = [];
@@ -6716,6 +6741,13 @@ Deno.test("managed retention publishes exact source PLAN before EXECUTE and trim
         });
       }
       if (script.includes("echo SOURCE_IDLE")) {
+        assert(script.includes('ln -T -- "$staged" "$lock"'));
+        if (planOnly) {
+          assert(script.includes(workerUnitName(legacy.generation)));
+          assert(script.includes(legacyInvocation));
+          assert(script.includes(legacy.jobId + "/status.json"));
+        }
+        sourceBootstraps++;
         return Promise.resolve({
           code: 0,
           stdout: "SOURCE_IDLE\n",
@@ -6947,6 +6979,7 @@ Deno.test("managed retention publishes exact source PLAN before EXECUTE and trim
       return result;
     };
     await cycle(); // Plan launch from a settled old-format catalog.
+    assert(sourceBootstraps === 1);
     await cycle(); // Bind and acknowledge.
     const source = await finishSource();
     assert(

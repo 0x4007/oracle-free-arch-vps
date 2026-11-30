@@ -1,10 +1,7 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { withBackupTestFixture } from "./backup-test-fixtures.ts";
-import type {
-  RuntimeConfig,
-  RuntimeState,
-} from "../scripts/backup-runtime.ts";
+import type { RuntimeConfig, RuntimeState } from "../scripts/backup-runtime.ts";
 import { newBackupJournal } from "../scripts/weekly-backup.ts";
 
 Deno.test("direct backup CLI reaches the original scheduled claim check", async () => {
@@ -70,7 +67,9 @@ Deno.test("direct backup CLI reaches the original scheduled claim check", async 
       cwd: directory,
       clearEnv: true,
       env: {
-        DENO_DIR: resolve(Deno.env.get("DENO_DIR") || directory + "/deno-cache"),
+        DENO_DIR: resolve(
+          Deno.env.get("DENO_DIR") || directory + "/deno-cache",
+        ),
         TMPDIR: resolve(Deno.env.get("TMPDIR") || directory),
         NO_COLOR: "1",
       },
@@ -92,7 +91,9 @@ Deno.test("direct backup CLI reaches the original scheduled claim check", async 
       result.code !== 1 || result.stdout.length !== 0 ||
       stderr !== "Original scheduled capture claim is unproved"
     ) {
-      throw new Error(`Unexpected direct CLI result (${result.code}): ${stderr}`);
+      throw new Error(
+        `Unexpected direct CLI result (${result.code}): ${stderr}`,
+      );
     }
     if (await Deno.readTextFile(journalPath) !== journal) {
       throw new Error("Refused invocation changed the saved runtime journal");

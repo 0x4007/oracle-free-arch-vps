@@ -641,9 +641,10 @@ Deno.test("final OCI creation inventory follows retry custody and the six guest 
     }
     assert(caught instanceof Error, drift);
     assert(
-      caught.message === (drift === "slots"
-        ? "Two free backup slots are unavailable at final creation check"
-        : "Source volume group does not bind exactly both source volumes"),
+      caught.message ===
+        (drift === "slots"
+          ? "Two free backup slots are unavailable at final creation check"
+          : "Source volume group does not bind exactly both source volumes"),
       caught.message,
     );
     assert(
@@ -665,8 +666,11 @@ Deno.test("final OCI creation inventory follows retry custody and the six guest 
       ),
     );
     assert(journal.volumeGroupBackupIntent === undefined, drift);
-    assert(!state.calls.some((args) =>
-      args.includes("create") || args.includes("delete")
-    ), drift);
+    assert(
+      !state.calls.some((args) =>
+        args.includes("create") || args.includes("delete")
+      ),
+      drift,
+    );
   }
 });

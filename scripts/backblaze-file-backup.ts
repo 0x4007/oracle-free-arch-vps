@@ -29,6 +29,7 @@ import { createHash } from "node:crypto";
 import {
   assertBackblazeLaunchAllowed,
   type BackupControllerGate,
+  backupUnitCgroupPaths,
   GATE_BACKUP_CGROUP_ROOT,
   GATE_BACKUP_SLICE,
   GATE_DEADLINE_HOURS,
@@ -3906,12 +3907,108 @@ export async function backblazeScheduledClaim(
   );
 }
 
+export interface SourceIdleOptions {
+  initializeMissingLock?: boolean;
+  legacyJob?: ControllerJob;
+  now?: Date;
+}
+
+/** V1 has no clear tombstone. Bind the saved terminal status to the
+ * immutable request and the source's own status or result file. */
+function legacySourceIdleEvidence(job: ControllerJob, now: Date) {
+  const { envelope } = job;
+  const directory = BACKUP_BASE + "/jobs/" + envelope.request.jobId;
+  const check = (file: string, hash: string, bound: number) =>
+    "verify_legacy_artifact " +
+    [directory + "/" + file, hash, String(bound)].map(shellQuote).join(" ");
+  const terminal = (verifier: boolean) => {
+    const raw = verifier ? job.verifierStatus : job.workerStatus;
+    const status = raw ? parseObservedSource(raw, verifier, job) : null;
+    const invocation = verifier
+      ? job.verifierInvocationId
+      : job.workerInvocationId;
+    if (
+      !status || !invocation || status.invocationId !== invocation ||
+      status.finishedAtUtc === null ||
+      Date.parse(status.updatedAtUtc) > now.getTime()
+    ) return undefined;
+    const name = (verifier ? verifyUnitName : workerUnitNameOf)(
+      envelope.request.generation,
+    );
+    const checks = [
+      check("request.json", envelope.requestSha256, MAX_STATUS_BYTES),
+    ];
+    if (!verifier && job.verifierInvocationId) {
+      // The verifier replaces status.json. The previously validated worker
+      // result remains bound to the saved worker status and request.
+      if (
+        !raw || !("resultSha256" in raw) || !raw.resultSha256 ||
+        status.state !== "PENDING_VERIFIER" ||
+        raw.resultSha256 !== job.resultSha256
+      ) return undefined;
+      checks.push(check(RESULT_FILE, raw.resultSha256, MAX_RESULT_BYTES));
+    } else {
+      const hash = createHash("sha256")
+        .update(JSON.stringify(status, null, 2) + "\n").digest("hex");
+      checks.push(check(STATUS_FILE, hash, MAX_STATUS_BYTES));
+    }
+    if (status.state === "ACCEPTED") {
+      checks.push(check(
+        RECEIPT_FILE,
+        (status as VerifierStatus).receiptSha256!,
+        MAX_RECEIPT_BYTES,
+      ));
+    }
+    return { name, invocation, status, checks };
+  };
+  if (
+    !["FAILED", "COMPLETE"].includes(job.phase) || job.operatorRecovery ||
+    (job.prune?.plan.length && !job.prune.completedAtUtc) ||
+    (job.cleanup && job.cleanup.status !== "DONE")
+  ) return undefined;
+  const worker = terminal(false), verifier = terminal(true);
+  const last = job.verifierInvocationId ? verifier : worker;
+  if (
+    job.phase === "FAILED" && (
+      !last || last.status.state !== "FAILED" || !job.failure ||
+      (last.status.errorCode ??
+          (job.verifierInvocationId ? "VERIFIER_FAILED" : "WORKER_FAILED")) !==
+        job.failure.code ||
+      Date.parse(last.status.updatedAtUtc) > Date.parse(job.failure.atUtc) ||
+      Date.parse(job.failure.atUtc) > now.getTime() ||
+      (job.verifierInvocationId && !worker) ||
+      (!job.verifierInvocationId && job.verifierStatus)
+    )
+  ) return undefined;
+  const known =
+    job.phase === "COMPLETE" && verifier?.status.state !== "ACCEPTED"
+      ? []
+      : [worker, verifier].filter((evidence) => evidence !== undefined);
+  return {
+    known,
+    required: job.phase === "FAILED"
+      ? [...new Set([...(worker?.checks ?? []), ...last!.checks])]
+      : [],
+  };
+}
+
 export async function proveBackblazeSourceIdle(
   remote: Pick<RemoteSeam, "root">,
-  { initializeMissingLock = false } = {},
+  { initializeMissingLock = false, legacyJob, now = new Date() }:
+    SourceIdleOptions = {},
 ): Promise<void> {
+  let legacy: ReturnType<typeof legacySourceIdleEvidence>;
+  if (initializeMissingLock && legacyJob) {
+    try {
+      legacy = legacySourceIdleEvidence(legacyJob, now);
+    } catch {
+      // The existing inode can still prove idle custody.
+    }
+  }
+  const recoverLock = initializeMissingLock && (!legacyJob || legacy);
   const result = await remote.root([
     "set -euo pipefail",
+    `lock=${shellQuote(SOURCE_LOCK_PATH)}`,
     "prove_settled() {",
     "units=$(systemctl list-units --type=service --no-legend --plain --no-pager --state=running,activating,deactivating,reloading 'arch-vps-b2-*.service')",
     'test -z "$units"',
@@ -3933,34 +4030,101 @@ export async function proveBackblazeSourceIdle(
     "     $0 ~ / (entry-(worker|verify)\\.ts|backup-v2-(worker|bridge-runtime)\\.ts)( |$)/) { escaped = 1 }",
     "  END { exit !init || escaped }'",
     "}",
-    ...(initializeMissingLock
+    ...(recoverLock
       ? [
-        `lock=${shellQuote(SOURCE_LOCK_PATH)}`,
-        'if [[ ! -e "$lock" && ! -L "$lock" ]]; then',
-        "  base=${lock%/*}",
-        // Refuse existing invocations before creating the inode and recheck
-        // under the lock. An open deleted inode also makes custody unknown.
+        "owned_source_dir() {",
+        '  [[ $(realpath -e -- "$1") == "$1" && $(LC_ALL=C stat -c %u:%a:%F -- "$1") == 0:700:directory ]]',
+        "}",
+        "verify_legacy_artifact() {",
+        "  local path=$1 hash=$2 bound=$3 dir=${1%/*} bytes digest",
+        '  owned_source_dir "$dir"',
+        '  owned_source_dir "${dir%/*}"',
+        '  owned_source_dir "${dir%/*/*}"',
+        '  [[ -f "$path" && ! -L "$path" && $(LC_ALL=C stat -c %u:%a:%h -- "$path") == 0:600:1 ]]',
+        '  bytes=$(stat -c %s -- "$path")',
+        "  (( bytes > 0 && bytes <= bound ))",
+        '  digest=$(sha256sum -- "$path")',
+        '  test "${digest%% *}" = "$hash"',
+        "}",
+        "prove_terminal_unit() {",
+        "  local unit=$1 invocation=$2 status=$3 group1=$4 group2=$5 props property group tasks",
+        '  props=$(systemctl show --all --no-pager -p Id -p LoadState -p InvocationID -p ActiveState -p SubState -p Result -p MainPID -p ControlPID -p ControlGroup -p TasksCurrent -p RemainAfterExit -- "$unit")',
+        '  for property in "Id=$unit" "InvocationID=$invocation" LoadState=loaded MainPID=0 ControlPID=0; do',
+        '    grep -Fxq -- "$property" <<< "$props"',
+        "  done",
+        '  if grep -Fxq ActiveState=active <<< "$props"; then',
+        '    for property in SubState=exited Result=success RemainAfterExit=yes; do grep -Fxq -- "$property" <<< "$props"; done',
+        "  else",
+        '    test "$status" = FAILED',
+        '    for property in ActiveState=failed SubState=failed; do grep -Fxq -- "$property" <<< "$props"; done',
+        "    grep -Exq 'Result=(exit-code|timeout|signal)' <<< \"$props\"",
+        "  fi",
+        "  group=$(sed -n 's/^ControlGroup=//p' <<< \"$props\")",
+        "  tasks=$(sed -n 's/^TasksCurrent=//p' <<< \"$props\")",
+        '  if [[ "$group" == "$group1" || "$group" == "$group2" ]]; then',
+        '    test "$tasks" = 0',
+        '    grep -qx "populated 0" "/sys/fs/cgroup$group/cgroup.events"',
+        "  else",
+        '    test -z "$group" && grep -Fxq ControlGroup= <<< "$props" && test "$tasks" = "[not set]"',
+        "  fi",
+        "}",
+        "prove_bootstrap() {",
+        "  local deleted loaded unit",
+        '  test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"',
         '  deleted=$(timeout 10s find /proc/[0-9]*/fd -ignore_readdir_race -maxdepth 1 -lname "$lock (deleted)" -printf x -quit)',
         '  test -z "$deleted"',
-        "  prove_settled",
         "  loaded=$(systemctl list-units --all --type=service --no-legend --plain --no-pager 'arch-vps-b2-*.service')",
-        '  test -z "$loaded"',
+        "  while read -r unit _; do",
+        '    test -n "$unit" || continue',
+        '    case "$unit" in',
+        ...(legacy?.known ?? []).flatMap((
+          { name, invocation, status, checks },
+        ) => [
+          "      " + shellQuote(name) + ")",
+          "        prove_terminal_unit " +
+          [name, invocation, status.state, ...backupUnitCgroupPaths(name)]
+            .map(shellQuote).join(" "),
+          ...checks.map((line) => "        " + line),
+          "        ;;",
+        ]),
+        "      *) exit 1 ;;",
+        "    esac",
+        '  done <<< "$loaded"',
+        ...(legacy?.required ?? []).map((line) => "  " + line),
+        '  test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"',
+        "}",
+        'if [[ ! -e "$lock" && ! -L "$lock" ]]; then',
+        "  base=${lock%/*}",
+        "  boot=$(cat /proc/sys/kernel/random/boot_id)",
+        '  [[ "$boot" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]',
+        "  prove_settled",
+        "  prove_bootstrap",
         '  if [[ ! -e "$base" && ! -L "$base" ]]; then',
         "    parent=${base%/*}",
         '    [[ $(realpath -e -- "$parent") == "$parent" && $(LC_ALL=C stat -c %u:%g:%a:%F -- "$parent") == 0:0:1777:directory ]]',
         '    mkdir -m 0700 -- "$base"',
         "  fi",
-        '  [[ $(realpath -e -- "$base") == "$base" && $(LC_ALL=C stat -c %u:%a:%F -- "$base") == 0:700:directory ]]',
-        '  (umask 077; set -C; : > "$lock")',
-        "fi",
+        '  owned_source_dir "$base"',
+        // Publish the reserved inode only after the checks under its lock.
+        '  staged=$(mktemp -- "$base/.source-lock.XXXXXX")',
+        "  trap 'rm -f -- \"$staged\"' EXIT",
+        '  exec 9<"$staged"',
+        "  flock -n 9",
+        "  prove_settled",
+        "  prove_bootstrap",
+        '  ln -T -- "$staged" "$lock"',
+        '  rm -f -- "$staged"',
+        "  trap - EXIT",
+        "else",
       ]
       : []),
-    `test -f ${shellQuote(SOURCE_LOCK_PATH)}`,
-    `test ! -L ${shellQuote(SOURCE_LOCK_PATH)}`,
-    `exec 9<${shellQuote(SOURCE_LOCK_PATH)}`,
-    "flock -n 9",
-    "prove_settled",
-    `test /proc/self/fd/9 -ef ${shellQuote(SOURCE_LOCK_PATH)}`,
+    '  test -f "$lock"',
+    '  test ! -L "$lock"',
+    '  exec 9<"$lock"',
+    "  flock -n 9",
+    "  prove_settled",
+    ...(recoverLock ? ["fi"] : []),
+    'test /proc/self/fd/9 -ef "$lock"',
     "echo SOURCE_IDLE",
   ].join("\n"));
   if (result.code !== 0 || result.stdout.trim() !== "SOURCE_IDLE") {

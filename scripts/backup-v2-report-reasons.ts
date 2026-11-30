@@ -151,6 +151,8 @@ const messages = {
     "A candidate's exact identity or upload age no longer matches the approved plan. Review a fresh read-only inventory.",
   NO_ACCEPTED_GENERATION:
     "No accepted recovery point can be retained. Establish and verify an accepted backup before enabling deletion.",
+  ORACLE_BACKUP_SLOTS_UNAVAILABLE:
+    "OCI needs two free backup slots for the recovery pair. Check the current backup allowance and inventory.",
   ORACLE_GROUP_CUSTODY_UNPROVED:
     "The Oracle group backup create outcome is ambiguous. Reconcile the exact operation before retrying.",
   ORACLE_RETRY_CAUSE_UNCLASSIFIED:
@@ -319,12 +321,36 @@ const oracleFailures = new Map<string, BackblazeReportReason>([
   ["OCI_PRECAPTURE_MEMBER_UNPROVED", "ORACLE_RETRY_MEMBER_UNPROVED"],
   ["B2_SOURCE_IDLE", "ORACLE_RETRY_B2_SOURCE_UNPROVED"],
   [
+    "Backup allowance changed before group creation",
+    "ORACLE_BACKUP_SLOTS_UNAVAILABLE",
+  ],
+  [
+    "Two free backup slots are unavailable at final creation check",
+    "ORACLE_BACKUP_SLOTS_UNAVAILABLE",
+  ],
+  [
     "Current backup limits differ from the retry policy",
+    "ORACLE_RETRY_POLICY_BINDING_UNPROVED",
+  ],
+  [
+    "Current OCI approval differs from the pending capture",
+    "ORACLE_RETRY_POLICY_BINDING_UNPROVED",
+  ],
+  [
+    "The controller is no longer in cycle mode",
     "ORACLE_RETRY_POLICY_BINDING_UNPROVED",
   ],
   [
     "Source, group, eligibility or writer preflight failed",
     "ORACLE_SOURCE_PREFLIGHT_UNPROVED",
+  ],
+  [
+    "Source volume group does not bind exactly both source volumes",
+    "ORACLE_RETRY_OCI_SOURCE_UNPROVED",
+  ],
+  [
+    "Source is not running with the approved volume group bound",
+    "ORACLE_RETRY_OCI_SOURCE_UNPROVED",
   ],
   [
     "Another backup or infrastructure writer is active",

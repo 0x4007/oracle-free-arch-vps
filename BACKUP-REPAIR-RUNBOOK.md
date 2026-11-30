@@ -33,7 +33,7 @@ The Pi saved the first failure at 05:11:49.737 UTC in the planned phase, before 
    ' .private/backup-runtime.json | tee "$stage/nov29-binding.json"
    ~~~
 
-2. **Pause, prove custody and cut over.** Use [standard deployment step 2](#standard-deployment-and-rollback) to pause the three existing timers and settle their services and queued jobs. Require a clear gate, settled exact B2 worker, verifier, keeper and pruner artifacts, and both existing lock inodes. From the live Pi controller directory, run the checked stage's preflight under the Pi lock. It reads the live private configuration and checks the VPS on the normal SSH route. The inventory command prints a bounded read-only summary and keeps the provider evidence private.
+2. **Pause, prove custody and cut over.** Use [standard deployment step 2](#standard-deployment-and-rollback) to pause the three existing timers and settle their services and queued jobs. Require a clear gate, settled exact B2 worker, verifier, keeper and pruner artifacts, and both existing lock inodes. A legacy unit can remain loaded as `active/exited` after completing its work. Use its bound terminal evidence and fresh PID and cgroup checks to confirm settlement. From the live Pi controller directory, run the checked stage's preflight under the Pi lock. It reads the live private configuration and checks the VPS on the normal SSH route. The inventory command prints a bounded read-only summary and keeps the provider evidence private.
 
    ~~~bash
    set -euo pipefail

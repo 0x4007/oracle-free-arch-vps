@@ -15,10 +15,15 @@ import {
   type WindowClaim,
 } from "../scripts/backup-scheduled.ts";
 import {
+  BACKUP_BASE,
+  buildRequestEnvelope,
   CONTROLLER_STATE_PATH,
+  newJobState,
   proveBackblazeSourceIdle,
   SOURCE_LOCK_PATH,
+  workerUnitNameOf,
 } from "../scripts/backblaze-file-backup.ts";
+import { canonicalRequestString } from "../scripts/backblaze-source-worker.ts";
 import {
   B2_CATALOG_CONTROL_PATH,
   B2_RETENTION_CONTROL_PATH,
@@ -175,6 +180,14 @@ Deno.test("scheduled refusal exposes only the allowlisted durable retry cause", 
   for (
     const [failure, expected] of [
       [remoteDaemonFailure, "ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED"],
+      [
+        "Backup allowance changed before group creation",
+        "ORACLE_BACKUP_SLOTS_UNAVAILABLE",
+      ],
+      [
+        "Two free backup slots are unavailable at final creation check",
+        "ORACLE_BACKUP_SLOTS_UNAVAILABLE",
+      ],
       [
         `${remoteDaemonFailure} private token`,
         "ORACLE_RETRY_CAUSE_UNCLASSIFIED",
@@ -620,7 +633,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "source quiescence shell refuses process inventory gaps, escaped tar, queued units and populated cgroups",
+    "source quiescence shell binds missing-lock recovery to exact terminal receipts and live custody",
   ignore: !nativeFiles ||
     (await Deno.permissions.query({ name: "run", command: "/bin/bash" }))
         .state !== "granted",
@@ -641,22 +654,23 @@ Deno.test({
     const ps = `${dir}/ps`;
     const shellFile = (path: string, command: string) =>
       Deno.writeTextFile(path, "#!/bin/sh\n" + command + "\n", { mode: 0o700 });
+    const root = (script: string) =>
+      defaultRunner("/bin/bash", [
+        "-c",
+        `export PATH='${dir}:/usr/bin:/bin';\n` + script
+          .replaceAll(SOURCE_LOCK_PATH, lock)
+          .replaceAll(BACKUP_BASE, source)
+          .replaceAll("0:700:directory", '"$(id -u):700:directory"')
+          .replace("0:600:1", '"$(id -u):600:1"')
+          .replace(
+            "0:0:1777:directory",
+            '"$(id -u):$(id -g):700:directory"',
+          )
+          .replace("/proc/[0-9]*/fd", `/proc/${Deno.pid}/fd`)
+          .replaceAll("/sys/fs/cgroup", cgroup),
+      ]);
     const run = (initializeMissingLock = false) =>
-      proveBackblazeSourceIdle({
-        root: (script) =>
-          defaultRunner("/bin/bash", [
-            "-c",
-            `export PATH='${dir}:/usr/bin:/bin';\n` + script
-              .replaceAll(SOURCE_LOCK_PATH, lock)
-              .replace("0:700:directory", '"$(id -u):700:directory"')
-              .replace(
-                "0:0:1777:directory",
-                '"$(id -u):$(id -g):700:directory"',
-              )
-              .replace("/proc/[0-9]*/fd", `/proc/${Deno.pid}/fd`)
-              .replaceAll("/sys/fs/cgroup", cgroup),
-          ]),
-      }, { initializeMissingLock });
+      proveBackblazeSourceIdle({ root }, { initializeMissingLock });
     try {
       await shellFile(systemctl, "exit 0");
       await shellFile(ps, `printf '%s' '${processList}'`);
@@ -737,6 +751,172 @@ Deno.test({
       assert((await Deno.lstat(source)).isDirectory);
       assert(((await Deno.lstat(source)).mode! & 0o777) === 0o700);
       assert((await Deno.lstat(lock)).isFile);
+
+      const envelope = buildRequestEnvelope({
+        jobUuid: "826556d9-5b2a-4e63-8805-2142a0884279",
+        periodKey: "2026-11-15",
+        requestedAtUtc: "2026-11-15T05:30:00.000Z",
+        sourceConfigSha256: "c".repeat(64),
+        sourceRevision: "a".repeat(40),
+        recipientSha256: "b".repeat(64),
+        recipientFingerprint: "B".repeat(40),
+      });
+      const {
+        jobId,
+        generation,
+        periodKey,
+        requestedAtUtc,
+        deadlineAtUtc,
+      } = envelope.request;
+      const unitName = workerUnitNameOf(generation);
+      const invocationId = "e".repeat(32);
+      const failedAt = "2026-11-15T06:30:00.000Z";
+      const status = {
+        schemaVersion: 1 as const,
+        jobId,
+        periodKey,
+        generation,
+        requestSha256: envelope.requestSha256,
+        requestedAtUtc,
+        deadlineAtUtc,
+        invocationId,
+        state: "FAILED" as const,
+        startedAtUtc: requestedAtUtc,
+        updatedAtUtc: failedAt,
+        heartbeatAtUtc: failedAt,
+        finishedAtUtc: failedAt,
+        errorCode: "UPLOAD_FAILED" as const,
+      };
+      const failedJob = {
+        ...newJobState(envelope, new Date(requestedAtUtc)),
+        phase: "FAILED" as const,
+        workerInvocationId: invocationId,
+        workerStatus: status,
+        failure: { code: "UPLOAD_FAILED", atUtc: failedAt },
+      };
+      const jobDirectory = `${source}/jobs/${jobId}`;
+      const sourceStatus = `${jobDirectory}/status.json`;
+      await Deno.mkdir(jobDirectory, { recursive: true, mode: 0o700 });
+      await Deno.writeTextFile(
+        `${jobDirectory}/request.json`,
+        canonicalRequestString(envelope.request),
+        { mode: 0o600 },
+      );
+      const terminalJson = JSON.stringify(status, null, 2) + "\n";
+      await Deno.writeTextFile(sourceStatus, terminalJson, { mode: 0o600 });
+      const proveRetry = (job = failedJob) =>
+        proveBackupRetrySourceIdle({ initializeMissingLock: true }, {
+          read: <T>(path: string) =>
+            path === CONTROLLER_STATE_PATH
+              ? Promise.resolve({
+                schemaVersion: 2,
+                format: "backup-v2-controller",
+                job: null,
+                legacy: { schemaVersion: 1, catalog: [], job },
+                catalog: [],
+              } as T)
+              : Promise.reject(new Deno.errors.NotFound(path)),
+          readGate: () => Promise.resolve(null),
+          remote: { root },
+        });
+      await Deno.remove(lock);
+      await shellFile(
+        systemctl,
+        `if [ "$2" = --all ]; then
+  for staged in '${source}'/.source-lock.*; do
+    if [ -f "$staged" ]; then
+      echo "arch-vps-b2-new.service loaded active exited"
+    fi
+  done
+fi`,
+      );
+      await rejects(proveRetry);
+      await rejects(() => Deno.stat(lock));
+      for await (const entry of Deno.readDir(source)) {
+        assert(!entry.name.startsWith(".source-lock."));
+      }
+      await shellFile(systemctl, "exit 0");
+      await proveRetry();
+      assert((await Deno.lstat(lock)).isFile);
+      await Deno.remove(lock);
+      await Deno.writeTextFile(
+        sourceStatus,
+        terminalJson.replace(
+          invocationId,
+          "d".repeat(32),
+        ),
+      );
+      await rejects(proveRetry);
+      await rejects(() => Deno.stat(lock));
+      await Deno.writeTextFile(sourceStatus, terminalJson);
+      await rejects(() =>
+        proveRetry({
+          ...failedJob,
+          failure: { code: "ORPHANED_TERMINAL_PROOF_MISSING", atUtc: failedAt },
+        })
+      );
+      await rejects(() => Deno.stat(lock));
+
+      const mockUnit = (props: string) =>
+        shellFile(
+          systemctl,
+          `if [ "$1" = list-units ] && [ "$2" = --all ]; then
+  echo "${unitName} loaded active exited"
+elif [ "$1" = show ]; then
+  printf '%s' '${props}'
+fi`,
+        );
+      const exactProps = `Id=${unitName}
+LoadState=loaded
+InvocationID=${invocationId}
+ActiveState=active
+SubState=exited
+RemainAfterExit=yes
+Result=success
+MainPID=0
+ControlPID=0
+ControlGroup=
+TasksCurrent=[not set]
+`;
+      for (
+        const changed of [
+          exactProps.replace(invocationId, "d".repeat(32)),
+          exactProps.replace("MainPID=0", "MainPID=11"),
+          exactProps.replace("ControlPID=0", "ControlPID=12"),
+          exactProps.replace("TasksCurrent=[not set]", "TasksCurrent=1"),
+          exactProps.replace("ControlGroup=", "ControlGroup=/unknown"),
+          exactProps.replace("SubState=exited", "SubState=running"),
+          exactProps.replace("RemainAfterExit=yes", "RemainAfterExit=no"),
+        ]
+      ) {
+        await mockUnit(changed);
+        await rejects(proveRetry);
+        await rejects(() => Deno.stat(lock));
+      }
+      await mockUnit(exactProps);
+      await proveRetry();
+      assert((await Deno.lstat(lock)).isFile);
+      const retained = await Deno.lstat(lock);
+      await proveRetry({
+        ...failedJob,
+        failure: { code: "ORPHANED_TERMINAL_PROOF_MISSING", atUtc: failedAt },
+      });
+      assert((await Deno.lstat(lock)).ino === retained.ino);
+
+      await Deno.remove(lock);
+      const group = GATE_BACKUP_CGROUP_ROOT + "/" + unitName;
+      const events = cgroup + group + "/cgroup.events";
+      await Deno.mkdir(cgroup + group);
+      await mockUnit(
+        exactProps
+          .replace("ControlGroup=", "ControlGroup=" + group)
+          .replace("TasksCurrent=[not set]", "TasksCurrent=0"),
+      );
+      await rejects(proveRetry);
+      await Deno.writeTextFile(events, "populated 1\n");
+      await rejects(proveRetry);
+      await Deno.writeTextFile(events, "populated 0\n");
+      await proveRetry();
     } finally {
       await Deno.remove(dir, { recursive: true });
     }
@@ -796,7 +976,8 @@ Deno.test("retry lock bootstrap needs a clear gate and proved B2 invocation stat
         remote: {
           root: (script) => {
             probes++;
-            const initializes = script.includes('set -C; : > "$lock"');
+            const publish = 'ln -T -- "$staged" "$lock"';
+            const initializes = script.includes(publish);
             assert(initializes === candidate.allowed);
             if (initializes) {
               const initialCheck = script.indexOf("\n  prove_settled");
@@ -804,7 +985,7 @@ Deno.test("retry lock bootstrap needs a clear gate and proved B2 invocation stat
               const provision = script.indexOf('mkdir -m 0700 -- "$base"');
               assert(provision > initialCheck);
               assert(script.includes("list-units --all --type=service"));
-              assert(script.indexOf('set -C; : > "$lock"') > provision);
+              assert(script.indexOf(publish) > provision);
               assert(script.includes("0:0:1777:directory"));
             }
             return Promise.resolve({

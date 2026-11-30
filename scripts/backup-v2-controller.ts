@@ -28,6 +28,7 @@ import {
   type ReleaseManifest,
   RELEASES_ROOT,
   type RemoteSeam,
+  type SourceIdleOptions,
   validateCatalogEntry,
   validateControllerState,
   validateReleaseManifest,
@@ -2272,6 +2273,52 @@ type CleanupProof = {
     & { code: 0 };
 };
 
+/** Called with the Pi controller lock held and gate absent. Recovery is
+ * optional because a valid existing inode can still establish idleness. */
+export async function backupV2SourceLockRecovery(
+  state: BackupV2ControllerState | undefined,
+  privateIO: Pick<PrivateSeam, "read">,
+  now = new Date(),
+): Promise<SourceIdleOptions | undefined> {
+  const job = state?.job;
+  if (job && job.phase !== "COMPLETE") {
+    if (job.phase !== "FAILED") return;
+    for (
+      const gate of job.activeKind === "worker"
+        ? [job.workerGate]
+        : [job.workerGate, job.verifierGate]
+    ) {
+      if (!gate.custody) return;
+      const saved = await privateIO.read<
+        CleanupProof & {
+          cancellation?: boolean;
+        }
+      >(proofPath(gate));
+      const stop = saved?.exactStop;
+      if (
+        !stop || stop.code !== 0 || stop.completed !== true ||
+        stop.unitName !== gate.unitName ||
+        stop.invocationId !== gate.custody.invocationId ||
+        stop.sourceBootId !== gate.sourceBootId ||
+        !isDeepStrictEqual(saved.gate, gate) ||
+        saved.proof?.sourceBootId !== gate.sourceBootId ||
+        !isDeepStrictEqual(saved.proof.identity, gate.custody) ||
+        (saved.cancellation !== true &&
+          !backupV2ProcessesSettled(gate, saved.proof))
+      ) return;
+    }
+  }
+  const [retention, catalog] = await Promise.all([
+    readBackupV2RetentionControl(privateIO),
+    readBackupV2RetentionControl(privateIO, true),
+  ]);
+  if (
+    (retention && backupV2RetentionNeedsReconcile(retention)) ||
+    (catalog && backupV2RetentionNeedsReconcile(catalog))
+  ) return;
+  return { initializeMissingLock: true, legacyJob: state?.legacy.job, now };
+}
+
 async function prepareAcceptedBackupV2ScratchCleanup(
   job: BackupV2ControllerJob,
   maintenanceJobId: string,
@@ -2308,7 +2355,7 @@ async function prepareAcceptedBackupV2ScratchCleanup(
 
 async function proveRetentionIdle(
   deps: PiDeps,
-  initializeMissingLock = false,
+  state?: BackupV2ControllerState,
 ): Promise<void> {
   await withBackblazeReportReason(
     "B2_RETENTION_ORACLE_CUSTODY_UNPROVED",
@@ -2320,7 +2367,13 @@ async function proveRetentionIdle(
   );
   await withBackblazeReportReason(
     "B2_RETENTION_CUSTODY_UNPROVED",
-    () => proveBackblazeSourceIdle(deps.remote, { initializeMissingLock }),
+    async () => {
+      const recovery = state
+        ? await backupV2SourceLockRecovery(state, deps.private, deps.now())
+          .catch(() => undefined)
+        : undefined;
+      await proveBackblazeSourceIdle(deps.remote, recovery);
+    },
   );
 }
 
@@ -2440,7 +2493,7 @@ async function startRetentionControl(
   verifyCatalogOnly: boolean,
 ): Promise<BackupV2RetentionControl> {
   // Only fresh admission, with the Pi gate absent, can initialize the lock.
-  await proveRetentionIdle(deps, true);
+  await proveRetentionIdle(deps, state);
   const settings = withoutKey(
     await withBackblazeReportReason(
       "B2_RETENTION_SOURCE_PREFLIGHT_FAILED",

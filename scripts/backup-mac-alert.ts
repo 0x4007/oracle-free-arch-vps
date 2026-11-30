@@ -142,6 +142,39 @@ export function backupAlertReason(
   return reasons.find((reason) => reason === code) ?? fallback;
 }
 
+export function backblazeScheduledOutcome(
+  report: Parameters<typeof backupRetentionAlert>[0] & {
+    reportWriteError?: unknown;
+  },
+): BackupAlertOutcome {
+  if (report.reportWriteError) return "B2_BACKUP_FAILED";
+  const reportStatus = typeof report.status === "string" ? report.status : "";
+  const [status] = reportStatus.split(":", 1);
+  if (status === B2_CATALOG_DAMAGED_ALERT) return "B2_BACKUP_FAILED";
+  if (report.retention && backupRetentionAlert(report)) {
+    return report.healthy === true ? "HEALTHY" : "DEFERRED";
+  }
+  if (report.healthy === true) return "HEALTHY";
+  if (
+    [
+      "B2_BACKUP_IDLE",
+      "REQUESTED",
+      "WORKER_SETTLED",
+      "VERIFY_REQUESTED",
+      "VERIFY_SETTLED",
+    ].includes(status)
+  ) return "DEFERRED";
+  if (status === "CANCELLATION_BLOCKED") return "B2_CANCELLATION_BLOCKED";
+  if (status.startsWith("B2_RETENTION_")) return "B2_RETENTION_BLOCKED";
+  if (status === "B2_SKIPPED") {
+    return backupAlertReason(
+      reportStatus.slice("B2_SKIPPED:".length),
+      "B2_BACKUP_FAILED",
+    );
+  }
+  return backupAlertReason(status, "B2_BACKUP_FAILED");
+}
+
 export function backupRetentionAlert(
   report: {
     status?: unknown;
@@ -696,33 +729,36 @@ export async function scheduledStopPostObservation(
   read = readPrivateJson,
 ): Promise<BackupAlertObservation> {
   const invocationId = backupReportInvocationId(invocation);
-  const paths = [scheduledDiagnosticPath(stream)];
-  if (stream === "backblaze-scheduled") {
-    paths.push(".private/reports/backblaze-file-backup.json");
-  }
+  const diagnostic = scheduledDiagnosticPath(stream);
+  const paths = stream === "backblaze-scheduled"
+    ? [diagnostic, ".private/reports/backblaze-file-backup.json"]
+    : [diagnostic];
   if (invocationId) {
     for (const path of paths) {
-      const report = await read<{
-        producer?: unknown;
-        invocationId?: unknown;
-        status?: unknown;
-        healthy?: unknown;
-        reason?: unknown;
-        oracleRetry?: OracleRetryAlertBinding;
-      }>(path).catch(() => undefined);
+      const report = await read<
+        Parameters<typeof backblazeScheduledOutcome>[0] & {
+          producer?: unknown;
+          invocationId?: unknown;
+          oracleRetry?: OracleRetryAlertBinding;
+        }
+      >(path).catch(() => undefined);
       if (
         report?.producer !== stream || report.invocationId !== invocationId ||
         report.healthy !== false
       ) continue;
-      return {
-        stream,
-        invocationId,
-        outcome: backupAlertReason(
+      const outcome = path === diagnostic
+        ? backupAlertReason(
           report.status,
           stream === "backblaze-scheduled"
             ? "B2_BACKUP_FAILED"
             : "SCHEDULED_BACKUP_FAILED",
-        ),
+        )
+        : backblazeScheduledOutcome(report);
+      if (outcome === "HEALTHY" || outcome === "DEFERRED") continue;
+      return {
+        stream,
+        invocationId,
+        outcome,
         reportReason: knownBackupReportReason(report.reason),
         oracleRetry: stream === "oracle-scheduled"
           ? retryBinding(report.oracleRetry)

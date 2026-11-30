@@ -3,7 +3,12 @@ import {
   assertOracleMutationAllowed,
   readGate,
 } from "./backblaze-controller-gate.ts";
-import type { RemoteSeam } from "./backblaze-file-backup.ts";
+import type {
+  ControllerState,
+  RemoteSeam,
+  SourceIdleOptions,
+} from "./backblaze-file-backup.ts";
+import type { BackupV2ControllerState } from "./backup-v2-controller.ts";
 import { backupControllerEvidence } from "./backup-controller-evidence.ts";
 import {
   backupGuestControl,
@@ -149,42 +154,31 @@ export async function proveBackupRetrySourceIdle(
   } = { read: readPrivateJson, readGate },
 ): Promise<void> {
   const source = await import("./backblaze-file-backup.ts");
-  let mayInitialize = false;
+  let recovery: SourceIdleOptions | undefined;
   if (initializeMissingLock) {
     assertOracleMutationAllowed(await deps.readGate());
     try {
       const v2 = await import("./backup-v2-controller.ts");
-      const saved = await readOptional<{ schemaVersion?: unknown }>(
+      const saved = await readOptional<
+        ControllerState | BackupV2ControllerState
+      >(
         source.CONTROLLER_STATE_PATH,
         deps.read,
       );
-      const state = saved?.schemaVersion === 2
-        ? v2.validateBackupV2ControllerState(saved)
-        : saved === undefined
+      const state = saved === undefined
         ? undefined
-        : source.validateControllerState(saved);
+        : v2.normalizeBackupV2ControllerState(saved);
       const privateIO = {
         read: <T>(path: string) => readOptional<T>(path, deps.read),
       };
-      const [retention, catalog] = await Promise.all([
-        v2.readBackupV2RetentionControl(privateIO),
-        v2.readBackupV2RetentionControl(privateIO, true),
-      ]);
-      const legacyJob = state?.schemaVersion === 2
-        ? state.legacy.job
-        : undefined;
-      mayInitialize = (!state?.job || state.job.phase === "COMPLETE") &&
-        (!legacyJob || legacyJob.phase === "COMPLETE") &&
-        (!retention || !v2.backupV2RetentionNeedsReconcile(retention)) &&
-        (!catalog || !v2.backupV2RetentionNeedsReconcile(catalog));
+      recovery = await v2.backupV2SourceLockRecovery(state, privateIO);
     } catch {
       // With unresolved state, only the existing inode can prove custody.
-      mayInitialize = false;
     }
   }
   await source.proveBackblazeSourceIdle(
     deps.remote ?? source.realRemoteSeam(source.realRemoteRunner),
-    { initializeMissingLock: mayInitialize },
+    recovery,
   );
 }
 

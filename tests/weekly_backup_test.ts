@@ -920,7 +920,10 @@ Deno.test("retry CREATE revalidates the current OCI approval, targets and limits
         return config;
       },
     ],
-    ["changed config source", (config) => ({ ...config, source: changedSource })],
+    [
+      "changed config source",
+      (config) => ({ ...config, source: changedSource }),
+    ],
     [
       "changed approved source",
       (config) => ({
@@ -976,13 +979,15 @@ Deno.test("retry CREATE revalidates the current OCI approval, targets and limits
       assert(saved.cycle.requiresSourceIdleProof === undefined, change);
       assert(saved.cycle.retry?.disposition === "blocked", change);
       assert(
-        saved.cycle.failure === (change === "changed slot allowance"
-          ? "Current backup limits differ from the retry policy"
-          : "Current OCI approval differs from the pending capture"),
+        saved.cycle.failure ===
+          (change === "changed slot allowance"
+            ? "Current backup limits differ from the retry policy"
+            : "Current OCI approval differs from the pending capture"),
         change,
       );
       assert(
-        saved.cycle.volumeGroupBackupIntent === (afterIntent ? false : undefined),
+        saved.cycle.volumeGroupBackupIntent ===
+          (afterIntent ? false : undefined),
         change,
       );
       assert(!t.f.calls.some((call) => /^(create|delete)/.test(call)), change);

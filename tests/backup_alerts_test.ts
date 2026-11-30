@@ -403,6 +403,77 @@ Deno.test("saved final Oracle retry checks are classified by exact code", () => 
   assert(oracleFailureReportReason(check + ": private text") === undefined);
 });
 
+Deno.test("an originating Oracle capacity refusal publishes only its fixed reason", async () => {
+  for (
+    const failure of [
+      "Backup allowance changed before group creation",
+      "Two free backup slots are unavailable at final creation check",
+    ]
+  ) {
+    const error = new Error(failure);
+    const observations: BackupAlertObservation[] = [];
+    await runAlertingScheduledBackup(
+      () => Promise.reject(error),
+      (events) => {
+        observations.push(...events);
+        return Promise.resolve({
+          notificationConfigured: true,
+          notificationSent: true,
+          pendingAlerts: 0,
+        });
+      },
+    ).then(() => assert(false), (caught) => assert(caught === error));
+    assert(observations[0].outcome === "SCHEDULED_BACKUP_FAILED");
+    assert(observations[0].reportReason === "ORACLE_BACKUP_SLOTS_UNAVAILABLE");
+    assert(!JSON.stringify(observations).includes(failure));
+    assert(oracleFailureReportReason(failure + " private data") === undefined);
+  }
+});
+
+Deno.test("stop-post attributes a same-invocation deferred B2 report to the launcher", async () => {
+  const report = {
+    producer: "backblaze-scheduled",
+    invocationId: currentInvocation,
+    status: "REQUESTED:job-fixture",
+    healthy: false,
+    reason: "B2_BACKUP_PENDING",
+    observedAtUtc: at().toISOString(),
+  } as const;
+  const observations: BackupAlertObservation[] = [];
+  await runScheduledBackblaze(
+    () => Promise.resolve(report),
+    (events) => {
+      observations.push(...events);
+      return Promise.resolve({
+        notificationConfigured: true,
+        notificationSent: true,
+        pendingAlerts: 0,
+      });
+    },
+  );
+  assert(observations[0].outcome === "DEFERRED");
+  const stopPost = await scheduledStopPostObservation(
+    "backblaze-scheduled",
+    currentInvocation,
+    reportReader({ [b2ReportPath]: report }),
+  );
+  assert(stopPost.outcome === "SCHEDULED_BACKUP_FAILED");
+  assert(stopPost.reportReason === undefined);
+  const failed = await scheduledStopPostObservation(
+    "backblaze-scheduled",
+    currentInvocation,
+    reportReader({
+      [b2ReportPath]: {
+        ...report,
+        status: "CANCELLATION_BLOCKED:job-fixture",
+        reason: "SOURCE_INVOCATION_UNPROVED",
+      },
+    }),
+  );
+  assert(failed.outcome === "B2_CANCELLATION_BLOCKED");
+  assert(failed.reportReason === "SOURCE_INVOCATION_UNPROVED");
+});
+
 Deno.test("an alert recording failure leaves the original backup failure intact", async () => {
   const original = new Error("original");
   const logged: string[] = [];

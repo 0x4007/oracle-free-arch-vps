@@ -92,6 +92,20 @@ Deno.test("Oracle retry watchdog exposes its durable cause through fixed text", 
     reason.reason !== "ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED" ||
     !reason.message?.includes("codex-remote-daemon.service")
   ) throw new Error("Expected the allowlisted source service reason");
+  for (
+    const failure of [
+      "Backup allowance changed before group creation",
+      "Two free backup slots are unavailable at final creation check",
+    ]
+  ) {
+    const capacity = assessOracleRetry({ ...blocked, failure }, now);
+    if (
+      !capacity || !("reason" in capacity) ||
+      capacity.reason !== "ORACLE_BACKUP_SLOTS_UNAVAILABLE" ||
+      !capacity.message?.includes("two free backup slots") ||
+      JSON.stringify(capacity).includes(failure)
+    ) throw new Error("Expected the fixed Oracle capacity reason");
+  }
   const unknown = assessOracleRetry(
     { ...blocked, failure: "private error" },
     now,
