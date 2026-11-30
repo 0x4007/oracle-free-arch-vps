@@ -545,6 +545,15 @@ async function terminalBridgeFixture(
         ...terminalStatus,
         bridge: { ...terminalStatus.bridge, state: "ACTIVE", reason: null },
       }),
+    setCancelled: (pendingOperations: number) =>
+      records.set(paths.status, {
+        ...terminalStatus,
+        bridge: {
+          ...terminalStatus.bridge,
+          reason: "CANCELLED",
+          pendingOperations,
+        },
+      }),
     setProof: (value: number) => {
       cgroup = "populated 1\n";
       proofCode = value;
@@ -563,6 +572,29 @@ Deno.test("real bridge close stops only proved retained invocation and is idempo
   equal(await f.runtime.close(gate), "CLOSED");
   assert(f.records.has(f.paths.settled));
   equal(await f.runtime.close(gate), "CLOSED");
+  equal(f.stops(), 1);
+});
+
+Deno.test("terminal verifier failure closes only a proved settled cancelled bridge", async () => {
+  const f = await terminalBridgeFixture();
+  f.setRemote(
+    observation(true, status(false))
+      .replace("Result=success", "Result=timeout")
+      .replace("ActiveState=active", "ActiveState=failed")
+      .replace("SubState=exited", "SubState=failed"),
+  );
+  f.setCancelled(1);
+  equal(await f.runtime.close(gate, "cancel"), {
+    state: "CANCELLATION_BLOCKED",
+    reason: "BRIDGE_TERMINAL_PROCESSES_UNPROVED",
+  });
+  equal(f.stops(), 0);
+  f.setCancelled(0);
+  equal(await f.runtime.close(gate, "cancel"), "CLOSED");
+  assert(
+    f.records.has(f.paths.settlementIntent) && f.records.has(f.paths.settled),
+  );
+  equal(await f.runtime.close(gate, "cancel"), "CLOSED");
   equal(f.stops(), 1);
 });
 

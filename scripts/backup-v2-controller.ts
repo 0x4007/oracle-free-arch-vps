@@ -238,6 +238,33 @@ export interface BackupV2ControllerObservation {
   tree: BackupV2TreeObservation | null;
 }
 type TerminalArtifacts = { resultSha256: string; nativeCustodySha256: string };
+const serviceFailureResults = [
+  "timeout",
+  "exit-code",
+  "signal",
+  "oom-kill",
+  "core-dump",
+] as const;
+type BackupV2TerminalFailure = {
+  result: typeof serviceFailureResults[number];
+  statusSha256: string;
+  nativeCustodySha256: string;
+};
+type BackupV2StopProof = {
+  gate: BackupV2Gate;
+  proof: BackupV2ControllerObservation;
+  cancellation?: boolean;
+  artifacts?: TerminalArtifacts;
+  failure?: BackupV2TerminalFailure;
+  recordedAtUtc?: string;
+  exactStop?: {
+    unitName: string;
+    invocationId: string;
+    sourceBootId: string;
+    completed: true;
+    code: 0;
+  };
+};
 export interface BackupV2ControllerCapabilities {
   now(): Date;
   log(message: string): void;
@@ -271,6 +298,16 @@ export interface BackupV2ControllerCapabilities {
     expected?: TerminalArtifacts,
   ): Promise<void>;
   cancel(gate: BackupV2Gate): Promise<"SETTLED" | BackupV2CancellationBlocked>;
+  failure: {
+    adopt(gate: BackupV2Gate, status: BackupV2Status): Promise<boolean>;
+    inspect(
+      gate: BackupV2Gate,
+      status: BackupV2Status,
+    ): Promise<BackupV2TerminalFailure | null>;
+    settle(gate: BackupV2Gate, failure: BackupV2TerminalFailure): Promise<void>;
+    proved(gate: BackupV2Gate, status: BackupV2Status): Promise<boolean>;
+    retire(gate: BackupV2Gate): Promise<void>;
+  };
   bridge: {
     ensure(
       settings: BackupV2WorkerSettings,
@@ -560,6 +597,170 @@ interface BackupV2VerifierRecoveryBinding {
   requestSha256: string;
 }
 
+export interface BackupV2FailureRecoveryBinding
+  extends BackupV2VerifierRecoveryBinding {
+  kind: "worker" | "verify";
+  sourceRevision: string;
+  invocationId: string;
+}
+
+function failureStatus(job: BackupV2ControllerJob): BackupV2Status | null {
+  return job.activeKind === "worker" ? job.workerStatus : job.verifierStatus;
+}
+
+function failureGate(job: BackupV2ControllerJob): BackupV2Gate {
+  return job.activeKind === "worker" ? job.workerGate : job.verifierGate;
+}
+
+const failureStatusHash = (status: BackupV2Status) =>
+  backupV2ArtifactSha256(backupV2ArtifactBytes(validateBackupV2Status(status)));
+
+function matchesBackupV2Failure(
+  gate: BackupV2Gate,
+  observed: BackupV2ControllerObservation,
+  expected: BackupV2TerminalFailure,
+): boolean {
+  return Boolean(
+    observed.status && !observed.resultBytes &&
+      serviceFailureResults.includes(expected.result) &&
+      observed.nativeCustodySha256 === expected.nativeCustodySha256 &&
+      failureStatusHash(validateBackupV2Status(observed.status, gate)) ===
+        expected.statusSha256,
+  );
+}
+
+/** Metadata only. The pinned kernel observer independently proves process and
+ * namespace settlement after the exact stop. */
+export function backupV2TerminalFailureProgram(
+  gateInput: BackupV2Gate,
+  statusSha256: string,
+  stop?: BackupV2TerminalFailure,
+  retire = false,
+): string {
+  const gate = validateBackupV2Gate(gateInput),
+    identity = gate.custody;
+  if (
+    !identity || !/^[a-f0-9]{64}$/.test(statusSha256) ||
+    stop && (stop.statusSha256 !== statusSha256 ||
+        !serviceFailureResults.includes(stop.result) ||
+        !/^[a-f0-9]{64}$/.test(stop.nativeCustodySha256))
+  ) fail();
+  return [
+    "set -euo pipefail",
+    "unit=" + shellQuote(identity.unitName),
+    "group=" + shellQuote(identity.cgroup),
+    "invocation=" + shellQuote(identity.invocationId),
+    "boot=" + shellQuote(gate.sourceBootId),
+    "directory=" + shellQuote(backupV2GateDirectory(gate)),
+    'test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"',
+    'props=$(systemctl show --no-pager --property=Id,LoadState,ActiveState,SubState,Result,InvocationID,MainPID,ControlPID,ControlGroup,KillMode,Job -- "$unit")',
+    'for property in "Id=$unit" LoadState=loaded ActiveState=failed SubState=failed "InvocationID=$invocation" MainPID=0 ControlPID=0 KillMode=control-group Job=; do',
+    '  grep -Fxq -- "$property" <<< "$props"',
+    "done",
+    'result=$(sed -n "s/^Result=//p" <<< "$props")',
+    'case "$result" in ' + serviceFailureResults.join("|") +
+    ") ;; *) exit 1 ;; esac",
+    'actual_group=$(sed -n "s/^ControlGroup=//p" <<< "$props")',
+    '[[ -z "$actual_group" || "$actual_group" == "$group" ]]',
+    "test -r /sys/fs/cgroup/cgroup.controllers",
+    'group_path="/sys/fs/cgroup$group"',
+    'if [[ -d "$group_path" ]]; then',
+    '  grep -qx "populated 0" "$group_path/cgroup.events"',
+    "else",
+    '  [[ ! -e "$group_path" && ! -L "$group_path" ]]',
+    "fi",
+    'for dir in "$directory" "${directory%/*}" "${directory%/*/*}" "${directory%/*/*/*}"; do',
+    '  [[ $(realpath -e -- "$dir") == "$dir" && $(LC_ALL=C stat -c %u:%a:%F -- "$dir") == 0:700:directory ]]',
+    "done",
+    "digest() {",
+    "  local path=$1 max=$2 bytes sum",
+    '  [[ -f "$path" && ! -L "$path" && $(stat -c %u:%a:%h -- "$path") == 0:600:1 ]] || return 1',
+    '  bytes=$(stat -c %s -- "$path") || return 1',
+    "  (( bytes > 0 && bytes <= max )) || return 1",
+    '  sum=$(sha256sum -- "$path") || return 1',
+    '  printf "%s\\n" "${sum%% *}"',
+    "}",
+    '[[ ! -e "$directory/result.json" && ! -L "$directory/result.json" ]]',
+    'status=$(digest "$directory/status.json" ' +
+    BACKUP_V2_LIMITS.controlResponseBytes + ")",
+    'test "$status" = ' + shellQuote(statusSha256),
+    'native=$(digest "$directory/native-custody.ndjson" ' +
+    BACKUP_V2_LIMITS.journalBytes + ")",
+    ...(stop
+      ? [
+        'test "$result" = ' + shellQuote(stop.result),
+        'test "$native" = ' + shellQuote(stop.nativeCustodySha256),
+        retire
+          ? 'systemctl reset-failed -- "$unit"'
+          : 'systemctl stop -- "$unit"',
+      ]
+      : ['printf "%s %s\\n" "$result" "$native"']),
+  ].join("\n");
+}
+
+async function inspectBackupV2TerminalFailure(
+  remote: Pick<RemoteSeam, "root">,
+  gate: BackupV2Gate,
+  status: BackupV2Status,
+): Promise<BackupV2TerminalFailure | null> {
+  if (status.resultSha256 !== null) return null;
+  const statusSha256 = failureStatusHash(status),
+    inspected = await remote.root(
+      backupV2TerminalFailureProgram(gate, statusSha256),
+    );
+  if (inspected.code !== 0) return null;
+  const [result, nativeCustodySha256, extra] = inspected.stdout.trim().split(
+    " ",
+  );
+  if (
+    extra !== undefined ||
+    !serviceFailureResults.includes(
+      result as BackupV2TerminalFailure["result"],
+    ) ||
+    !/^[a-f0-9]{64}$/.test(nativeCustodySha256 ?? "")
+  ) fail();
+  return {
+    result: result as BackupV2TerminalFailure["result"],
+    statusSha256,
+    nativeCustodySha256,
+  };
+}
+
+function checkFailureBinding(
+  state: BackupV2ControllerState,
+  binding: BackupV2FailureRecoveryBinding,
+) {
+  const job = state.job;
+  if (!job || !["CANCELLATION_BLOCKED", "FAILED"].includes(job.phase)) fail();
+  const gate = failureGate(job), status = failureStatus(job);
+  if (
+    gate.state !== "ACTIVE" || !gate.custody || !status ||
+    status.resultSha256 !== null || job.verified !== null ||
+    gate.envelope.request.jobId !== binding.jobId ||
+    gate.envelope.requestSha256 !== binding.requestSha256 ||
+    gate.envelope.request.sourceRevision !== binding.sourceRevision ||
+    gate.gateId !== binding.gateId || gate.kind !== binding.kind ||
+    gate.custody.invocationId !== binding.invocationId
+  ) fail();
+  return { gate, status };
+}
+
+function exactFailureStop(gate: BackupV2Gate, saved?: BackupV2StopProof) {
+  const stop = saved?.exactStop;
+  return Boolean(
+    gate.custody && saved?.cancellation && stop?.completed === true &&
+      stop.code === 0 && stop.invocationId === gate.custody.invocationId &&
+      stop.unitName === gate.unitName &&
+      stop.sourceBootId === gate.sourceBootId &&
+      isDeepStrictEqual(saved.gate, gate) &&
+      saved.proof.sourceBootId === gate.sourceBootId &&
+      saved.proof.unit === "FAILED" &&
+      isDeepStrictEqual(saved.proof.identity, gate.custody) &&
+      saved.proof.tree?.mainPid === 0 && saved.proof.tree.controlPid === 0 &&
+      isDeepStrictEqual(saved.proof.tree.identity, gate.custody),
+  );
+}
+
 function logCancellationBlocked(
   log: BackupV2ControllerCapabilities["log"],
   gate: BackupV2Gate,
@@ -593,8 +794,10 @@ export async function stepBackupV2Controller(
   input: ControllerState | BackupV2ControllerState,
   deps: BackupV2ControllerCapabilities,
   recover?: BackupV2VerifierRecoveryBinding,
+  recoverFailure?: BackupV2FailureRecoveryBinding,
 ): Promise<BackupV2ControllerState> {
   let state = normalizeBackupV2ControllerState(input);
+  if (recoverFailure) checkFailureBinding(state, recoverFailure);
   if (recover) {
     const job = state.job, gate = job?.verifierGate;
     if (
@@ -616,8 +819,33 @@ export async function stepBackupV2Controller(
     await deps.persist(checked);
     return checked;
   };
+  let retryFailed = false;
+  if (state.job?.phase === "FAILED") {
+    const gate = failureGate(state.job),
+      status = failureStatus(state.job),
+      due = withinCatchUp(now) && !backupV2PeriodSatisfied(state, now);
+    const live = await deps.gate.read();
+    if (live !== null) same(validateBackupV2Gate(live), gate);
+    let proved = status !== null && await deps.failure.proved(gate, status);
+    if (!proved && status && live === null && (due || recoverFailure)) {
+      proved = await deps.failure.adopt(gate, status);
+      if (proved && recoverFailure) await deps.archive(input);
+    }
+    if (proved) {
+      if (live !== null) {
+        // A prior invocation can die after saving FAILED and before clearing.
+        await deps.gate.replace(gate, null);
+        return state;
+      }
+      retryFailed = !recoverFailure;
+      if (!retryFailed || due) {
+        await deps.failure.retire(gate);
+      }
+    }
+    if (!retryFailed) return state;
+  }
   if (
-    !state.job ||
+    !state.job || retryFailed ||
     state.job.phase === "COMPLETE" &&
       state.job.settings.envelope.request.periodKey !==
         weekWindow(now).periodKey
@@ -638,6 +866,17 @@ export async function stepBackupV2Controller(
     );
     if (settings.envelope.request.periodKey !== weekWindow(now).periodKey) {
       fail();
+    }
+    if (state.job) {
+      const previous = state.job.settings,
+        oldGates = [previous.workerGate.gateId, previous.verifierGate.gateId];
+      if (
+        settings.envelope.request.jobId === previous.envelope.request.jobId ||
+        settings.envelope.request.captureId ===
+          previous.envelope.request.captureId ||
+        oldGates.includes(settings.workerGate.gateId) ||
+        oldGates.includes(settings.verifierGate.gateId)
+      ) fail();
     }
     const predecessor = {
       format: (input as { schemaVersion: number }).schemaVersion === 1
@@ -795,46 +1034,12 @@ export async function stepBackupV2Controller(
     else job.verifierGate = gate;
     await save();
   } else same(savedLive, gate);
-  // Read fresh success proof before attempting to cancel a verifier. An
-  // unfinished controller observation can outlive clean source completion.
-  const retryVerifierTerminal = job.phase === "CANCELLATION_BLOCKED" &&
-    kind === "verify" &&
-    !["FAILED", "CANCELLATION_BLOCKED"].includes(
-      job.verifierStatus?.phase ?? "",
-    ) &&
-    job.cancellationBlockedReason !== "SOURCE_UNIT_FAILED";
-  if (
-    job.phase === "CANCELLATION_BLOCKED" && !recover && !retryVerifierTerminal
-  ) {
-    if (!gate.custody) return await block("SOURCE_INVOCATION_UNPROVED");
-    const cancelled = await deps.cancel(gate);
-    if (cancelled !== "SETTLED") return await block(cancelled.reason);
-    if (kind === "verify") {
-      const close = await deps.bridge.close(gate, "cancel");
-      if (close === "PENDING") {
-        return await block("BRIDGE_CANCELLATION_CLOSE_PENDING");
-      }
-      if (close !== "CLOSED") return await block(close.reason);
-    }
-    try {
-      await deps.stop(gate);
-    } catch {
-      return await block("SOURCE_EXACT_STOP_FAILED");
-    }
-    try {
-      await deps.gate.replace(gate, null);
-    } catch {
-      return await block("SOURCE_GATE_CLEAR_FAILED");
-    }
-    delete job.cancellationBlockedReason;
-    job.phase = "FAILED";
-    return await save();
-  }
+  const wasBlocked = job.phase === "CANCELLATION_BLOCKED";
   let observation: BackupV2ControllerObservation;
   try {
     observation = await deps.observe(gate);
   } catch (error) {
-    if (!recover && !retryVerifierTerminal) throw error;
+    if (!recover && !wasBlocked) throw error;
     return await block("SOURCE_OBSERVATION_UNPROVED");
   }
   if (observation.sourceBootId !== gate.sourceBootId) {
@@ -844,10 +1049,12 @@ export async function stepBackupV2Controller(
         : "SOURCE_OBSERVATION_UNPROVED",
     );
   }
-  if (observation.unit === "ABSENT") return await block("SOURCE_UNIT_ABSENT");
+  if (observation.unit === "ABSENT" && !observation.identity) {
+    return await block("SOURCE_UNIT_ABSENT");
+  }
   if (!observation.identity) {
     if (
-      recover || retryVerifierTerminal ||
+      recover || wasBlocked ||
       !["RUNNING", "STARTING"].includes(observation.unit)
     ) {
       return await block("SOURCE_INVOCATION_UNPROVED");
@@ -869,21 +1076,21 @@ export async function stepBackupV2Controller(
     else job.verifierGate = gate;
     await save();
   } else if (!isDeepStrictEqual(gate.custody, observation.identity)) {
-    if (!recover && !retryVerifierTerminal) fail();
+    if (!recover && !wasBlocked) fail();
     return await block("SOURCE_INVOCATION_UNPROVED");
   }
   if (observation.status === null) {
-    return recover || retryVerifierTerminal || observation.unit === "EXITED"
+    return recover || wasBlocked || observation.unit === "EXITED"
       ? await block("SOURCE_TERMINAL_STATUS_UNPROVED")
       : state;
   }
+  const priorStatus = failureStatus(job);
   let status: BackupV2Status;
   try {
     status = validateBackupV2Status(observation.status, gate);
-    const prior = kind === "worker" ? job.workerStatus : job.verifierStatus;
-    if (prior) assertBackupV2StatusTransition(prior, status);
+    if (priorStatus) assertBackupV2StatusTransition(priorStatus, status);
   } catch (error) {
-    if (!recover && !retryVerifierTerminal) throw error;
+    if (!recover && !wasBlocked) throw error;
     return await block("SOURCE_TERMINAL_STATUS_UNPROVED");
   }
   if (
@@ -895,11 +1102,20 @@ export async function stepBackupV2Controller(
     ? "SOURCE_STATUS_CANCELLATION_BLOCKED"
     : status.phase === "FAILED"
     ? "SOURCE_STATUS_FAILED"
-    : observation.unit === "FAILED"
+    : observation.unit === "FAILED" || observation.unit === "ABSENT"
     ? "SOURCE_UNIT_FAILED"
     : null;
   if (!sourceFailure && !status.finishedAtUtc) {
-    if (retryVerifierTerminal) {
+    const age = now.getTime() - Date.parse(status.updatedAtUtc);
+    const continuing = !recover && !recoverFailure &&
+      observation.unit === "RUNNING" && age >= -5000 && age <= 60_000 &&
+      priorStatus !== null &&
+      !["FAILED", "CANCELLATION_BLOCKED"].includes(priorStatus.phase) &&
+      status.lease.usefulProgressAtMs > priorStatus.lease.usefulProgressAtMs &&
+      status.lease.usefulProgressExpiresAtMs > status.lease.observedMonotonicMs;
+    // The validated transition requires real byte or inventory advance for a
+    // renewed lease. Reattach only to that exact continuing invocation.
+    if (wasBlocked && !continuing) {
       return await block(
         job.cancellationBlockedReason ?? "LEGACY_CANCELLATION_UNCLASSIFIED",
       );
@@ -915,13 +1131,54 @@ export async function stepBackupV2Controller(
       if (bridge === "PENDING") return state;
     }
     await deps.acknowledge(gate);
+    if (wasBlocked) {
+      job.phase = kind === "worker" ? "WORKER" : "VERIFY";
+      delete job.cancellationBlockedReason;
+    }
   }
   if (kind === "worker") job.workerStatus = status;
   else job.verifierStatus = status;
-  if (sourceFailure) return await block(sourceFailure);
+  if (sourceFailure) {
+    // A live source's failure status is merely a request to retain the gate.
+    // Native termination and the exact journal are needed to settle it.
+    if (
+      !["FAILED", "ABSENT"].includes(observation.unit) ||
+      observation.resultBytes !== null || status.resultSha256 !== null
+    ) return await block(sourceFailure);
+    let failure: BackupV2TerminalFailure | null;
+    try {
+      failure = await deps.failure.inspect(gate, status);
+    } catch {
+      return await block("SOURCE_OBSERVATION_UNPROVED");
+    }
+    if (!failure) return await block(sourceFailure);
+    // The verifier bridge must get its final source observation before unload.
+    if (kind === "verify") {
+      const close = await deps.bridge.close(gate, "cancel");
+      if (close === "PENDING") {
+        return await block("BRIDGE_CANCELLATION_CLOSE_PENDING");
+      }
+      if (close !== "CLOSED") return await block(close.reason);
+    }
+    try {
+      await deps.failure.settle(gate, failure);
+    } catch {
+      return await block("SOURCE_CANCELLATION_UNSETTLED");
+    }
+    if (!await deps.failure.proved(gate, status)) {
+      return await block("SOURCE_CLEAR_PROOF_MISSING");
+    }
+    await deps.archive(input);
+    delete job.cancellationBlockedReason;
+    job.phase = "FAILED";
+    const failed = await save();
+    await deps.gate.replace(gate, null);
+    return failed;
+  }
+  if (recoverFailure) return await block("SOURCE_TERMINAL_STATUS_UNPROVED");
   if (status.finishedAtUtc === null) return await save();
   if (["RUNNING", "STARTING"].includes(observation.unit)) {
-    return retryVerifierTerminal
+    return wasBlocked
       ? await block("SOURCE_TERMINAL_PROCESSES_UNSETTLED")
       : await save();
   }
@@ -967,7 +1224,7 @@ export async function stepBackupV2Controller(
   } catch {
     return await block("SOURCE_TERMINAL_RESULT_INVALID");
   }
-  if (recover || retryVerifierTerminal) await deps.archive(input);
+  if (recover || wasBlocked) await deps.archive(input);
   delete job.cancellationBlockedReason;
   return await save();
 }
@@ -1149,6 +1406,106 @@ export async function recoverBlockedBackupV2Verifier(
   });
 }
 
+/** Run the staged candidate against the named immutable failed source. The
+ * preview reads manager and artifact metadata without taking either lock. */
+export async function recoverBackupV2Failure(
+  binding: BackupV2FailureRecoveryBinding,
+  apply: boolean,
+): Promise<"B2_FAILURE_BINDING_PROVED" | "FAILED"> {
+  if (await Deno.realPath(".") !== PI_CONTROLLER_CWD) fail();
+  const deps = realPiDeps();
+  const inspect = async () => {
+    const input = await deps.private.read<BackupV2ControllerState>(
+      CONTROLLER_STATE_PATH,
+    );
+    if (!input) fail();
+    const state = validateBackupV2ControllerState(input),
+      { gate, status } = checkFailureBinding(state, binding);
+    return { state, gate, status };
+  };
+  if (!apply) {
+    return await previewBackupV2Failure((await inspect()).state, deps, binding);
+  }
+  const { realBackupV2BridgeRuntime } = await import(
+    "./backup-v2-bridge-runtime.ts"
+  );
+  return await deps.lock(CONTROLLER_LOCK_PATH, async () => {
+    const { state } = await inspect();
+    const caps = realBackupV2ControllerCapabilities(
+      deps,
+      realBackupV2BridgeRuntime(deps),
+    );
+    const next = await reconcileBackupV2Failure(state, caps, binding);
+    await deps.private.write(
+      B2_REPORT_PATH,
+      backupV2ControllerReport(next, deps.now()),
+    );
+    return "FAILED" as const;
+  });
+}
+
+/** The initial preview requires the loaded terminal manager. A sealed proof
+ * can survive its retirement only with a fresh read-only kernel census. */
+export async function previewBackupV2Failure(
+  state: BackupV2ControllerState,
+  deps: Pick<PiDeps, "private" | "remote">,
+  binding: BackupV2FailureRecoveryBinding,
+): Promise<"B2_FAILURE_BINDING_PROVED"> {
+  const { gate, status } = checkFailureBinding(state, binding),
+    live = await readBackupRuntimeGate(deps.private),
+    saved = await deps.private.read<BackupV2StopProof>(proofPath(gate));
+  if (live === null && state.job?.phase === "FAILED") {
+    if (!exactFailureStop(gate, saved)) fail();
+  } else same(live, gate);
+  const loaded = await inspectBackupV2TerminalFailure(
+    deps.remote,
+    gate,
+    status,
+  );
+  if (saved?.failure) {
+    if (
+      !isDeepStrictEqual(saved.gate, gate) ||
+      saved.failure.statusSha256 !== failureStatusHash(status)
+    ) fail();
+    if (loaded) same(loaded, saved.failure);
+    else {
+      if (!saved.exactStop || !exactFailureStop(gate, saved)) fail();
+      const current = await observeBackupV2Source(gate, deps.remote, {
+        expectedCustodySha256: saved.failure.nativeCustodySha256,
+        cancellationStopProof: {
+          gate,
+          observation: saved.proof as BackupV2KernelObservation,
+          exactStop: saved.exactStop,
+        },
+      }, true);
+      if (
+        current.unit !== "ABSENT" ||
+        !backupV2TreeSettled(gate, current, true) ||
+        !matchesBackupV2Failure(gate, current, saved.failure)
+      ) fail();
+    }
+  } else if (!loaded) fail();
+  same(await readBackupRuntimeGate(deps.private), live);
+  same(await deps.private.read<BackupV2StopProof>(proofPath(gate)), saved);
+  return "B2_FAILURE_BINDING_PROVED";
+}
+
+export async function reconcileBackupV2Failure(
+  state: BackupV2ControllerState,
+  caps: BackupV2ControllerCapabilities,
+  binding: BackupV2FailureRecoveryBinding,
+): Promise<BackupV2ControllerState> {
+  const { gate } = checkFailureBinding(state, binding);
+  const next = await stepBackupV2Controller(state, caps, undefined, binding);
+  const status = next.job ? failureStatus(next.job) : null;
+  if (
+    next.job?.phase !== "FAILED" || !status ||
+    await caps.gate.read() !== null ||
+    !await caps.failure.proved(gate, status)
+  ) fail();
+  return next;
+}
+
 /** Explicit recovery after exact cancellation/settlement. Unknown failures are
  * never automatically retried. The complete failed state remains archived. */
 export async function resumeBackupV2ControllerJob(
@@ -1161,6 +1518,13 @@ export async function resumeBackupV2ControllerJob(
     backupV2PeriodSatisfied(state, deps.now())
   ) fail();
   const old = job.activeKind === "worker" ? job.workerGate : job.verifierGate;
+  const status = failureStatus(job);
+  if (status && await deps.failure.proved(old, status)) {
+    return await stepBackupV2Controller(state, deps);
+  }
+  // Historical verifier-only recovery requires the independently proved
+  // complete worker result. A partial capture cannot replay its old IDs.
+  if (!job.workerResult || !job.workerResultBytes) fail();
   if (!await deps.gate.cleared(old)) fail();
   await deps.archive(input);
   job.predecessor = {
@@ -1172,16 +1536,8 @@ export async function resumeBackupV2ControllerJob(
   job.verified = null;
   job.verifierStatus = null;
   job.verifierGate = job.settings.verifierGate;
-  if (job.workerResult) {
-    job.activeKind = "verify";
-    job.phase = "VERIFY_REQUESTED";
-  } else {
-    job.activeKind = "worker";
-    job.phase = "REQUESTED";
-    job.workerGate = job.settings.workerGate;
-    job.workerStatus = null;
-    job.workerResultBytes = null;
-  }
+  job.activeKind = "verify";
+  job.phase = "VERIFY_REQUESTED";
   const checked = validateBackupV2ControllerState(state);
   await deps.persist(checked);
   return checked;
@@ -1482,10 +1838,21 @@ function backupV2ManagedLaunchArguments(gate: BackupV2Gate): string[] {
 }
 
 /** Root-only bounded control read; payload and private keys never cross this seam. */
-export function backupV2RemoteProgram(jobId: string, program: string): string {
+export function backupV2RemoteProgram(
+  jobId: string,
+  program: string,
+  readOnly = false,
+): string {
+  const helpers =
+    "/usr/bin/systemctl,/usr/bin/cat,/usr/bin/find,/usr/bin/stat,/usr/bin/readlink,/usr/bin/sha256sum";
+  // Deno writes analysis SQLite caches even with --no-code-cache on its
+  // normal cache path. procfs has no writable cache target and works offline.
+  const cache = readOnly ? "/proc/self" : backupV2ControlCacheDirectory(jobId);
   return `printf '%s' ${shellQuote(program)} | DENO_DIR=${
-    shellQuote(backupV2ControlCacheDirectory(jobId))
-  } /usr/local/bin/deno run --no-prompt --no-config --no-lock --no-code-cache --cached-only --allow-read=${BACKUP_BASE},${JOBS_RUNTIME_ROOT},${RELEASES_ROOT},${BACKUP_V2_PROTECTION_SOURCE_BASE} --allow-run=/bin/sh,/usr/bin/systemctl,/usr/bin/flock,/usr/bin/cat,/usr/bin/find,/usr/bin/stat,/usr/bin/readlink,/usr/bin/sha256sum -`;
+    shellQuote(cache)
+  } /usr/local/bin/deno run --no-prompt --no-config --no-lock --no-code-cache --cached-only --allow-read=${BACKUP_BASE},${JOBS_RUNTIME_ROOT},${RELEASES_ROOT},${BACKUP_V2_PROTECTION_SOURCE_BASE} --allow-run=${
+    readOnly ? helpers : "/bin/sh,/usr/bin/flock," + helpers
+  } -`;
 }
 /** Only the exact settled invocation's two lease files may be removed. */
 export function backupV2RuntimeLeaseCleanupProgram(
@@ -1505,16 +1872,79 @@ export function backupV2RuntimeLeaseCleanupProgram(
 export function backupV2ObservationProgram(
   gateInput: BackupV2Gate,
   options: BackupV2KernelObservationOptions = {},
+  readOnly = false,
 ): string {
   const gate = validateBackupV2Gate(gateInput);
+  const readOnlyCustody = readOnly
+    ? `
+const isUnloaded = async () => {
+  const answer = await realBackupV2KernelCommand("/usr/bin/systemctl", [
+    "show", gate.unitName, "--all", "--no-pager",
+    "--property=LoadState,MainPID,ControlPID,ControlGroup,InvocationID,Job"
+  ]);
+  const properties = answer.stdout.trimEnd().split("\\n");
+  return [0, 1].includes(answer.code) && [
+    "LoadState=not-found", "MainPID=0", "ControlPID=0",
+    "ControlGroup=", "InvocationID=", "Job="
+  ].every(property => properties.includes(property));
+};
+const observeReadOnly = async (command, args) => {
+  if (command !== "/bin/sh") return await realBackupV2KernelCommand(command, args);
+  // The pinned observer's source-lock acquisition is replaced only in this
+  // preview. No shell or flock permission is granted to this Deno process.
+  if (args.length !== 2 || args[0] !== "-c" || args[1] !== ${
+      JSON.stringify(
+        "exec 3<" + shellQuote(gate.sourceLockPath) + "\n/usr/bin/flock -n 3",
+      )
+    }) throw Error("Unknown pinned lock query");
+  const read = async (helper, argv) => {
+    const result = await realBackupV2KernelCommand(helper, argv);
+    if (result.code !== 0) throw Error("Unreadable lock custody");
+    return result.stdout;
+  };
+  const inode = async () => await read("/usr/bin/stat", [
+    "--printf=%Hd:%Ld:%i", "--", gate.sourceLockPath
+  ]);
+  const before = await inode();
+  if (!/^\\d+:\\d+:\\d+$/.test(before)) throw Error("Unknown lock inode");
+  const wanted = before.split(":").map(BigInt);
+  const locks = (await read("/usr/bin/cat", ["--", "/proc/locks"])).trim();
+  const active = locks ? locks.split("\\n").some(line => {
+    const entry = line.match(/(?:^|\\s)([a-fA-F0-9]+):([a-fA-F0-9]+):([0-9]+)(?:\\s|$)/);
+    if (!entry) throw Error("Unknown kernel lock record");
+    return [BigInt("0x" + entry[1]), BigInt("0x" + entry[2]), BigInt(entry[3])]
+      .every((part, index) => part === wanted[index]);
+  }) : false;
+  const deleted = await read("/usr/bin/find", [
+    "/proc", "-ignore_readdir_race", "-maxdepth", "3", "-regextype", "posix-extended",
+    "(", "-path", "/proc", "-o", "-regex", "/proc/[0-9]+(/fd)?", ")", "-o",
+    "(", "-regex", "/proc/[0-9]+/fd/[0-9]+", "-lname",
+    gate.sourceLockPath + " (deleted)", "-printf", "x", "-quit", ")", "-o", "-prune"
+  ]);
+  if (await inode() !== before || !["", "x"].includes(deleted)) {
+    throw Error("Changed lock custody");
+  }
+  return {code: active || deleted ? 1 : 0, stdout: "", stderr: ""};
+};
+if (!await isUnloaded()) throw Error("Exact source unit is still loaded");
+`
+    : "";
   return `
-const {observeBackupV2Kernel}=await import(${
+const {observeBackupV2Kernel,realBackupV2KernelCommand}=await import(${
     JSON.stringify(
       `${RELEASES_ROOT}/${gate.envelope.request.sourceRevision}/scripts/backup-v2-kernel.ts`,
     )
   });
 const gate=${JSON.stringify(gate)},options=${JSON.stringify(options)};
-const observed=await observeBackupV2Kernel(gate,undefined,options);
+${readOnlyCustody}
+const observed=await observeBackupV2Kernel(gate,${
+    readOnly ? "observeReadOnly" : "undefined"
+  },options);
+${
+    readOnly
+      ? 'if (!await isUnloaded()) throw Error("Source unit changed");'
+      : ""
+  }
 const read=async(path,limit)=>{try{const info=await Deno.lstat(path);if(!info.isFile||info.isSymlink||info.uid!==0||info.nlink!==1||(info.mode&511)!==384||info.size>limit)throw Error("Unsafe artifact");const bytes=await Deno.readFile(path),after=await Deno.lstat(path);if(bytes.length!==info.size||info.dev!==after.dev||info.ino!==after.ino||info.size!==after.size)throw Error("Changed artifact");return bytes;}catch(e){if(e instanceof Deno.errors.NotFound)return null;throw e;}};
 const directory=observed.identity?${
     JSON.stringify(BACKUP_BASE)
@@ -1529,11 +1959,13 @@ export async function observeBackupV2Source(
   gate: BackupV2Gate,
   remote: Pick<RemoteSeam, "root"> = realRemoteSeam(realRemoteRunner),
   options: BackupV2KernelObservationOptions = {},
+  readOnly = false,
 ): Promise<BackupV2ControllerObservation> {
   const result = await remote.root(
     backupV2RemoteProgram(
       gate.envelope.request.jobId,
-      backupV2ObservationProgram(gate, options),
+      backupV2ObservationProgram(gate, options, readOnly),
+      readOnly,
     ),
   );
   if (
@@ -1578,21 +2010,8 @@ export function realBackupV2ControllerCapabilities(
   bridge: BackupV2ControllerCapabilities["bridge"],
   removeGate: (path: string) => Promise<void> = Deno.remove,
 ): BackupV2ControllerCapabilities {
-  const pathForClear = (gate: BackupV2Gate) =>
-    `${PIP_JOB_EVIDENCE_PATH}/${gate.envelope.request.jobId}/v2-${gate.gateId}-${gate.custody?.invocationId}-cleared.json`;
-  type StopProof = {
-    gate: BackupV2Gate;
-    proof: BackupV2ControllerObservation;
-    cancellation?: boolean;
-    artifacts?: TerminalArtifacts;
-    exactStop?: {
-      unitName: string;
-      invocationId: string;
-      sourceBootId: string;
-      completed: true;
-      code: 0;
-    };
-  };
+  const pathForClear = proofPath;
+  type StopProof = BackupV2StopProof;
   const observe = async (gate: BackupV2Gate) => {
     const saved = await deps.private.read<StopProof>(pathForClear(gate));
     let options: BackupV2KernelObservationOptions = {};
@@ -1600,6 +2019,7 @@ export function realBackupV2ControllerCapabilities(
       same(saved.gate, gate);
       if (saved.cancellation) {
         options = {
+          expectedCustodySha256: saved.failure?.nativeCustodySha256,
           cancellationStopProof: {
             gate,
             observation: saved.proof as BackupV2KernelObservation,
@@ -1655,8 +2075,40 @@ export function realBackupV2ControllerCapabilities(
           current.nativeCustodySha256 !== saved.artifacts.nativeCustodySha256
         ) fail();
       }
+      if (saved.failure) {
+        if (
+          !saved.cancellation ||
+          !matchesBackupV2Failure(gate, current, saved.failure)
+        ) fail();
+      }
       return true;
     }, timeoutMs);
+  };
+  const retireFailureUnit = async (gate: BackupV2Gate, proof: StopProof) => {
+    if (!proof.failure || !exactFailureStop(gate, proof)) fail();
+    const script = [
+      "set -euo pipefail",
+      'test "$(cat /proc/sys/kernel/random/boot_id)" = ' +
+      shellQuote(gate.sourceBootId),
+      "unit=" + shellQuote(gate.unitName),
+      'loaded() { systemctl list-units --all --type=service --plain --no-legend --no-pager -- "$unit"; }',
+      "remaining=$(loaded)",
+      'if [[ -n "$remaining" ]]; then',
+      backupV2TerminalFailureProgram(
+        gate,
+        proof.failure.statusSha256,
+        proof.failure,
+        true,
+      ),
+      "  for attempt in 1 2 3 4 5; do",
+      "    remaining=$(loaded)",
+      '    [[ -n "$remaining" ]] || break',
+      "    sleep 0.1",
+      "  done",
+      "fi",
+      'test -z "$remaining"',
+    ].join("\n");
+    if ((await deps.remote.root(script)).code !== 0) fail();
   };
   return {
     now: deps.now,
@@ -1684,6 +2136,10 @@ export function realBackupV2ControllerCapabilities(
         ) {
           throw new Error("Exact settled runtime lease cleanup failed");
         }
+        const saved = await deps.private.read<StopProof>(
+          pathForClear(expected),
+        );
+        if (saved?.failure) await retireFailureUnit(expected, saved);
         // Only the controller lock holder may remove the exact compared gate.
         same(await deps.private.read(GATE_PATH), expected);
         await removeGate(GATE_PATH);
@@ -1965,6 +2421,122 @@ export function realBackupV2ControllerCapabilities(
           code: 0,
         },
       });
+    },
+    failure: {
+      async adopt(gate, status) {
+        const saved = await deps.private.read<StopProof>(pathForClear(gate));
+        if (
+          await deps.private.read(GATE_PATH) !== undefined ||
+          !saved || saved.failure || !exactFailureStop(gate, saved)
+        ) return false;
+        const failure = await this.inspect(gate, status);
+        if (!failure) return false;
+        const current = await observe(gate);
+        if (
+          !backupV2TreeSettled(gate, current, true) ||
+          !matchesBackupV2Failure(gate, current, failure) ||
+          saved.proof.nativeCustodySha256 != null &&
+            saved.proof.nativeCustodySha256 !== failure.nativeCustodySha256 ||
+          gate.kind === "verify" &&
+            await bridge.close(gate, "cancel") !== "CLOSED"
+        ) return false;
+        await this.settle(gate, failure);
+        return await this.proved(gate, status);
+      },
+      async inspect(gate, status) {
+        if (
+          Date.parse(status.updatedAtUtc) > deps.now().getTime() + 5000
+        ) return null;
+        const saved = await deps.private.read<StopProof>(pathForClear(gate));
+        if (saved?.failure && saved.exactStop) {
+          same(saved.gate, gate);
+          return saved.failure.statusSha256 === failureStatusHash(status)
+            ? saved.failure
+            : null;
+        }
+        return await inspectBackupV2TerminalFailure(deps.remote, gate, status);
+      },
+      async settle(gate, failure) {
+        const path = pathForClear(gate);
+        const saved = await deps.private.read<StopProof>(path);
+        if (saved) {
+          same(saved.gate, gate);
+          if (
+            !saved.cancellation || saved.artifacts ||
+            saved.proof.nativeCustodySha256 != null &&
+              saved.proof.nativeCustodySha256 !== failure.nativeCustodySha256
+          ) fail();
+          if (saved.failure) same(saved.failure, failure);
+          if (saved.exactStop && saved.failure) return;
+        }
+        const observed = await observe(gate);
+        if (
+          !gate.custody || observed.sourceBootId !== gate.sourceBootId ||
+          observed.unit !== "FAILED" && observed.unit !== "ABSENT" ||
+          !observed.tree || observed.tree.mainPid !== 0 ||
+          observed.tree.controlPid !== 0 ||
+          observed.nativeCustodySha256 !== failure.nativeCustodySha256 ||
+          !observed.status || observed.resultBytes !== null ||
+          failureStatusHash(validateBackupV2Status(observed.status, gate)) !==
+            failure.statusSha256
+        ) fail();
+        same(observed.identity, gate.custody);
+        same(observed.tree.identity, gate.custody);
+        const proof: StopProof = {
+          ...saved,
+          gate,
+          proof: saved?.proof ?? { ...observed, resultBytes: null },
+          cancellation: true,
+          failure,
+          recordedAtUtc: saved?.recordedAtUtc ?? deps.now().toISOString(),
+        };
+        // A pre-upgrade cancellation tombstone can already contain the exact
+        // stop. Keep its original observation and strengthen its evidence.
+        if (saved?.exactStop) {
+          const previous = backupV2ArtifactSha256(backupV2ArtifactBytes(saved));
+          await deps.private.write(path + ".prior-" + previous, saved);
+          await deps.private.write(path, {
+            ...proof,
+            exactStop: saved.exactStop,
+          });
+          return;
+        }
+        await deps.private.write(path, proof);
+        const stop = await deps.remote.root(
+          backupV2TerminalFailureProgram(gate, failure.statusSha256, failure),
+        );
+        if (stop.code !== 0) fail();
+        await deps.private.write(
+          path,
+          {
+            ...proof,
+            exactStop: {
+              unitName: gate.unitName,
+              invocationId: gate.custody.invocationId,
+              sourceBootId: gate.sourceBootId,
+              completed: true,
+              code: 0,
+            },
+          } satisfies StopProof,
+        );
+      },
+      async proved(gate, status) {
+        if (!gate.custody) return false;
+        const saved = await deps.private.read<StopProof>(pathForClear(gate));
+        if (saved?.failure?.statusSha256 !== failureStatusHash(status)) {
+          return false;
+        }
+        return await retainedProof(gate);
+      },
+      async retire(gate) {
+        const saved = await deps.private.read<StopProof>(pathForClear(gate));
+        if (!saved?.failure || !await retainedProof(gate)) fail();
+        if (
+          (await deps.remote.root(backupV2RuntimeLeaseCleanupProgram(gate)))
+            .code !== 0
+        ) fail();
+        await retireFailureUnit(gate, saved);
+      },
     },
     async cancel(gate) {
       if (!gate.custody) {
@@ -3632,6 +4204,7 @@ export async function runBackupV2ControllerCycle(
 
   // A terminal plan-only or refused transaction cannot keep a due capture
   // behind maintenance. Schedule the backup before creating a new plan.
+  const phaseAtDispatch = state.job?.phase;
   try {
     do {
       const previousPhase = value.schemaVersion === 2
@@ -3657,6 +4230,9 @@ export async function runBackupV2ControllerCycle(
     return await publishBackup(
       reasonForBackblazeError(error, "B2_BACKUP_STEP_FAILED"),
     );
+  }
+  if (state.job?.phase === "FAILED" && phaseAtDispatch !== "FAILED") {
+    return await publishBackup();
   }
   if (!observations.retention) await retention("scheduled", prune);
   return await publishBackup();

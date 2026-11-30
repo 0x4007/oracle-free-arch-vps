@@ -170,7 +170,12 @@ Deno.test("source notify and reload leases roll with capture and verifier work b
           activeRole,
         );
       } else {
-        work.verification({ role: "root", pass: 1, kind: "decoded", bytes: ms });
+        work.verification({
+          role: "root",
+          pass: 1,
+          kind: "decoded",
+          bytes: ms,
+        });
       }
       equal((await supervisor.poll()).action, "renew");
       equal(nativeExpiry, state.kernel + BigInt(runtimeMs * 1000));

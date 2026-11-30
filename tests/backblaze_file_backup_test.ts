@@ -19,6 +19,9 @@ import {
   type BackupV2ControllerObservation,
   type BackupV2ControllerState,
   type BackupV2RetentionControl,
+  previewBackupV2Failure,
+  realBackupV2ControllerCapabilities,
+  reconcileBackupV2Failure,
   runBackupV2ControllerCycle,
   runBackupV2RetentionCycle,
 } from "../scripts/backup-v2-controller.ts";
@@ -41,6 +44,7 @@ import {
   type BackupV2Gate,
   type BackupV2Request,
   backupV2RequestSha256,
+  type BackupV2Status,
   validateBackupV2Gate,
 } from "../scripts/backup-v2-runtime-contract.ts";
 import {
@@ -2767,17 +2771,28 @@ Deno.test("a scheduled B2 failure survives interruption and watchdog replacement
     h.deps,
     () => Promise.resolve(PI_CONTROLLER_CWD),
     invocationId,
-    (report, write) => saveBackblazeScheduledDiagnostic(report, invocationId, write),
+    (report, write) =>
+      saveBackblazeScheduledDiagnostic(report, invocationId, write),
   );
   assert(report.reportWriteError === "B2_REPORT_WRITE_FAILED");
   assert(writes.join() === [diagnostic, B2_REPORT_PATH].join());
   const read = <T>(path: string) => Promise.resolve(files.get(path) as T);
-  const exact = await scheduledStopPostObservation("backblaze-scheduled", invocationId, read);
+  const exact = await scheduledStopPostObservation(
+    "backblaze-scheduled",
+    invocationId,
+    read,
+  );
   assert(exact.reportReason === "B2_CONTROLLER_STATE_UNREADABLE");
-  const watchdog = await scheduledStopPostObservation("backblaze-scheduled", watchdogId, read);
+  const watchdog = await scheduledStopPostObservation(
+    "backblaze-scheduled",
+    watchdogId,
+    read,
+  );
   assert(watchdog.outcome === "SCHEDULED_BACKUP_FAILED");
   assert(watchdog.reportReason === undefined);
-  assert(!JSON.stringify(files.get(diagnostic)).includes("private controller state"));
+  assert(
+    !JSON.stringify(files.get(diagnostic)).includes("private controller state"),
+  );
 });
 
 Deno.test("an unfinished legacy deletion intent cannot resume outside the new policy", async () => {
@@ -5201,6 +5216,493 @@ Deno.test("v2 scheduled admission reports the exact Oracle or source custody blo
       h.events.filter((event) => event.startsWith("root:")).length ===
         (incompleteOracle ? 0 : 1),
     );
+  }
+});
+
+Deno.test("November 30 staged terminal recovery and two normal B2 dispatches preserve the prior catalog", async () => {
+  const jobUuid = "410e8074-6064-44d7-8d5c-73351a012076",
+    gateId = "06b0749c-c1ec-4e3e-9413-1bb166090d48",
+    sourceBootId = "54fdf4ff-6c62-47a7-a70b-c5d4f5dc07c4",
+    sourceRevision = "892a524d1c2a1a40cba7973579b967e8a734fc7a",
+    invocationId = "0ead44f72aea4cbba6bf405597265805",
+    requestedAtUtc = "2026-11-30T16:45:29.342Z",
+    failedAt = "2026-11-30T19:03:51.529Z",
+    before = catalogEntry(
+      generationFixture(1, Date.parse("2026-11-22T08:05:00Z")),
+      Date.parse("2026-11-22T10:42:20Z"),
+    ),
+    nativeDigest = "e".repeat(64);
+  const captureSettings: CaptureSettings = {
+    generation: "generation-" + jobUuid,
+    sources: sourceConfig(),
+    exclusionsText: EXCLUSIONS_TEXT,
+    recipientFile: JOBS_RUNTIME_ROOT + "/job-" + jobUuid + "/recipient.asc",
+    recipientFingerprint: RECIPIENT_FINGERPRINT,
+    recipientSha256: RECIPIENT_SHA256,
+  };
+  const request: BackupV2Request = {
+    schemaVersion: 2,
+    format: "backup-v2",
+    profile: BACKUP_V2_PROFILE_ID,
+    jobId: "job-" + jobUuid,
+    captureId: captureSettings.generation,
+    periodKey: "2026-11-29",
+    requestedAtUtc,
+    sourceRevision,
+    sourceConfigSha256: backupV2SourceConfigSha256(captureSettings),
+    recipientSha256: RECIPIENT_SHA256,
+    recipientFingerprint: RECIPIENT_FINGERPRINT,
+  };
+  const requestSha256 = backupV2RequestSha256(request);
+  const envelope = { request, requestSha256 };
+  const pendingGate = (kind: "worker" | "verify", id: string) =>
+    validateBackupV2Gate({
+      schemaVersion: 2,
+      format: "backup-v2",
+      owner: GATE_OWNER,
+      envelope,
+      gateId: id,
+      sourceBootId,
+      kind,
+      unitName: ["arch-vps-b2-v2", kind, jobUuid, id].join("-") + ".service",
+      state: "PENDING",
+      custody: null,
+      remoteHost: GATE_REMOTE_HOST,
+      sourceLockPath: GATE_SOURCE_LOCK_PATH,
+      createdAtUtc: requestedAtUtc,
+      updatedAtUtc: requestedAtUtc,
+    });
+  const pending = pendingGate("worker", gateId),
+    verifierGate = pendingGate(
+      "verify",
+      "54fdf4ff-6c62-47a7-a70b-c5d4f5dc07c5",
+    ),
+    gate = validateBackupV2Gate({
+      ...pending,
+      state: "ACTIVE",
+      custody: {
+        unitName: pending.unitName,
+        invocationId,
+        mainPid: 3233028,
+        mainStartTicks: "343005275",
+        cgroup: GATE_BACKUP_CGROUP_ROOT + "/" + pending.unitName,
+      },
+      updatedAtUtc: "2026-11-30T16:45:37.938Z",
+    }),
+    requestStatus: BackupV2Status = {
+      schemaVersion: 2,
+      format: "backup-v2",
+      envelope,
+      gateId,
+      sourceBootId,
+      kind: "worker",
+      custody: gate.custody!,
+      phase: "CANCELLATION_BLOCKED",
+      activeRoleAttempt: {
+        role: "root",
+        attemptId: "98ed423f-9269-41c1-a063-5bf049af05c9",
+      },
+      startedAtUtc: "2026-11-30T16:45:36.678Z",
+      updatedAtUtc: failedAt,
+      finishedAtUtc: null,
+      progress: {
+        phase: "CANCELLATION_BLOCKED",
+        observedMonotonicMs: 8295663.579478,
+        sourceBytes: 54_410_567_680,
+        compressionInputBytes: 54_410_567_680,
+        verifiedChunks: 264,
+        decryptedBytes: 0,
+        decodedBytes: 0,
+        inventoryMembers: 0,
+      },
+      lease: {
+        observedMonotonicMs: 8295663.579478,
+        usefulProgressAtMs: 8295597.304965,
+        usefulProgressExpiresAtMs: 8595597.304965,
+        retryEpisode: null,
+      },
+      resultSha256: null,
+    };
+  const source: BackupV2ControllerObservation = {
+    sourceBootId,
+    identity: gate.custody,
+    status: requestStatus,
+    unit: "FAILED",
+    nativeCustodySha256: nativeDigest,
+    managerNamespaceReferences: null,
+    resultBytes: null,
+    tree: {
+      identity: gate.custody!,
+      observedMonotonicMs: 50,
+      mainPid: 0,
+      controlPid: 0,
+      cgroupPopulated: null,
+      descendants: null,
+      escapedProcesses: null,
+      namespaceReferences: null,
+      openPipelineHandles: null,
+      pendingOperations: null,
+      sourceLockFree: true,
+    },
+  };
+  const trap = {
+    ensure: () => Promise.reject(new Error("No verifier setup expected")),
+    close: () => Promise.reject(new Error("No verifier close expected")),
+  };
+  const binding = {
+    kind: "worker" as const,
+    jobId: request.jobId,
+    requestSha256,
+    sourceRevision,
+    gateId,
+    invocationId,
+  };
+  const path = PIP_JOB_EVIDENCE_PATH + "/" + request.jobId + "/v2-" +
+    gateId + "-" + invocationId + "-cleared.json";
+  for (
+    const entry of [
+      "staged-held",
+      "staged-clear",
+      "scheduled-clear",
+      "unproved-clear",
+    ] as const
+  ) {
+    const oldGateCleared = entry !== "staged-held";
+    const state: BackupV2ControllerState = {
+      schemaVersion: 2,
+      format: "backup-v2-controller",
+      legacy: { schemaVersion: 1, catalog: [before] },
+      catalog: [{ schemaVersion: 1, format: "backup-v1", entry: before }],
+      job: {
+        settings: {
+          schemaVersion: 2,
+          format: "backup-v2",
+          envelope,
+          captureSettings,
+          B2Settings: {
+            accessKeyId: "test",
+            secretAccessKey: "test",
+            bucketId: "bucket",
+            bucketName: "pavlovcik-arch-vps-backups",
+          },
+          workerGate: pending,
+          verifierGate,
+          publicationAttemptId: "98ed423f-9269-41c1-a063-5bf049af05c9",
+        },
+        activeKind: "worker",
+        phase: oldGateCleared ? "FAILED" : "CANCELLATION_BLOCKED",
+        ...(!oldGateCleared
+          ? { cancellationBlockedReason: "SOURCE_STATUS_CANCELLATION_BLOCKED" }
+          : {}),
+        predecessor: { format: "backup-v1", jobId: null, sha256: nativeDigest },
+        workerGate: gate,
+        verifierGate,
+        workerStatus: requestStatus,
+        verifierStatus: null,
+        workerResult: null,
+        workerResultBytes: null,
+        verified: null,
+        updatedAtUtc: "2026-11-30T19:20:09.000Z",
+      },
+    };
+    let nativeStops = 0, resets = 0, launches = 0, retired = false;
+    let busyDryCheck = false;
+    let activeGate: BackupV2Gate | null = oldGateCleared ? null : gate;
+    const h = harness({
+      now: new Date("2026-11-30T19:20:10Z"),
+      seedPrivate(map) {
+        map.set(CONTROLLER_STATE_PATH, state);
+        if (entry === "unproved-clear") return;
+        if (oldGateCleared) {
+          map.set(path, {
+            gate,
+            proof: source,
+            cancellation: true,
+            recordedAtUtc: "2026-11-30T19:19:40.674Z",
+            exactStop: {
+              unitName: gate.unitName,
+              invocationId,
+              sourceBootId,
+              completed: true,
+              code: 0,
+            },
+          });
+        } else map.set(GATE_PATH, gate);
+      },
+      rootResponder(script) {
+        const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
+        if (script.includes("systemctl reset-failed")) {
+          if (!retired) resets++;
+          retired = true;
+          assert(
+            script.includes(gate.unitName) && script.includes(invocationId),
+          );
+          assert(!script.includes("systemctl stop --"));
+          return ok();
+        }
+        if (script.includes("systemctl stop --")) {
+          assert(!oldGateCleared && script.includes(invocationId));
+          nativeStops++;
+          return ok();
+        }
+        if (script.includes('printf "%s %s')) {
+          assert(script.includes(gate.unitName));
+          return retired ? { code: 1, stdout: "", stderr: "" } : ok(
+            "timeout " + nativeDigest + "\n",
+          );
+        }
+        if (script.includes("observeBackupV2Kernel")) {
+          if (script.includes(sourceRevision)) {
+            assert(script.includes(gateId) && !script.includes(REVISION));
+            const stopped = script.includes("cancellationStopProof");
+            const readOnly = script.includes("observeReadOnly");
+            if (readOnly) {
+              assert(
+                retired && stopped && script.includes("DENO_DIR='/proc/self'"),
+              );
+              assert(
+                script.includes("/proc/locks") &&
+                  !script.includes("--allow-write"),
+              );
+              assert(!script.split("--allow-run=")[1].includes("flock"));
+            }
+            return ok(JSON.stringify(
+              stopped
+                ? {
+                  ...source,
+                  unit: "ABSENT",
+                  managerNamespaceReferences: 0,
+                  tree: {
+                    ...source.tree,
+                    cgroupPopulated: false,
+                    descendants: 0,
+                    escapedProcesses: 0,
+                    namespaceReferences: 0,
+                    openPipelineHandles: 0,
+                    pendingOperations: 0,
+                    sourceLockFree: !(readOnly && busyDryCheck),
+                  },
+                }
+                : source,
+            ));
+          }
+          assert(script.includes(REVISION));
+          if (launches === 0) {
+            return ok(JSON.stringify({
+              sourceBootId,
+              unit: "ABSENT",
+              identity: null,
+              status: null,
+              resultBytes: null,
+              tree: null,
+            }));
+          }
+          const active = activeGate!;
+          const custody = {
+            unitName: active.unitName,
+            invocationId: INVOCATION_A,
+            mainPid: 123,
+            mainStartTicks: "456",
+            cgroup: GATE_BACKUP_CGROUP_ROOT + "/" + active.unitName,
+          };
+          const status = {
+            ...requestStatus,
+            envelope: active.envelope,
+            gateId: active.gateId,
+            custody,
+            phase: "PREFLIGHT",
+            startedAtUtc: active.createdAtUtc,
+            updatedAtUtc: active.createdAtUtc,
+            activeRoleAttempt: null,
+            progress: { ...requestStatus.progress, phase: "PREFLIGHT" },
+          };
+          return ok(JSON.stringify({
+            sourceBootId,
+            unit: "RUNNING",
+            identity: custody,
+            status,
+            resultBytes: null,
+            tree: null,
+          }));
+        }
+        if (script.includes("echo SOURCE_IDLE")) {
+          assert(retired, "The old loaded failed unit must be retired first");
+          return ok("SOURCE_IDLE\n");
+        }
+        if (script.includes("systemd-run")) {
+          assert(activeGate?.envelope.request.sourceRevision === REVISION);
+          assert(!script.includes(jobUuid));
+          launches++;
+        }
+        return ok();
+      },
+    });
+    h.deps.remote.source = () =>
+      Promise.resolve({ code: 0, stdout: sourceBootId, stderr: "" });
+    const write = h.deps.private.write.bind(h.deps.private);
+    h.deps.private.write = (key, value) => {
+      if (key === GATE_PATH) activeGate = value as BackupV2Gate;
+      return write(key, value);
+    };
+    const caps = realBackupV2ControllerCapabilities(h.deps, trap, (key) => {
+      activeGate = null;
+      h.privateMap.delete(key);
+      return Promise.resolve();
+    });
+    if (entry === "unproved-clear") {
+      assert(
+        await previewBackupV2Failure(state, h.deps, binding).then(
+          () => false,
+          () => true,
+        ),
+      );
+      const alone = await runBackupV2ControllerCycle(h.deps, trap);
+      assert(alone.status === "FAILED" && !retired && launches === 0);
+      assert(!h.privateMap.has(path));
+      continue;
+    }
+    if (entry !== "scheduled-clear") {
+      assert(
+        await previewBackupV2Failure(state, h.deps, binding) ===
+          "B2_FAILURE_BINDING_PROVED",
+      );
+      const failed = await reconcileBackupV2Failure(state, caps, binding);
+      assert(failed.job?.phase === "FAILED" && failed.job.verified === null);
+      assert(!h.privateMap.has(GATE_PATH) && retired);
+      assert(h.privateMap.has(path) && h.store.removed.length === 0);
+      assert(h.installs.length === 0 && launches === 0);
+      assert(
+        await previewBackupV2Failure(failed, h.deps, binding) ===
+          "B2_FAILURE_BINDING_PROVED",
+      );
+      const refused = await previewBackupV2Failure(failed, h.deps, {
+        ...binding,
+        invocationId: "f".repeat(32),
+      }).then(() => false, () => true);
+      assert(refused);
+      busyDryCheck = true;
+      assert(
+        await previewBackupV2Failure(failed, h.deps, binding).then(
+          () => false,
+          () => true,
+        ),
+      );
+      busyDryCheck = false;
+    }
+    const first = await runBackupV2ControllerCycle(h.deps, trap);
+    const second = await runBackupV2ControllerCycle(h.deps, trap);
+    const next = await h.deps.private.read<BackupV2ControllerState>(
+      CONTROLLER_STATE_PATH,
+    );
+    assert(first.status === "WORKER" && second.status === "WORKER");
+    assert(nativeStops === (oldGateCleared ? 0 : 1) && resets === 1);
+    assert(first.jobId === second.jobId && first.jobId !== request.jobId);
+    assert(first.generation !== request.captureId && Number(launches) === 1);
+    assert(next?.job?.settings.envelope.request.sourceRevision === REVISION);
+    assert(next?.job?.workerGate.gateId !== gateId);
+    assert(next?.job?.verifierGate.gateId !== verifierGate.gateId);
+    assert(JSON.stringify(next?.catalog) === JSON.stringify(state.catalog));
+    assert(h.privateMap.has(path) && h.store.removed.length === 0);
+
+    if (entry === "scheduled-clear") {
+      const retained = h.privateMap.get(path);
+      assert([...h.privateMap.keys()].some((key) =>
+        key.startsWith(
+          path + ".prior-",
+        )
+      ));
+      const attemptId = requestStatus.activeRoleAttempt!.attemptId,
+        putId = "98ed423f-9269-41c1-a063-5bf049af05c1",
+        intent = {
+          captureId: request.captureId,
+          role: "root",
+          attemptId,
+          kind: "data",
+          ordinal: 0,
+          offset: 0,
+          putId,
+          createdAtUtc: failedAt,
+          name: backupV2ObjectName(
+            request.captureId,
+            attemptId,
+            "data",
+            0,
+            putId,
+          ),
+          slot: {
+            index: 0,
+            path: "/var/tmp/arch-vps-file-backup/" + request.captureId +
+              "/slot",
+            device: 1,
+            inode: 2,
+            bytes: 17,
+            sha1: "a".repeat(40),
+            sha256: nativeDigest,
+            uid: 0,
+            mode: 384,
+            links: 1,
+          },
+        };
+      const census = harness({
+        now: new Date("2026-12-04T20:00:00Z"),
+        seedPrivate(map) {
+          map.set(path, retained);
+        },
+        rootResponder(script) {
+          let stdout = "";
+          if (script.includes("echo SOURCE_IDLE")) stdout = "SOURCE_IDLE";
+          if (script.includes("discoverBackupV2UnresolvedPuts")) {
+            stdout = JSON.stringify({
+              sourceBootId,
+              gates: [gate],
+              unresolvedPuts: [intent],
+            });
+          }
+          if (script.includes("observeBackupV2Kernel")) {
+            stdout = JSON.stringify({
+              sourceBootId,
+              unit: "ABSENT",
+              identity: null,
+              status: null,
+              resultBytes: null,
+              tree: null,
+            });
+          }
+          return { code: 0, stdout, stderr: "" };
+        },
+      });
+      census.deps.remote.source = h.deps.remote.source;
+      await runBackupV2RetentionCycle(
+        { ...next!, job: null },
+        census.deps,
+        realBackupV2ControllerCapabilities(census.deps, trap),
+        "plan",
+        {
+          proveIdle: () => Promise.resolve(),
+          installRuntime: () => Promise.resolve(),
+          readPlan: () => Promise.resolve(),
+        },
+      );
+      const maintenance = await census.deps.private.read<
+        BackupV2RetentionControl
+      >(
+        B2_RETENTION_CONTROL_PATH,
+      );
+      assert(
+        maintenance?.input.snapshot.jobs.some((job) =>
+          job.captureId === request.captureId &&
+          job.custody === "SETTLED_UNACCEPTED"
+        ),
+      );
+      assert(
+        maintenance?.input.snapshot.protection.unresolvedPuts[0].name ===
+          intent.name,
+      );
+      assert(
+        JSON.stringify(maintenance?.input.snapshot.catalog) ===
+            JSON.stringify(state.catalog) && census.store.removed.length === 0,
+      );
+    }
   }
 });
 
