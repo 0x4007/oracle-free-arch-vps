@@ -1,5 +1,11 @@
 import { ociBackupOperations } from "../scripts/oci-backup-operations.ts";
-import { OnlineBackupRetryableError } from "../scripts/weekly-backup.ts";
+import {
+  newBackupJournal,
+  OnlineBackupRetryableError,
+  runBackupCycle,
+} from "../scripts/weekly-backup.ts";
+import { backupGuestControl } from "../scripts/backup-guest.ts";
+import { BACKUP_SOURCE_SERVICES } from "../scripts/online-backup-contract.ts";
 import type { BackupInventoryConfig } from "../scripts/oci-backup-inventory.ts";
 import type {
   CommandResult,
@@ -578,4 +584,89 @@ Deno.test("final creation inventory refuses exhausted replacement headroom", asy
       args.includes("volume-group-backup") && args.includes("create")
     ),
   );
+});
+
+Deno.test("final OCI creation inventory follows retry custody and the six guest service reads", async () => {
+  for (const drift of ["slots", "group"] as const) {
+    const state = createState();
+    state.bootBackups = [member("boot", "old-boot", null)];
+    state.rootBackups = [member("root", "old-root", null)];
+    const selected = policy();
+    const trace: string[] = [];
+    const base = runnerFor(state);
+    const ops = operations(state, selected, (command, args) => {
+      if (args.includes("region-subscription")) trace.push("OCI inventory");
+      return base(command, args);
+    });
+    const guestProbes: string[] = [];
+    ops.observeSource = backupGuestControl(
+      {
+        host: "codex@vps.pavlovcik.com",
+        rootUuid: "11111111-1111-1111-1111-111111111111",
+        stagingUuid: "22222222-2222-2222-2222-222222222222",
+      },
+      (command, args) => {
+        assert(command === "ssh");
+        const probe = args.at(-1)!;
+        trace.push("guest");
+        guestProbes.push(probe);
+        if (drift === "group" && guestProbes.length === 7) {
+          state.sourceVolumeIds[1] = "changed-root";
+        }
+        const stdout = probe.includes("boot_id")
+          ? "11111111-1111-1111-1111-111111111111"
+          : `ActiveState=active\nInvocationID=${"a".repeat(32)}`;
+        return Promise.resolve({ code: 0, stdout, stderr: "" });
+      },
+    ).observeSource;
+    const journal = newBackupJournal(selected, ops.now());
+    journal.requiresSourceIdleProof = true;
+    let custodyChecks = 0;
+    let caught: unknown;
+    try {
+      await runBackupCycle(selected, journal, ops, {
+        proveRetrySourceIdle: () => {
+          trace.push("source custody");
+          if (++custodyChecks === 2 && drift === "slots") {
+            state.bootBackups.push(
+              member("boot", "other-backup-1", null),
+              member("boot", "other-backup-2", null),
+            );
+          }
+          return Promise.resolve();
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    assert(caught instanceof Error, drift);
+    assert(
+      caught.message === (drift === "slots"
+        ? "Two free backup slots are unavailable at final creation check"
+        : "Source volume group does not bind exactly both source volumes"),
+      caught.message,
+    );
+    assert(
+      trace.join(",") === [
+        "OCI inventory",
+        "source custody",
+        "OCI inventory",
+        "source custody",
+        ...Array(7).fill("guest"),
+        "OCI inventory",
+      ].join(","),
+      trace.join(","),
+    );
+    assert(
+      BACKUP_SOURCE_SERVICES.every(({ unit }) =>
+        guestProbes.some((probe) =>
+          probe.includes(unit) && probe.includes("InvocationID")
+        )
+      ),
+    );
+    assert(journal.volumeGroupBackupIntent === undefined, drift);
+    assert(!state.calls.some((args) =>
+      args.includes("create") || args.includes("delete")
+    ), drift);
+  }
 });

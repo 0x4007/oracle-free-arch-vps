@@ -5,7 +5,7 @@ import {
   proveBackupRetrySourceIdle,
   type RuntimeConfig,
   type RuntimeState,
-} from "./backup-runtime.ts";
+} from "./backup-runtime-core.ts";
 import { assertBackblazeLaunchAllowed } from "./backblaze-controller-contract.ts";
 import { backupControllerEvidence } from "./backup-controller-evidence.ts";
 import { backupGuestControl } from "./backup-guest.ts";

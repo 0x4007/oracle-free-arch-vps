@@ -411,9 +411,8 @@ export function ociBackupOperations(
       if (!/^\d{8}T\d{6}Z$/.test(suffix)) {
         throw new Error("Invalid backup suffix");
       }
-      // This is the final source/group/attachment check before mutation. It
-      // also gives an ambiguous provider response a complete inventory to
-      // reconcile, rather than blindly issuing a second create.
+      // The caller has finished the source idle and guest observations. Read
+      // fresh source, group and capacity before authorizing durable intent.
       const inventory = await sourceInventory("backing-up");
       if (inventory.totals.backups + 2 > (policy.allowFifthSlot ? 5 : 4)) {
         throw new OnlineBackupBlockedError(

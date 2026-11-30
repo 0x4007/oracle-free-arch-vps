@@ -902,6 +902,94 @@ Deno.test("reopening refuses changed backup limits on both sides of a journal in
   }
 });
 
+Deno.test("retry CREATE revalidates the current OCI approval, targets and limits", async () => {
+  const changedSource = { ...source, rootVolumeId: "other-root" };
+  const cases: [string, (config: RuntimeConfig) => unknown][] = [
+    [
+      "revoked approval",
+      ({ policy, ...config }) => ({
+        ...config,
+        policy: { ...policy, standingApproval: undefined },
+      }),
+    ],
+    [
+      "replaced approval",
+      (config) => {
+        config.policy.standingApproval.approvedAtUtc =
+          "2026-09-06T08:00:00.000Z";
+        return config;
+      },
+    ],
+    ["changed config source", (config) => ({ ...config, source: changedSource })],
+    [
+      "changed approved source",
+      (config) => ({
+        ...config,
+        source: changedSource,
+        policy: {
+          ...config.policy,
+          source: changedSource,
+          standingApproval: {
+            ...config.policy.standingApproval,
+            source: changedSource,
+          },
+        },
+      }),
+    ],
+    [
+      "changed config group",
+      (config) => ({ ...config, volumeGroupId: "other-group" }),
+    ],
+    [
+      "changed approved group",
+      (config) => ({
+        ...config,
+        volumeGroupId: "other-group",
+        policy: { ...config.policy, volumeGroupId: "other-group" },
+      }),
+    ],
+    [
+      "changed OCI profile",
+      (config) => ({ ...config, ociProfile: "OTHER" }),
+    ],
+    [
+      "changed slot allowance",
+      (config) => {
+        config.policy.allowFifthSlot = !config.policy.allowFifthSlot;
+        return config;
+      },
+    ],
+  ];
+  for (const [change, replace] of cases) {
+    for (const afterIntent of [false, true]) {
+      const t = scheduledRetryFixture("2026-09-07T08:00:00.000Z");
+      // A transport failure has no service-specific source-idle requirement.
+      t.runtime.cycle.retry!.disposition = "retryable";
+      t.runtime.cycle.failure = "OCI inventory transport failed";
+      const updateAuthority = () => {
+        t.records.set(configPath, replace(structuredClone(t.config)));
+      };
+      if (afterIntent) t.behavior.afterIntentSave = updateAuthority;
+      else t.behavior.beforeFinalRead = updateAuthority;
+      await rejects(t.run, change);
+      const saved = t.records.get(runtimePath) as RuntimeState;
+      assert(saved.cycle.requiresSourceIdleProof === undefined, change);
+      assert(saved.cycle.retry?.disposition === "blocked", change);
+      assert(
+        saved.cycle.failure === (change === "changed slot allowance"
+          ? "Current backup limits differ from the retry policy"
+          : "Current OCI approval differs from the pending capture"),
+        change,
+      );
+      assert(
+        saved.cycle.volumeGroupBackupIntent === (afterIntent ? false : undefined),
+        change,
+      );
+      assert(!t.f.calls.some((call) => /^(create|delete)/.test(call)), change);
+    }
+  }
+});
+
 Deno.test("final OCI inventory preserves the verified provider slot ceiling", async () => {
   const t = scheduledRetryFixture("2026-09-07T08:00:00.000Z");
   t.f.state.freeBackupLimit = 4;

@@ -239,7 +239,7 @@ export interface BackupRunControl {
   afterCycle?: (cycle: BackupJournal) => Promise<void>;
 }
 
-function equalSource(a: BackupSource, b: BackupSource): boolean {
+export function equalBackupSource(a: BackupSource, b: BackupSource): boolean {
   return Object.keys(a).length === SOURCE_KEYS.length &&
     SOURCE_KEYS.every((key) =>
       typeof a[key] === "string" && a[key] !== "" && a[key] === b[key]
@@ -279,7 +279,7 @@ export function validateStandingApproval(
     policy.standingApproval.exactOperation !==
       "weekly paired backup rotation" ||
     approvedAt > now.getTime() ||
-    !equalSource(policy.source, policy.standingApproval.source) ||
+    !equalBackupSource(policy.source, policy.standingApproval.source) ||
     !validId(policy.volumeGroupId)
   ) {
     throw new Error("Standing backup approval does not bind the exact source");
@@ -536,7 +536,7 @@ function sourceProof(
   retiring = false,
 ): void {
   if (
-    !equalSource(current.source, policy.source) ||
+    !equalBackupSource(current.source, policy.source) ||
     !current.sourceAttachmentsProved ||
     !current.writersAbsent ||
     !current.sourceVolumeGroupProved ||
@@ -772,7 +772,7 @@ export async function runBackupCycle(
     ].includes(journal.phase)
   ) throw new Error("Backup journal has an unknown online phase");
   if (
-    !equalSource(journal.source, policy.source) ||
+    !equalBackupSource(journal.source, policy.source) ||
     !equalPair(journal.previousPair, policy.acceptedPair) ||
     !SUFFIX_PATTERN.test(journal.suffix) ||
     journal.suffix === journal.previousPair.suffix
@@ -891,6 +891,10 @@ export async function runBackupCycle(
             "backing-up",
           );
         }
+        // The last OCI inventory must follow the slow source observations.
+        await proveRetrySourceIdle("backing-up");
+        const before = await ops.observeSource();
+        continuity(before);
         groupBackupId = await ops.createBackupGroup(
           journal.suffix,
           async (inventory) => {
@@ -903,9 +907,6 @@ export async function runBackupCycle(
                 "backing-up",
               );
             }
-            await proveRetrySourceIdle("backing-up");
-            const before = await ops.observeSource();
-            continuity(before);
             await control.beforeCapture?.(journal, inventory);
             // The final reads and authorization precede the durable intent.
             // A lost CREATE response keeps it for exact reconciliation.
