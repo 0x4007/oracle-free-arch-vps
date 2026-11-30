@@ -117,6 +117,7 @@ import {
   type BackblazeReportReason,
   backblazeReportReason,
   type BackblazeReportReasonFields,
+  type BackblazeRetryReport,
   backupReportProvenance,
   reasonForBackblazeError,
   withBackblazeReportReason,
@@ -4381,6 +4382,7 @@ export interface BackblazeRunReport extends BackblazeMaintenanceResult {
   jobId?: string;
   generation?: string;
   detail?: string;
+  captureRetry?: BackblazeRetryReport;
   maintenance?: BackblazeMaintenanceReports;
 }
 

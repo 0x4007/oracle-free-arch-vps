@@ -159,6 +159,30 @@ Deno.test("bridge properties retain finite main-only notify custody and Pi caps"
   throws(() => backupV2BridgeUnitProperties(Infinity));
 });
 
+Deno.test("bridge keeps decoding verification alive beyond 24 hours and then stops on a stall", async () => {
+  const f = fixture();
+  const bridge = new BackupV2BridgeKeeper(keeper, binding, {
+    notificationGraceMs: 60_000,
+    progressGraceMs: 120_000,
+    retryGraceMs: 6 * 3_600_000,
+    operationTimeoutMs: 45_000,
+    maximumObservationAgeMs: 5000,
+  }, f.caps);
+  equal((await bridge.start()).state, "ACTIVE");
+  const lastProgressMs = 25 * 3_600_000;
+  for (let ms = 30_000; ms <= lastProgressMs; ms += 30_000) {
+    f.advance(ms);
+    f.sample.progress.decodedBytes = ms;
+    equal((await bridge.poll()).state, "ACTIVE");
+  }
+  f.advance(lastProgressMs + 60_000);
+  equal((await bridge.poll()).state, "ACTIVE");
+  f.advance(lastProgressMs + 120_000);
+  const stopped = await bridge.poll();
+  equal(stopped.state, "CLOSED");
+  equal(stopped.reason, "LEASE_EXPIRED");
+});
+
 Deno.test("bridge refuses wrong request, generation, boot, default and foreign socket boundaries", () => {
   for (
     const mutate of [

@@ -11,6 +11,8 @@ import {
   backblazeReportExplanation,
   type BackblazeReportReason,
   backblazeReportReason,
+  type BackblazeRetryReport,
+  backblazeRetryReport,
   backupReportErrorReason,
   backupReportInvocationId,
   backupReportProvenance,
@@ -93,6 +95,7 @@ export interface BackupAlertObservation {
   retention?: RetentionAlertEvidence;
   reportReason?: BackblazeReportReason;
   oracleRetry?: OracleRetryAlertBinding;
+  captureRetry?: BackblazeRetryReport;
   outstandingDamage?: { captureIds: string[]; total: number };
   invocationId?: string;
   stopPost?: true;
@@ -110,6 +113,7 @@ interface AlertRecord {
   retention?: RetentionAlertEvidence;
   reportReason?: BackblazeReportReason;
   oracleRetry?: OracleRetryAlertBinding;
+  captureRetry?: BackblazeRetryReport;
   outstandingDamage?: BackupAlertObservation["outstandingDamage"];
   invocationId?: string;
 }
@@ -145,6 +149,7 @@ export function backupAlertReason(
 export function backblazeScheduledOutcome(
   report: Parameters<typeof backupRetentionAlert>[0] & {
     reportWriteError?: unknown;
+    captureRetry?: unknown;
   },
 ): BackupAlertOutcome {
   if (report.reportWriteError) return "B2_BACKUP_FAILED";
@@ -378,6 +383,7 @@ function updateLedger(
       retention,
       reportReason,
       oracleRetry,
+      captureRetry,
       outstandingDamage,
       invocationId: rawInvocationId,
       stopPost,
@@ -452,6 +458,9 @@ function updateLedger(
     const binding = stream === "oracle-scheduled"
       ? retryBinding(oracleRetry)
       : undefined;
+    const retry = stream === "backblaze-scheduled" && !healthy
+      ? backblazeRetryReport(captureRetry)
+      : undefined;
     const diagnostic = knownBackupReportReason(reportReason);
     const status = healthy
       ? "BACKUP_RECOVERED"
@@ -467,6 +476,8 @@ function updateLedger(
         (diagnostic !== undefined || stopPost) &&
           diagnostic !== previous.reportReason ||
         stopPost && status !== previous.status ||
+        retry !== undefined &&
+          JSON.stringify(retry) !== JSON.stringify(previous.captureRetry) ||
         outstandingDamage !== undefined &&
           JSON.stringify(outstandingDamage) !==
             JSON.stringify(previous.outstandingDamage)
@@ -481,6 +492,7 @@ function updateLedger(
       attempts: 0,
       ...(diagnostic ? { reportReason: diagnostic } : {}),
       ...(binding ? { oracleRetry: binding } : {}),
+      ...(retry ? { captureRetry: retry } : {}),
       ...(outstandingDamage ? { outstandingDamage } : {}),
       ...(invocationId ? { invocationId } : {}),
     });
@@ -509,11 +521,17 @@ async function publishAlert(
   const damaged = summary?.damagedCaptureIds ?? damage?.captureIds ?? [];
   const total = record.retention?.damagedTotal ?? priorDamage?.total;
   const reportReason = knownBackupReportReason(record.reportReason);
+  const retry = backblazeRetryReport(record.captureRetry);
   const message = [
     `${service} ${reason} ${timestamp}`,
     ...(reportReason
       ? [
         `${reportReason} ${backblazeReportExplanation(reportReason).message}`,
+      ]
+      : []),
+    ...(retry
+      ? [
+        `Weekly capture attempt ${retry.attempts} (${retry.periodKey}). Earliest retry ${retry.nextAttemptAtUtc}.`,
       ]
       : []),
     ...(summary ? [retentionAlertSummary(summary)] : []),
@@ -650,7 +668,8 @@ async function saveScheduledDiagnostic(
   observation: BackupAlertObservation & { stream: ScheduledReportProducer },
   write = writePrivateJson,
 ): Promise<void> {
-  const { stream, outcome, reportReason, oracleRetry } = observation;
+  const { stream, outcome, reportReason, oracleRetry, captureRetry } =
+    observation;
   if (
     !observation.invocationId ||
     (stream === "oracle-scheduled" &&
@@ -662,6 +681,7 @@ async function saveScheduledDiagnostic(
     healthy: outcome === "HEALTHY",
     reason: knownBackupReportReason(reportReason),
     oracleRetry: retryBinding(oracleRetry),
+    captureRetry: backblazeRetryReport(captureRetry),
   });
 }
 
@@ -679,6 +699,7 @@ export function saveBackblazeScheduledDiagnostic(
     reportReason: outcome === "HEALTHY" || outcome === "DEFERRED"
       ? undefined
       : knownBackupReportReason(report.reason),
+    captureRetry: backblazeRetryReport(report.captureRetry),
   }, write);
 }
 
@@ -700,12 +721,14 @@ export async function runWithBackupAlert<T>(
     reportReason?: BackblazeReportReason,
     oracleRetry?: OracleRetryAlertBinding,
     extra?: BackupAlertObservation,
+    captureRetry?: BackblazeRetryReport,
   ) => {
     const observation = {
       stream,
       outcome,
       reportReason,
       oracleRetry,
+      captureRetry,
       invocationId,
     };
     await saveScheduledDiagnostic(observation, write).catch(() =>
@@ -736,6 +759,10 @@ export async function runWithBackupAlert<T>(
       : knownBackupReportReason(resultReason?.(result)),
     undefined,
     extra?.(result),
+    stream === "backblaze-scheduled" && result && typeof result === "object" &&
+      "captureRetry" in result
+      ? backblazeRetryReport(result.captureRetry)
+      : undefined,
   );
   return result;
 }
@@ -785,6 +812,9 @@ export async function scheduledStopPostObservation(
         reportReason: knownBackupReportReason(report.reason),
         oracleRetry: stream === "oracle-scheduled"
           ? retryBinding(report.oracleRetry)
+          : undefined,
+        captureRetry: stream === "backblaze-scheduled"
+          ? backblazeRetryReport(report.captureRetry)
           : undefined,
         stopPost: true,
       };

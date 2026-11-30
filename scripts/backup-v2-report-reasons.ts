@@ -309,6 +309,30 @@ export interface BackblazeReportReasonFields {
   reportWriteError?: "B2_REPORT_WRITE_FAILED";
 }
 
+export interface BackblazeRetryReport {
+  periodKey: string;
+  attempts: number;
+  nextAttemptAtUtc: string;
+}
+
+/** Allow only the retry counters and UTC time into shared notifications. */
+export function backblazeRetryReport(
+  value: unknown,
+): BackblazeRetryReport | undefined {
+  if (!value || typeof value !== "object") return;
+  const { periodKey, attempts, nextAttemptAtUtc } = value as Partial<
+    BackblazeRetryReport
+  >;
+  if (
+    typeof periodKey !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(periodKey) ||
+    typeof attempts !== "number" || !Number.isSafeInteger(attempts) ||
+    attempts < 1 || attempts > 64 || typeof nextAttemptAtUtc !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(nextAttemptAtUtc) ||
+    !Number.isFinite(Date.parse(nextAttemptAtUtc))
+  ) return;
+  return { periodKey, attempts, nextAttemptAtUtc };
+}
+
 const oracleFailures = new Map<string, BackblazeReportReason>([
   [
     "ORACLE_RETIREMENT_APPROVAL_UNPROVED",

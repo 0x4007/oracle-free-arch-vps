@@ -4,7 +4,12 @@ import {
   createBackupV2RuntimeLease,
   validateBackupV2RuntimeLeaseText,
 } from "../scripts/backup-v2-runtime-lease.ts";
-import type { BackupV2SupervisorIdentity } from "../scripts/backup-v2-supervisor.ts";
+import {
+  BackupV2Supervisor,
+  type BackupV2SupervisorIdentity,
+  backupV2SupervisorUnitProperties,
+} from "../scripts/backup-v2-supervisor.ts";
+import { BackupV2WorkerProgress } from "../scripts/backup-v2-worker.ts";
 import { GATE_BACKUP_CGROUP_ROOT } from "../scripts/backblaze-controller-contract.ts";
 
 function equal(actual: unknown, expected: unknown) {
@@ -79,6 +84,116 @@ Deno.test("reload lease projects a process-relative deadline onto actual kernel 
     ),
     true,
   );
+});
+
+Deno.test("source notify and reload leases roll with capture and verifier work beyond 24 hours", async () => {
+  const notificationGraceMs = 30_000;
+  const progressGraceMs = 300_000;
+  const intervalMs = 20_000;
+  const lastWorkMs = 25 * 3_600_000;
+  const runtimeMs = Number(
+    backupV2SupervisorUnitProperties(notificationGraceMs).RuntimeMaxSec
+      .replace(/ms$/, ""),
+  );
+  for (const kind of ["worker", "verify"] as const) {
+    const name = unitName.replace("-worker-", `-${kind}-`);
+    const source = {
+      ...identity,
+      unitName: name,
+      cgroup: `${GATE_BACKUP_CGROUP_ROOT}/${name}`,
+    };
+    const { state, caps } = fixture();
+    state.identity = source;
+    state.now = 0;
+    state.kernel = state.activation;
+    let nativeExpiry = state.activation + BigInt(runtimeMs * 1000);
+    let reloadExpiry = nativeExpiry;
+    const work = new BackupV2WorkerProgress();
+    const activeRole = {
+      role: "root" as const,
+      attemptId: "00000000-0000-4000-8000-000000000003",
+    };
+    const supervisor = new BackupV2Supervisor(source, {
+      startupGraceMs: progressGraceMs,
+      progressGraceMs,
+      notificationGraceMs,
+      observationTimeoutMs: 5000,
+      maximumObservationAgeMs: 5000,
+      productionWriterMarginBytes: 512 * 1024 ** 2,
+      minimumFreeInodes: 256,
+      maximumSourceHeldDeletedBytes: 768 * 1024 ** 2,
+    }, {
+      now: caps.now,
+      notifier: {
+        ready() {},
+        extend(usec) {
+          equal(state.kernel < nativeExpiry, true);
+          const nextExpiry = state.kernel + BigInt(usec);
+          equal(reloadExpiry, nextExpiry);
+          nativeExpiry = nextExpiry > nativeExpiry ? nextExpiry : nativeExpiry;
+        },
+        stopping() {},
+        close() {},
+      },
+      persistRuntimeLease: createBackupV2RuntimeLease(source, {
+        ...caps,
+        persist(text) {
+          validateBackupV2RuntimeLeaseText(text, source);
+          const duration = /^RuntimeMaxSec=(\d+)us$/m.exec(text)![1];
+          reloadExpiry = state.activation + BigInt(duration);
+          return Promise.resolve();
+        },
+      }),
+      observe: () =>
+        Promise.resolve({
+          identity: source,
+          progress: work.snapshot(state.now),
+          capacity: {
+            observedMonotonicMs: state.now,
+            availableBytes: 2 * 1024 ** 3,
+            freeInodes: 10_000,
+            allocatedWorkspaceBytes: 0,
+            workspaceHeldDeletedBytes: 0,
+            sourceHeldDeletedBytes: 0,
+          },
+        }),
+    });
+    const advance = (ms: number) => {
+      state.now = ms;
+      state.kernel = state.activation + BigInt(ms * 1000);
+    };
+    for (let ms = 0; ms <= lastWorkMs; ms += intervalMs) {
+      advance(ms);
+      if (kind === "worker") {
+        work.capture(
+          { role: "root", kind: "source", bytes: ms, members: 0 },
+          activeRole,
+        );
+      } else {
+        work.verification({
+          role: "root",
+          pass: 1,
+          kind: "decoded",
+          bytes: ms,
+        });
+      }
+      equal((await supervisor.poll()).action, "renew");
+      equal(nativeExpiry, state.kernel + BigInt(runtimeMs * 1000));
+    }
+    const stallAt = lastWorkMs + progressGraceMs;
+    equal(supervisor.window().usefulProgressExpiresAtMs, stallAt);
+    for (let ms = lastWorkMs + intervalMs; ms < stallAt; ms += intervalMs) {
+      advance(ms);
+      equal((await supervisor.poll()).action, "renew");
+      equal(supervisor.window().usefulProgressExpiresAtMs, stallAt);
+    }
+    advance(stallAt);
+    const expired = await supervisor.poll();
+    equal(expired.action, "cancel");
+    equal(expired.action === "cancel" && expired.reason, "LEASE_EXPIRED");
+    equal(nativeExpiry, state.kernel);
+    equal(reloadExpiry, nativeExpiry);
+  }
 });
 
 Deno.test("READY barrier ignores an old inactive activation and binds the processed running activation", async () => {

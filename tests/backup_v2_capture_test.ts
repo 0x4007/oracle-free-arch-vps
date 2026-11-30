@@ -41,6 +41,7 @@ import {
   openBackupV2UploadJournal,
 } from "../scripts/backup-v2-upload.ts";
 import { type BackupV2ObjectStore } from "../scripts/backup-v2-contract.ts";
+import { classifyBackupV2Failure } from "../scripts/backup-v2-supervisor.ts";
 import { sourceConfigSha256 } from "../scripts/backblaze-source-worker.ts";
 import { shellQuote } from "../scripts/backup-guest.ts";
 
@@ -395,6 +396,54 @@ Deno.test("v2 drift classification rejects shrink, unreadable, unknown and cold-
     0,
   );
 });
+Deno.test("v2 live root records GNU tar disappearances as drift alongside existing warnings", () => {
+  const changed = 'tar: "./live-file": file changed as we read it\n';
+  const removed = 'tar: "./departed-file": File removed before we read it\n';
+  const socket = 'tar: "./runtime.sock": socket ignored\n';
+  const boundary =
+    'tar: "./other/": file is on a different filesystem; not dumped\n';
+  const mixed = socket.repeat(22) + changed.repeat(5) + boundary.repeat(3) +
+    removed.repeat(2);
+  equals(classifyBackupV2TarDiagnostics("root", 1, mixed), {
+    tarExitCode: 1,
+    driftRecords: 7,
+    driftSha256: hash(changed.repeat(5) + removed.repeat(2)),
+  });
+  equals(classifyBackupV2TarDiagnostics("root", 1, removed).driftRecords, 1);
+  for (const role of [...ROLE_ORDER, "recovery"] as const) {
+    if (role === "root") continue;
+    throws(() => classifyBackupV2TarDiagnostics(role, 0, removed));
+    throws(() => classifyBackupV2TarDiagnostics(role, 1, removed));
+  }
+  throws(() => classifyBackupV2TarDiagnostics("root", 2, mixed));
+  throws(() =>
+    classifyBackupV2TarDiagnostics(
+      "root",
+      1,
+      mixed + 'tar: "./bad": Cannot stat: No such file or directory\n',
+    )
+  );
+});
+
+Deno.test("v2 rejected tar diagnostics attach only a fixed classifier code to failure evidence", () => {
+  const privatePath = "./sample-path-not-for-failure-evidence";
+  try {
+    classifyBackupV2TarDiagnostics(
+      "root",
+      1,
+      `tar: "${privatePath}": File removed before we read it: unexpected detail\n`,
+    );
+  } catch (error) {
+    equals(classifyBackupV2Failure(error), {
+      errorClass: "BackupV2TarDiagnosticError",
+      kind: "TAR_UNCLASSIFIED_DIAGNOSTIC",
+    });
+    assert(!String(error).includes(privatePath));
+    return;
+  }
+  throw new Error("Expected rejection");
+});
+
 Deno.test("v2 one-filesystem boundaries do not count as drift or mask fatal diagnostics", () => {
   const boundary = [
     'tar: "./efi/": file is on a different filesystem; not dumped',

@@ -6,6 +6,7 @@ import {
   ROLE_ORDER,
 } from "../scripts/backblaze-capture.ts";
 import {
+  B2_REPORT_PATH,
   buildRequestEnvelope,
   CONTROLLER_STATE_PATH,
   type ControllerState,
@@ -54,6 +55,7 @@ import {
   backupRuntimeCatalog,
   type BackupV2ControllerCapabilities,
   type BackupV2ControllerObservation,
+  backupV2ControllerReport,
   type BackupV2ControllerState,
   backupV2LaunchArguments,
   backupV2ObservationProgram,
@@ -66,11 +68,16 @@ import {
   collectBackupV2Release,
   copyBackupV2Protection,
   realBackupV2ControllerCapabilities,
+  reconcileBackupV2Failure,
   resumeBackupV2ControllerJob,
+  runBackupV2ControllerCycle,
   runBackupV2RetentionCycle,
   stepBackupV2Controller,
   validateBackupV2ControllerState,
 } from "../scripts/backup-v2-controller.ts";
+import { ONLINE_RETRY_POLICY } from "../scripts/online-backup-contract.ts";
+import { runScheduledBackblaze } from "../scripts/scheduled-backblaze-file-backup.ts";
+import { notifyBackupAlerts } from "../scripts/backup-mac-alert.ts";
 import { proveBackupRetrySourceIdle } from "../scripts/backup-runtime.ts";
 import { createBackupV2InventorySummary } from "../scripts/backup-v2-inventory.ts";
 import {
@@ -110,9 +117,17 @@ const uuid = (n: number) =>
 const START = "2026-10-18T10:00:00.000Z",
   END = "2026-10-18T10:01:00.000Z",
   SHA = "a".repeat(64);
-function settings(requestedAtUtc = START): BackupV2WorkerSettings {
+function settings(
+  requestedAtUtc = START,
+  {
+    jobUuid = uuid(1),
+    periodKey = "2026-10-18",
+    sourceRevision = "a".repeat(40),
+    gateIndex = 2,
+  } = {},
+): BackupV2WorkerSettings {
   const captureSettings: CaptureSettings = {
-    generation: `generation-${uuid(1)}`,
+    generation: `generation-${jobUuid}`,
     recipientFile: "/fixture/recipient.asc",
     recipientSha256: SHA,
     recipientFingerprint: "A".repeat(40),
@@ -137,11 +152,11 @@ function settings(requestedAtUtc = START): BackupV2WorkerSettings {
     schemaVersion: 2,
     format: "backup-v2",
     profile: BACKUP_V2_PROFILE_ID,
-    jobId: `job-${uuid(1)}`,
+    jobId: `job-${jobUuid}`,
     captureId: captureSettings.generation,
-    periodKey: "2026-10-18",
+    periodKey,
     requestedAtUtc,
-    sourceRevision: "a".repeat(40),
+    sourceRevision,
     sourceConfigSha256: backupV2SourceConfigSha256(captureSettings),
     recipientSha256: SHA,
     recipientFingerprint: "A".repeat(40),
@@ -155,7 +170,7 @@ function settings(requestedAtUtc = START): BackupV2WorkerSettings {
     gateId: uuid(n),
     sourceBootId: uuid(5),
     kind,
-    unitName: `arch-vps-b2-v2-${kind}-${uuid(1)}-${uuid(n)}.service`,
+    unitName: `arch-vps-b2-v2-${kind}-${jobUuid}-${uuid(n)}.service`,
     custody: null,
     state: "PENDING",
     remoteHost: GATE_REMOTE_HOST,
@@ -174,16 +189,16 @@ function settings(requestedAtUtc = START): BackupV2WorkerSettings {
       bucketId: "fixture",
       bucketName: "pavlovcik-arch-vps-backups",
     },
-    workerGate: gate("worker", 2),
-    verifierGate: gate("verify", 3),
-    publicationAttemptId: uuid(4),
+    workerGate: gate("worker", gateIndex),
+    verifierGate: gate("verify", gateIndex + 1),
+    publicationAttemptId: uuid(gateIndex + 2),
   });
 }
 function bound(gate: BackupV2Gate): BackupV2Gate {
   return {
     ...gate,
     state: "ACTIVE",
-    updatedAtUtc: END,
+    updatedAtUtc: gate.updatedAtUtc > END ? gate.updatedAtUtc : END,
     custody: {
       unitName: gate.unitName,
       invocationId: (gate.kind === "worker" ? "1" : "2").repeat(32),
@@ -223,6 +238,8 @@ function status(
   phase: BackupV2Status["phase"],
   bytes: Uint8Array | null = null,
 ): BackupV2Status {
+  const startedAtUtc = gate.createdAtUtc;
+  const updatedAtUtc = gate.updatedAtUtc > END ? gate.updatedAtUtc : END;
   return {
     schemaVersion: 2,
     format: "backup-v2",
@@ -233,9 +250,9 @@ function status(
     kind: gate.kind,
     phase,
     activeRoleAttempt: null,
-    startedAtUtc: START,
-    updatedAtUtc: END,
-    finishedAtUtc: bytes ? END : null,
+    startedAtUtc,
+    updatedAtUtc,
+    finishedAtUtc: bytes || phase === "FAILED" ? updatedAtUtc : null,
     progress: {
       phase,
       observedMonotonicMs: 10,
@@ -404,6 +421,7 @@ function fixture() {
   const calls: string[] = [],
     journal: string[] = [],
     cleared = new Set<string>(),
+    archives = new Map<string, unknown>(),
     saved: BackupV2ControllerState[] = [];
   const deps: BackupV2ControllerCapabilities = {
     now: () => new Date(END),
@@ -411,9 +429,14 @@ function fixture() {
     persist: async (s) => {
       saved.push(structuredClone(s));
     },
-    archive: async () => {
+    archive: async (state) => {
       calls.push("archive");
+      archives.set(
+        backupV2ArtifactSha256(backupV2ArtifactBytes(state)),
+        structuredClone(state),
+      );
     },
+    predecessor: async (sha256) => structuredClone(archives.get(sha256)),
     gate: {
       read: async () => live,
       replace: async (expected, next) => {
@@ -454,6 +477,13 @@ function fixture() {
         reason: "SOURCE_CANCELLATION_UNSETTLED",
       };
     },
+    failure: {
+      adopt: async () => false,
+      inspect: async () => null,
+      settle: async () => {},
+      proved: async () => false,
+      retire: async () => {},
+    },
     bridge: { ensure: async () => bridge, close: async () => close },
   };
   return {
@@ -461,6 +491,7 @@ function fixture() {
     calls,
     journal,
     saved,
+    archives,
     set live(value: BackupV2Gate | null) {
       live = value;
     },
@@ -748,6 +779,38 @@ Deno.test("bridge snapshot crossing clean verifier exit is recoverable on a late
   equal(f.live, null);
 });
 
+Deno.test("fresh advancing verifier custody recovers the same invocation after a transient bridge refusal", async () => {
+  let { f, state, gate } = await verifying();
+  f.observation = { ...f.observation, status: status(gate, "VERIFYING") };
+  f.bridge = {
+    state: "CANCELLATION_BLOCKED",
+    reason: "BRIDGE_MANAGER_UNPROVED",
+  };
+  state = await stepBackupV2Controller(state, f.deps);
+  equal(state.job!.phase, "CANCELLATION_BLOCKED");
+  f.bridge = "READY";
+  state = await stepBackupV2Controller(state, f.deps);
+  equal(state.job!.phase, "CANCELLATION_BLOCKED");
+  const advancing = status(gate, "VERIFYING");
+  advancing.progress.decryptedBytes = 100;
+  advancing.progress.observedMonotonicMs = 20;
+  advancing.lease = {
+    ...advancing.lease,
+    observedMonotonicMs: 20,
+    usefulProgressAtMs: 20,
+    usefulProgressExpiresAtMs: 120020,
+  };
+  f.observation = { ...f.observation, status: advancing };
+  const priorAcks = f.calls.filter((call) => call === "ack").length;
+  state = await stepBackupV2Controller(state, f.deps);
+  equal(state.job!.phase, "VERIFY");
+  equal(state.job!.verifierGate, gate);
+  equal(f.live, gate);
+  assert(f.calls.filter((call) => call === "ack").length === priorAcks + 1);
+  assert(!f.calls.includes("cancel"));
+  assert(f.calls.filter((call) => call === "launch:verify").length === 1);
+});
+
 Deno.test("a verified receipt reaches COMPLETE through real terminal bridge reconciliation", async () => {
   let { f, state, gate } = await verifying();
   const result = verifiedResult(state);
@@ -900,13 +963,56 @@ Deno.test("exact blocked verifier accepts only after fresh native proof and retr
   await rejects(() => stepBackupV2Controller(complete, f.deps, binding));
   equal(f.calls.slice(before.length), ["archive", "stop", "clear", "protect"]);
 });
+Deno.test("controller keeps healthy capture and verification across long v2 runtime", async () => {
+  for (const kind of ["worker", "verify"] as const) {
+    const { f, state: initial } = kind === "worker"
+      ? await launched()
+      : await verifying();
+    let state = initial;
+    const phase = kind === "worker" ? "WORKER" : "VERIFY",
+      gate = kind === "worker"
+        ? state.job!.workerGate
+        : state.job!.verifierGate;
+    for (const hours of [3, 13, 25]) {
+      const elapsedMs = hours * 3_600_000;
+      const now = new Date(Date.parse(START) + elapsedMs);
+      f.deps.now = () => now;
+      const source = status(
+        gate,
+        kind === "worker" ? "CAPTURING_AND_UPLOADING" : "VERIFYING",
+      );
+      if (kind === "worker") {
+        source.activeRoleAttempt = { role: "root", attemptId: uuid(4) };
+        source.progress.sourceBytes = elapsedMs;
+        source.progress.compressionInputBytes = elapsedMs;
+      } else {
+        source.progress.decodedBytes = elapsedMs;
+      }
+      source.updatedAtUtc = now.toISOString();
+      source.progress.observedMonotonicMs = elapsedMs;
+      source.lease.observedMonotonicMs = elapsedMs;
+      source.lease.usefulProgressAtMs = elapsedMs;
+      source.lease.usefulProgressExpiresAtMs = elapsedMs + 300_000;
+      f.observation = { ...f.observation, status: source };
+      state = await stepBackupV2Controller(state, f.deps);
+      equal(state.job?.phase, phase);
+      equal(f.live, gate);
+      assert(backupV2ControllerReport(state, now).healthy);
+      assert(
+        !backupV2ControllerReport(state, new Date(now.getTime() + 61_000))
+          .healthy,
+      );
+    }
+    assert(!f.calls.includes("cancel"));
+  }
+});
+
 Deno.test("actual generated source launch is finite notify custody with pinned scoped FFI", () => {
   const s = settings(), argv = backupV2LaunchArguments(s, "worker");
   for (const kind of ["worker", "verify"] as const) {
+    const launch = backupV2LaunchArguments(s, kind);
     equal(
-      backupV2LaunchArguments(s, kind).filter((arg) =>
-        arg.startsWith("--property=Memory")
-      ),
+      launch.filter((arg) => arg.startsWith("--property=Memory")),
       [
         "--property=MemoryHigh=infinity",
         "--property=MemoryMax=6255601664",
@@ -914,23 +1020,29 @@ Deno.test("actual generated source launch is finite notify custody with pinned s
       ],
     );
     equal(
-      backupV2LaunchArguments(s, kind).filter((arg) =>
-        arg.startsWith("--allow-sys")
-      ),
+      launch.filter((arg) => arg.startsWith("--allow-sys")),
       ["--allow-sys=statfs"],
     );
+    for (
+      const part of [
+        "--property=Type=notify",
+        "--property=NotifyAccess=main",
+        "--property=RuntimeMaxSec=30000ms",
+        "--property=RuntimeRandomizedExtraSec=0",
+        "--property=TimeoutStartSec=30000ms",
+        "--property=TimeoutStopSec=30s",
+        "--property=KillMode=control-group",
+        "--property=SendSIGKILL=yes",
+        "--allow-ffi=/usr/lib/libsystemd.so.0",
+      ]
+    ) assert(launch.includes(part));
   }
   for (
     const part of [
-      "--property=Type=notify",
-      "--property=NotifyAccess=main",
       "--property=RemainAfterExit=yes",
-      "--property=RuntimeMaxSec=30000ms",
-      "--property=RuntimeRandomizedExtraSec=0",
       "--property=LimitCORE=0",
       `--property=Environment=DENO_DIR=/var/tmp/arch-vps-file-backup-runtime/jobs/${s.envelope.request.jobId}/deno-cache`,
       "--no-code-cache",
-      "--allow-ffi=/usr/lib/libsystemd.so.0",
     ]
   ) assert(argv.includes(part));
   const runGrant = argv.find((arg) => arg.startsWith("--allow-run="))!;
@@ -1167,6 +1279,147 @@ Deno.test("real stop adapter retains terminal proof before unload and clears exa
   files.clear();
   await rejects(() => cap.stop(g));
 });
+
+Deno.test("a CLOUD_COMPLETE worker resumes exact settlement after stop succeeds and gate clear fails", async () => {
+  const { f, state: running } = await launched();
+  const gate = running.job!.workerGate,
+    leaseCleanup = backupV2RuntimeLeaseCleanupProgram(gate),
+    files = new Map<string, unknown>([[GATE_PATH, gate]]),
+    events: string[] = [];
+  let current = completeObservation(gate, workerResult(gate), "CLOUD_COMPLETE"),
+    failCleanup = true,
+    failVerifyPersist = false;
+  const pi = {
+    now: () => new Date(END),
+    logger: f.deps.log,
+    private: {
+      read: async (path: string) => files.get(path),
+      write: async (path: string, value: unknown) => {
+        if (
+          failVerifyPersist && path === CONTROLLER_STATE_PATH &&
+          (value as BackupV2ControllerState).job?.phase === "VERIFY_REQUESTED"
+        ) throw new Error("Interrupted after removing the worker gate");
+        files.set(path, structuredClone(value));
+        if (path !== CONTROLLER_STATE_PATH) {
+          events.push(
+            (value as { exactStop?: unknown }).exactStop ? "stopped" : "proof",
+          );
+        }
+      },
+    },
+    remote: {
+      root: async (program: string) => {
+        if (program.includes("\nsystemctl stop ")) {
+          assert(program.includes(gate.custody!.invocationId));
+          events.push("stop");
+          current = { ...current, unit: "ABSENT" };
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (program === leaseCleanup) {
+          events.push("lease-cleanup");
+          return { code: failCleanup ? 1 : 0, stdout: "", stderr: "" };
+        }
+        assert(program.includes("observeBackupV2Kernel"));
+        if (current.unit === "ABSENT") {
+          assert(program.includes('"retainedTerminalProof"'));
+          assert(program.includes('"completed":true'));
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ...current,
+            resultBytes: [...current.resultBytes!],
+          }),
+          stderr: "",
+        };
+      },
+    },
+  } as unknown as PiDeps;
+  const caps = realBackupV2ControllerCapabilities(
+    pi,
+    f.deps.bridge,
+    async (path) => {
+      events.push("remove");
+      assert(files.delete(path));
+    },
+  );
+  const settled = await stepBackupV2Controller(running, caps);
+  equal(settled.job!.phase, "WORKER_SETTLED");
+  const blocked = await stepBackupV2Controller(settled, caps);
+  equal(blocked.job!.phase, "CANCELLATION_BLOCKED");
+  equal(blocked.job!.cancellationBlockedReason, "SOURCE_GATE_CLEAR_FAILED");
+  equal(events, ["proof", "stop", "stopped", "lease-cleanup"]);
+  equal(files.get(GATE_PATH), gate);
+  equal(blocked.job!.workerResultBytes, [...current.resultBytes!]);
+
+  const invalid = structuredClone(blocked);
+  invalid.job!.workerResultBytes!.push(0x20);
+  await rejects(() => stepBackupV2Controller(invalid, caps));
+  invalid.job!.workerResultBytes!.pop();
+  invalid.job!.workerStatus = status(gate, "PREFLIGHT");
+  await rejects(() => stepBackupV2Controller(invalid, caps));
+  files.set(GATE_PATH, blocked.job!.verifierGate);
+  await rejects(() => stepBackupV2Controller(blocked, caps));
+  files.set(GATE_PATH, gate);
+
+  const retained = current, terminalStatus = current.status as BackupV2Status;
+  for (
+    const mismatch of [
+      { resultBytes: Uint8Array.from([...current.resultBytes!, 0x20]) },
+      { nativeCustodySha256: "b".repeat(64) },
+      {
+        status: { ...terminalStatus, updatedAtUtc: "2026-10-18T10:02:00.000Z" },
+      },
+    ]
+  ) {
+    current = { ...retained, ...mismatch };
+    const refused = await stepBackupV2Controller(
+      files.get(CONTROLLER_STATE_PATH) as BackupV2ControllerState,
+      caps,
+    );
+    equal(refused.job!.phase, "CANCELLATION_BLOCKED");
+    equal(files.get(GATE_PATH), gate);
+    equal(events, ["proof", "stop", "stopped", "lease-cleanup"]);
+  }
+
+  failCleanup = false;
+  current = retained;
+  failVerifyPersist = true;
+  await rejects(() =>
+    stepBackupV2Controller(
+      files.get(CONTROLLER_STATE_PATH) as BackupV2ControllerState,
+      caps,
+    )
+  );
+  equal(await caps.gate.read(), null);
+  equal(
+    (files.get(CONTROLLER_STATE_PATH) as BackupV2ControllerState).job!.phase,
+    "CANCELLATION_BLOCKED",
+  );
+  failVerifyPersist = false;
+  const verify = await stepBackupV2Controller(
+    files.get(CONTROLLER_STATE_PATH) as BackupV2ControllerState,
+    caps,
+  );
+  equal(verify.job!.phase, "VERIFY_REQUESTED");
+  equal(verify.job!.activeKind, "verify");
+  equal(verify.job!.cancellationBlockedReason, undefined);
+  equal(verify.job!.workerGate, gate);
+  equal(verify.job!.verifierGate, blocked.job!.verifierGate);
+  equal(verify.job!.workerResultBytes, blocked.job!.workerResultBytes);
+  equal(verify.job!.workerStatus, blocked.job!.workerStatus);
+  equal(verify.catalog, []);
+  equal(await caps.gate.read(), null);
+  equal(events, [
+    "proof",
+    "stop",
+    "stopped",
+    "lease-cleanup",
+    "lease-cleanup",
+    "remove",
+  ]);
+});
+
 Deno.test("explicit verifier resume preserves selected cloud root and original intervals", async () => {
   let { f, state } = await launched();
   state = await workerDone(f, state);
@@ -1183,6 +1436,419 @@ Deno.test("explicit verifier resume preserves selected cloud root and original i
   equal(next.job!.workerResult, root);
   equal(next.job!.workerResultBytes, failed.job!.workerResultBytes);
   equal(failed.job!.phase, "FAILED");
+
+  const resumed = await stepBackupV2Controller(next, f.deps);
+  const retryGate = bound(resumed.job!.verifierGate);
+  f.observation = {
+    ...observation(retryGate),
+    unit: "FAILED",
+    status: status(retryGate, "FAILED"),
+  };
+  f.deps.failure.inspect = async () => ({
+    result: "timeout",
+    statusSha256: SHA,
+    nativeCustodySha256: SHA,
+  });
+  f.deps.failure.proved = async () => true;
+  const settled = await stepBackupV2Controller(resumed, f.deps);
+  equal(settled.job!.phase, "FAILED");
+  f.deps.admit = async () => {
+    throw new Error("Admission remains blocked on its own evidence");
+  };
+  const pi = {
+    now: f.deps.now,
+    private: {
+      read: async (path: string) =>
+        path === CONTROLLER_STATE_PATH ? settled : undefined,
+      write: async () => {},
+    },
+  } as unknown as PiDeps;
+  const report = await runBackupV2ControllerCycle(
+    pi,
+    f.deps.bridge,
+    "scheduled",
+    f.deps,
+  );
+  equal(report.captureRetry?.attempts, 1);
+  equal(report.jobId, failed.job!.settings.envelope.request.jobId);
+  equal(f.calls.filter((call) => call === "launch:worker").length, 1);
+});
+
+Deno.test("a terminal verifier timeout waits for the exact bridge and retries with new IDs", async () => {
+  let { f, state, gate } = await verifying();
+  const worker = structuredClone(state.job!.workerResult);
+  const cancelled = status(gate, "FAILED");
+  let proved = false;
+  f.deps.failure.inspect = async () => ({
+    result: "timeout",
+    statusSha256: SHA,
+    nativeCustodySha256: SHA,
+  });
+  f.deps.failure.settle = async () => {
+    f.calls.push("settle");
+  };
+  f.deps.failure.proved = async () => proved;
+  f.observation = { ...f.observation, status: cancelled };
+  state = await stepBackupV2Controller(state, f.deps);
+  equal(state.job!.phase, "CANCELLATION_BLOCKED");
+  assert(!f.calls.includes("settle") && !f.calls.includes("cancel"));
+  f.observation = { ...f.observation, unit: "FAILED" };
+  f.close = "PENDING";
+  state = await stepBackupV2Controller(state, f.deps);
+  equal(
+    state.job!.cancellationBlockedReason,
+    "BRIDGE_CANCELLATION_CLOSE_PENDING",
+  );
+  assert(f.live !== null && !f.calls.includes("settle"));
+  f.close = "CLOSED";
+  state = await stepBackupV2Controller(state, f.deps);
+  equal(state.job!.cancellationBlockedReason, "SOURCE_CLEAR_PROOF_MISSING");
+  assert(f.live !== null);
+  proved = true;
+  state = await stepBackupV2Controller(state, f.deps);
+  equal(state.job!.phase, "FAILED");
+  equal(state.job!.workerResult, worker);
+  assert(!f.live && !state.job!.verified && !state.catalog.length);
+  f.deps.create = async () =>
+    settings(END, {
+      jobUuid: uuid(88),
+      sourceRevision: "b".repeat(40),
+      gateIndex: 89,
+    });
+  const next = await resumeBackupV2ControllerJob(state, f.deps);
+  equal(next.job!.phase, "REQUESTED");
+  equal(next.job!.activeKind, "worker");
+  assert(next.job!.workerResult === null);
+  assert(next.job!.settings.envelope.request.jobId === "job-" + uuid(88));
+  assert(next.job!.workerGate.gateId !== gate.gateId);
+  assert(!f.calls.includes("protect"));
+});
+
+Deno.test("a failed source with no terminal binding or changed invocation retains its gate", async () => {
+  let { f, state } = await launched();
+  const gate = state.job!.workerGate;
+  f.observation = {
+    ...f.observation,
+    unit: "FAILED",
+    status: { ...status(gate, "CANCELLATION_BLOCKED") },
+  };
+  state = await stepBackupV2Controller(state, f.deps);
+  assert(f.live && state.job!.phase === "CANCELLATION_BLOCKED");
+  f.observation = {
+    ...f.observation,
+    identity: { ...gate.custody!, invocationId: "c".repeat(32) },
+  };
+  state = await stepBackupV2Controller(state, f.deps);
+  equal(state.job!.cancellationBlockedReason, "SOURCE_INVOCATION_UNPROVED");
+  assert(f.live && !f.calls.includes("clear") && !f.calls.includes("cancel"));
+});
+
+Deno.test("a native terminal result can settle the last nonterminal status in either phase", async () => {
+  for (const kind of ["worker", "verify"] as const) {
+    let { f, state } = kind === "worker" ? await launched() : await verifying();
+    const gate = kind === "worker"
+      ? state.job!.workerGate
+      : state.job!.verifierGate;
+    const last = status(
+      gate,
+      kind === "worker" ? "CAPTURING_AND_UPLOADING" : "VERIFYING",
+    );
+    if (kind === "worker") {
+      last.activeRoleAttempt = { role: "root", attemptId: uuid(10) };
+    }
+    f.observation = { ...f.observation, unit: "FAILED", status: last };
+    f.deps.failure.inspect = async () => ({
+      result: "exit-code",
+      statusSha256: SHA,
+      nativeCustodySha256: SHA,
+    });
+    f.deps.failure.proved = async () => true;
+    f.deps.failure.settle = async () => {
+      f.calls.push("settle");
+    };
+    state = await stepBackupV2Controller(state, f.deps);
+    equal(state.job!.phase, "FAILED");
+    assert(f.calls.includes("settle") && f.live === null);
+    assert(state.job!.verified === null && state.catalog.length === 0);
+    const later = "2026-10-26T21:00:00.000Z";
+    f.deps.now = () => new Date(later);
+    f.deps.create = async (periodKey) => {
+      equal(periodKey, "2026-10-25");
+      return settings(later, {
+        jobUuid: uuid(88),
+        periodKey,
+        gateIndex: 89,
+      });
+    };
+    const admitted = await stepBackupV2Controller(state, f.deps);
+    equal(admitted.job!.phase, "REQUESTED");
+    equal(admitted.job!.settings.envelope.request.periodKey, "2026-10-25");
+  }
+});
+
+Deno.test("an interrupted failed gate clear resumes without admitting a capture in that reconciliation", async () => {
+  const { f, state } = await launched();
+  const gate = state.job!.workerGate;
+  f.observation = {
+    ...f.observation,
+    unit: "FAILED",
+    status: status(gate, "CANCELLATION_BLOCKED"),
+  };
+  f.deps.failure.inspect = async () => ({
+    result: "timeout",
+    statusSha256: SHA,
+    nativeCustodySha256: SHA,
+  });
+  f.deps.failure.proved = async () => true;
+  const replace = f.deps.gate.replace;
+  f.deps.gate.replace = async () => {
+    throw new Error("Interrupted before gate clear");
+  };
+  await rejects(() => stepBackupV2Controller(state, f.deps));
+  const saved = f.saved.at(-1)!;
+  equal(saved.job!.phase, "FAILED");
+  assert(f.live !== null);
+  f.deps.gate.replace = replace;
+  const cleared = await stepBackupV2Controller(saved, f.deps);
+  equal(cleared.job!.phase, "FAILED");
+  assert(f.live === null);
+  assert(f.calls.filter((call) => call === "launch:worker").length === 1);
+});
+
+Deno.test({
+  name:
+    "scheduled Backblaze replacement budget survives dispatches and reports billed attempts to ntfy",
+  ignore: !canUseBackupTestFixtures,
+  fn: () =>
+    withBackupTestFixture("b2-retry-budget", async (stateDirectory) => {
+      let { f, state, gate } = await verifying();
+      f.observation = completeObservation(
+        gate,
+        verifiedResult(state),
+        "ACCEPTED",
+      );
+      state = await stepBackupV2Controller(state, f.deps);
+      const accepted = await stepBackupV2Controller(state, f.deps);
+      equal(accepted.job!.phase, "COMPLETE");
+
+      // Recreate the deployed Nov 30 shape without additional controller keys.
+      // Its predecessor is an actual accepted v2 job from an earlier week.
+      const requestedAt = "2026-11-30T16:45:29.342Z";
+      const periodKey = "2026-11-29";
+      let now = new Date(requestedAt);
+      f.deps.now = () => now;
+      f.deps.create = async () =>
+        settings(requestedAt, {
+          jobUuid: "410e8074-6064-44d7-8d5c-73351a012076",
+          periodKey,
+          gateIndex: 45,
+        });
+      state = await stepBackupV2Controller(accepted, f.deps);
+      const original = state.job!;
+      const originalId = original.settings.envelope.request.jobId;
+      original.workerGate = bound(original.workerGate);
+      original.workerStatus = status(
+        original.workerGate,
+        "CANCELLATION_BLOCKED",
+      );
+      original.phase = "FAILED";
+      original.updatedAtUtc = "2026-11-30T19:20:09.000Z";
+      now = new Date(original.updatedAtUtc);
+      await f.deps.persist(state);
+      f.deps.failure.proved = async () => true;
+      f.deps.failure.inspect = async () => ({
+        result: "exit-code",
+        statusSha256: SHA,
+        nativeCustodySha256: SHA,
+      });
+      const binding = {
+        kind: "worker" as const,
+        jobId: originalId,
+        requestSha256: original.settings.envelope.requestSha256,
+        sourceRevision: original.settings.envelope.request.sourceRevision,
+        gateId: original.workerGate.gateId,
+        invocationId: original.workerGate.custody!.invocationId,
+      };
+      equal(await reconcileBackupV2Failure(state, f.deps, binding), state);
+      equal(await reconcileBackupV2Failure(state, f.deps, binding), state);
+
+      const reports = new Map<string, unknown>();
+      const pi = {
+        now: () => now,
+        sleep: async () => {},
+        private: {
+          read: async (path: string) =>
+            structuredClone(
+              path === GATE_PATH
+                ? f.live ?? undefined
+                : path === CONTROLLER_STATE_PATH
+                ? f.saved.at(-1)
+                : reports.get(path),
+            ),
+          write: async (path: string, value: unknown) => {
+            reports.set(path, structuredClone(value));
+          },
+        },
+      } as unknown as PiDeps;
+      const ids: string[] = [];
+      let created = 0;
+      f.deps.create = async (periodKey) => {
+        const next = ++created;
+        return settings(now.toISOString(), {
+          jobUuid: uuid(100 + next),
+          periodKey,
+          gateIndex: 200 + 3 * next,
+        });
+      };
+      f.deps.launch = async (settings, kind) => {
+        equal(kind, "worker");
+        ids.push(settings.envelope.request.captureId);
+        f.observation = observation(f.live!);
+      };
+      const bodies: string[] = [];
+      const request: typeof fetch = (_url, init) => {
+        assert(init?.method === "POST" && typeof init.body === "string");
+        const body = init.body;
+        if (body.startsWith("backblaze-scheduled")) bodies.push(body);
+        return Promise.resolve(Response.json({
+          id: "fixture",
+          event: "message",
+          topic: "alerts",
+          message: body,
+        }));
+      };
+      const dispatch = () =>
+        runScheduledBackblaze(
+          () =>
+            runBackupV2ControllerCycle(pi, f.deps.bridge, "scheduled", f.deps),
+          (observations) =>
+            notifyBackupAlerts(observations, { now, request, stateDirectory }),
+        );
+      const failed = async (
+        attempts: number,
+        delay: number,
+        nextPeriod = periodKey,
+      ) => {
+        gate = f.live!;
+        f.observation = {
+          ...f.observation,
+          unit: "FAILED",
+          status: {
+            ...status(gate, "FAILED"),
+            updatedAtUtc: now.toISOString(),
+            finishedAtUtc: now.toISOString(),
+          },
+        };
+        const report = await dispatch();
+        const nextAttemptAtUtc = new Date(now.getTime() + delay).toISOString();
+        equal(report.status, "FAILED");
+        equal(report.captureRetry, {
+          periodKey: nextPeriod,
+          attempts,
+          nextAttemptAtUtc,
+        });
+        equal(reports.get(B2_REPORT_PATH), report);
+        assert(
+          bodies.at(-1)?.includes(
+            `Weekly capture attempt ${attempts} (${nextPeriod}). Earliest retry ${nextAttemptAtUtc}.`,
+          ),
+        );
+        equal(f.saved.at(-1)!.catalog, accepted.catalog);
+        return nextAttemptAtUtc;
+      };
+
+      const first = await dispatch();
+      equal(first.status, "WORKER");
+      assert(first.jobId !== originalId);
+      equal(created, 1);
+      equal((await dispatch()).jobId, first.jobId);
+      equal(ids.length, 1);
+      const secondRetryAt = await failed(
+        2,
+        2 * ONLINE_RETRY_POLICY.initialDelayMs,
+      );
+      const secondRetry = Date.parse(secondRetryAt);
+      const afterSecondAlert = bodies.length;
+      for (const clock of [secondRetry - 15 * 60_000, secondRetry - 1]) {
+        now = new Date(clock);
+        equal((await dispatch()).captureRetry?.nextAttemptAtUtc, secondRetryAt);
+        equal(ids.length, 1);
+        equal(created, 1);
+        equal(bodies.length, afterSecondAlert);
+      }
+      const pointer = f.saved.at(-1)!.job!.predecessor.sha256;
+      const archive = f.archives.get(pointer);
+      f.archives.set(pointer, { ...state, unexpected: "different bytes" });
+      now = new Date(secondRetry);
+      equal((await dispatch()).reason, "B2_CONTROLLER_STATE_UNREADABLE");
+      equal(created, 1);
+      f.archives.set(pointer, archive);
+      const persist = f.deps.persist;
+      f.deps.persist = async (next) => {
+        await persist(next);
+        if (next.job?.phase === "REQUESTED") {
+          throw new Error("Interrupted after the request was persisted");
+        }
+      };
+      equal((await dispatch()).reason, "B2_BACKUP_STEP_FAILED");
+      equal(f.saved.at(-1)?.job?.phase, "REQUESTED");
+      equal(created, 2);
+      equal(ids.length, 1);
+      f.deps.persist = persist;
+
+      for (let attempt = 3; attempt <= 6; attempt++) {
+        equal((await dispatch()).status, "WORKER");
+        equal(ids.length, attempt - 1);
+        const retryAt = await failed(
+          attempt,
+          attempt === 6
+            ? ONLINE_RETRY_POLICY.cooldownMs
+            : ONLINE_RETRY_POLICY.maximumDelayMs,
+        );
+        now = new Date(Date.parse(retryAt) - 1);
+        equal((await dispatch()).captureRetry?.nextAttemptAtUtc, retryAt);
+        equal(ids.length, attempt - 1);
+        now = new Date(retryAt);
+      }
+      equal((await dispatch()).status, "WORKER");
+      equal(ids.length, 6);
+      // The first failed attempt of a later burst keeps the weekly count. A
+      // long-running capture still waits the full delay measured at settlement.
+      now = new Date(now.getTime() + 8 * 3_600_000);
+      const afterLongUpload = await failed(
+        7,
+        ONLINE_RETRY_POLICY.initialDelayMs,
+      );
+      now = new Date(Date.parse(afterLongUpload) - 1);
+      equal((await dispatch()).captureRetry?.nextAttemptAtUtc, afterLongUpload);
+      equal(ids.length, 6);
+      now = new Date("2026-12-06T05:05:00.000Z");
+      equal((await dispatch()).status, "WORKER");
+      await failed(1, 0, "2026-12-06");
+      equal((await dispatch()).status, "WORKER");
+      now = new Date(now.getTime() + ONLINE_RETRY_POLICY.burstDeadlineMs);
+      const cooldown = await failed(
+        2,
+        ONLINE_RETRY_POLICY.cooldownMs,
+        "2026-12-06",
+      );
+      now = new Date(cooldown);
+      equal((await dispatch()).status, "WORKER");
+      await failed(3, ONLINE_RETRY_POLICY.initialDelayMs, "2026-12-06");
+      const burstDeadline = now.getTime() + ONLINE_RETRY_POLICY.burstDeadlineMs;
+      now = new Date(burstDeadline - 1);
+      f.deps.admit = async () => {
+        now = new Date(burstDeadline);
+      };
+      const attemptedRequests = created;
+      const crossed = await dispatch();
+      equal(
+        crossed.captureRetry?.nextAttemptAtUtc,
+        new Date(burstDeadline + ONLINE_RETRY_POLICY.cooldownMs).toISOString(),
+      );
+      equal(created, attemptedRequests);
+      equal(new Set(ids).size, ids.length);
+    }),
 });
 
 Deno.test("post-stop namespace holders or changed native journal retain the exact gate", async () => {

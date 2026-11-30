@@ -60,6 +60,17 @@ const digest = (text: string) =>
   createHash("sha256").update(text).digest("hex");
 const DIAGNOSTIC_BYTES = 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+class BackupV2TarDiagnosticError extends Error {
+  constructor(
+    readonly kind:
+      | "TAR_DIAGNOSTIC_BOUND"
+      | "TAR_EXIT_STATUS"
+      | "TAR_UNCLASSIFIED_DIAGNOSTIC"
+      | "TAR_DRIFT_UNPROVED",
+  ) {
+    super("Backup v2 tar diagnostics rejected");
+  }
+}
 function fail(reason: string): never {
   throw new Error(`Backup v2 capture rejected: ${reason}`);
 }
@@ -136,11 +147,19 @@ export function classifyBackupV2TarDiagnostics(
   code: number,
   text: string,
 ): Pick<BackupV2ProducerProof, "tarExitCode" | "driftRecords" | "driftSha256"> {
-  if (encoder.encode(text).length > DIAGNOSTIC_BYTES) fail("diagnostic bound");
-  if (code !== 0 && code !== 1) fail("tar status");
+  if (encoder.encode(text).length > DIAGNOSTIC_BYTES) {
+    throw new BackupV2TarDiagnosticError("TAR_DIAGNOSTIC_BOUND");
+  }
+  if (code !== 0 && code !== 1) {
+    throw new BackupV2TarDiagnosticError("TAR_EXIT_STATUS");
+  }
   const drift: string[] = [];
   for (const line of text.split("\n").filter(Boolean)) {
-    if (role === "root" && /^tar: .+: file changed as we read it$/.test(line)) {
+    if (
+      role === "root" &&
+      /^tar: .+: (file changed as we read it|File removed before we read it)$/
+        .test(line)
+    ) {
       drift.push(line);
     } else if (role !== "recovery" && /^tar: .+: socket ignored$/.test(line)) {
       // Sockets have no persistent payload; their warning is not drift proof.
@@ -150,10 +169,12 @@ export function classifyBackupV2TarDiagnostics(
     ) {
       // Every filesystem role uses --one-file-system. Its intentional mount
       // boundary is neither data loss nor evidence of live file drift.
-    } else fail("unclassified tar diagnostic");
+    } else {
+      throw new BackupV2TarDiagnosticError("TAR_UNCLASSIFIED_DIAGNOSTIC");
+    }
   }
   if (code === 1 && (role !== "root" || drift.length === 0)) {
-    fail("tar exit one without recognized live drift");
+    throw new BackupV2TarDiagnosticError("TAR_DRIFT_UNPROVED");
   }
   return {
     tarExitCode: code,
