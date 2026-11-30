@@ -14,18 +14,23 @@ import { redactOcid } from "./oci.ts";
 export async function runAlertingScheduledBackup(
   run = runScheduledBackup,
   notify = notifyBackupAlerts,
+  invocationId?: string,
 ): ReturnType<typeof runScheduledBackup> {
   return await runWithBackupAlert(
     "oracle-scheduled",
     run,
     (outcome) => outcome,
     notify,
+    undefined,
+    undefined,
+    undefined,
+    { invocationId },
   );
 }
 
 if (import.meta.main) {
   try {
-    await runAlertingScheduledBackup();
+    await runAlertingScheduledBackup(undefined, undefined, Deno.args[0]);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const reason = backupReportErrorReason(error) ??

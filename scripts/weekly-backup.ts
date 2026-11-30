@@ -4,9 +4,13 @@ import type {
   SourceContinuityEvidence,
 } from "./online-backup-contract.ts";
 import {
+  BACKUP_SOURCE_SERVICES,
   ONLINE_RETRY_POLICY,
+  RETIRED_BACKUP_SOURCE_SERVICE_KEY,
   SourceServiceContinuityError,
 } from "./online-backup-contract.ts";
+import type { ScheduledCaptureClaim } from "./backup-scheduled.ts";
+import type { BackupInventory } from "./oci-backup-inventory.ts";
 import { type JsonRecord, numberField, stringField } from "./oci.ts";
 
 const SUFFIX_PATTERN = /^\d{8}T\d{6}Z$/;
@@ -109,6 +113,10 @@ export interface BackupJournal {
   phase: BackupPhase;
   createdAtUtc: string;
   updatedAtUtc: string;
+  /** Null identifies a cycle started with direct standing approval. */
+  scheduledClaim?: ScheduledCaptureClaim | null;
+  /** Keep the original generation and predecessor cutoff across retries. */
+  reopenedAttempt?: { startedAtUtc: string; predecessorCaptureAtUtc: string };
 
   /** Failed phase remains visible while this metadata controls a safe resume. */
   retry?: OnlineBackupRetry;
@@ -162,12 +170,26 @@ type BackupPairInventory = Pick<
   "bootBackups" | "rootBackups" | "volumeGroupBackups"
 >;
 
-/** The planned service check runs before continuity or create is recorded. */
-export function hasNoBackupEffects(journal: BackupJournal): boolean {
-  return journal.volumeGroupBackupIntent === undefined &&
+export type BackupPreCaptureInventory =
+  & Pick<
+    BackupInventory,
+    | "observedAtUtc"
+    | "instance"
+    | "sourceAttachmentsProved"
+    | "sourceVolumeGroupProved"
+    | "sourceVolumeGroup"
+    | "volumeGroupBackups"
+    | "bootBackups"
+    | "rootBackups"
+  >
+  & { totals: Pick<BackupInventory["totals"], "backups"> };
+
+/** A saved baseline or a withdrawn, provably unsent intent allows new proof. */
+export function hasNoBackupCaptureEffects(journal: BackupJournal): boolean {
+  return (journal.volumeGroupBackupIntent === undefined ||
+    journal.volumeGroupBackupIntent === false) &&
     journal.volumeGroupBackupId === undefined &&
     journal.captureIdentity === undefined &&
-    journal.sourceContinuityBeforeCapture === undefined &&
     journal.sourceContinuityAfterCapture === undefined &&
     journal.sourceAcceptedAtUtc === undefined &&
     journal.bootId === undefined && journal.rootId === undefined &&
@@ -177,6 +199,13 @@ export function hasNoBackupEffects(journal: BackupJournal): boolean {
     journal.recoveryStatus === undefined;
 }
 
+/** The legacy service refusal must predate even the first guest observation. */
+export function hasNoBackupEffects(journal: BackupJournal): boolean {
+  return hasNoBackupCaptureEffects(journal) &&
+    journal.volumeGroupBackupIntent === undefined &&
+    journal.sourceContinuityBeforeCapture === undefined;
+}
+
 /** The online provider adapter has no source outage or recovery methods. */
 export interface BackupOperations {
   now(): Date;
@@ -184,7 +213,11 @@ export interface BackupOperations {
   save(journal: BackupJournal): Promise<void>;
   observeSource(): Promise<SourceContinuityEvidence>;
   acceptSource(): Promise<void>;
-  createBackupGroup(suffix: string): Promise<string>;
+  /** Do the final provider reads, then call prepare before dispatching CREATE. */
+  createBackupGroup(
+    suffix: string,
+    prepare: (inventory: BackupPreCaptureInventory) => Promise<void>,
+  ): Promise<string>;
   waitBackupGroup(id: string): Promise<void>;
   deleteBackupGroup(
     id: string,
@@ -195,8 +228,13 @@ export interface BackupOperations {
 }
 
 export interface BackupRunControl {
-  beforeCapture?: () => Promise<void>;
-  proveRetrySourceIdle?: () => Promise<void>;
+  beforeCapture?: (
+    journal: BackupJournal,
+    inventory: BackupPreCaptureInventory,
+  ) => Promise<void>;
+  proveRetrySourceIdle?: (
+    options: { initializeMissingLock: boolean },
+  ) => Promise<void>;
   /** Runtime-only hook invoked after the final journal write. */
   afterCycle?: (cycle: BackupJournal) => Promise<void>;
 }
@@ -455,14 +493,29 @@ function replacement(journal: BackupJournal): BackupPair {
   };
 }
 
-function continuity(value: SourceContinuityEvidence): void {
+const CURRENT_SOURCE_SERVICE_KEYS = BACKUP_SOURCE_SERVICES.map(
+  ({ scope, unit }) => `${scope}:${unit}`,
+);
+
+function continuity(value: SourceContinuityEvidence, historical = false): void {
   if (
-    !validId(value.bootId) || !value.serviceInvocations ||
+    !/^[a-f0-9-]{36}$/.test(value.bootId) || !value.serviceInvocations ||
     typeof value.serviceInvocations !== "object" ||
-    Object.keys(value.serviceInvocations).length === 0
+    Array.isArray(value.serviceInvocations)
   ) throw new Error("Source continuity observation is incomplete");
-  for (const id of Object.values(value.serviceInvocations)) {
-    if (!validId(id)) throw new Error("Source service invocation is malformed");
+  const expected = historical &&
+      Object.hasOwn(value.serviceInvocations, RETIRED_BACKUP_SOURCE_SERVICE_KEY)
+    ? [...CURRENT_SOURCE_SERVICE_KEYS, RETIRED_BACKUP_SOURCE_SERVICE_KEY]
+    : CURRENT_SOURCE_SERVICE_KEYS;
+  if (
+    Object.keys(value.serviceInvocations).length !== expected.length ||
+    expected.some((key) =>
+      !Object.hasOwn(value.serviceInvocations, key) ||
+      typeof value.serviceInvocations[key] !== "string" ||
+      !/^[a-f0-9]{32}$/.test(value.serviceInvocations[key])
+    )
+  ) {
+    throw new Error("Source service invocation is malformed");
   }
   parseUtc(value.observedAtUtc, "Source continuity observation time");
 }
@@ -474,9 +527,7 @@ function sameContinuity(
   if (before.bootId !== after.bootId) return false;
   const a = before.serviceInvocations;
   const b = after.serviceInvocations;
-  const keys = Object.keys(a);
-  return keys.length === Object.keys(b).length &&
-    keys.every((key) => a[key] === b[key]);
+  return CURRENT_SOURCE_SERVICE_KEYS.every((key) => a[key] === b[key]);
 }
 
 function sourceProof(
@@ -737,7 +788,9 @@ export async function runBackupCycle(
       );
     }
     try {
-      await control.proveRetrySourceIdle();
+      await control.proveRetrySourceIdle({
+        initializeMissingLock: hasNoBackupCaptureEffects(journal),
+      });
     } catch {
       throw new OnlineBackupRetryableError(
         "Backblaze source custody is unproved before Oracle retry",
@@ -777,7 +830,6 @@ export async function runBackupCycle(
 
   try {
     if (journal.phase === "planned") {
-      await proveRetrySourceIdle("planned");
       const current = await snapshot();
       const limit = ceiling(policy, current);
       // A group creates exactly two member backup objects. Group-wrapper
@@ -791,17 +843,13 @@ export async function runBackupCycle(
           "Source is not running or two backup slots are unavailable",
         );
       }
-      await control.beforeCapture?.();
-      const before = await ops.observeSource();
-      continuity(before);
-      journal.sourceContinuityBeforeCapture = structuredClone(before);
+      if (candidateGroupIds(current, journal.suffix).length === 0) {
+        await proveRetrySourceIdle("planned");
+      }
       await save("backing-up");
     }
 
     if (journal.phase === "backing-up") {
-      const before = journal.sourceContinuityBeforeCapture ??
-        await ops.observeSource();
-      continuity(before);
       const current = await snapshot();
       if (current.instanceState !== "RUNNING") {
         throw new Error("Source must remain RUNNING for an online capture");
@@ -821,30 +869,59 @@ export async function runBackupCycle(
         );
       }
       if (!groupBackupId) {
+        if (!hasNoBackupCaptureEffects(journal)) {
+          throw new OnlineBackupBlockedError(
+            "Backup journal has unresolved capture effects",
+            "backing-up",
+          );
+        }
         const limit = ceiling(policy, current);
         if (current.allBackupCount + 2 > limit) {
           throw new Error("Backup allowance changed before group creation");
         }
-        await proveRetrySourceIdle("backing-up");
-        await control.beforeCapture?.();
-        // This save is the durable create intent and completes before OCI sees
-        // the request. The returned ID is saved by the next save before wait.
-        journal.volumeGroupBackupIntent = true;
-        await save();
-        try {
-          groupBackupId = await ops.createBackupGroup(journal.suffix);
-        } catch (error) {
-          // The adapter can prove that its final read failed before sending
-          // CREATE. Only that typed boundary can withdraw this fresh intent.
-          // A lost mutation response retains intent for exact reconciliation.
-          if (
-            error instanceof OnlineBackupRetryableError &&
-            error.kind === "external-read" &&
-            (error.resumePhase === undefined ||
-              error.resumePhase === "backing-up")
-          ) journal.volumeGroupBackupIntent = false;
-          throw error;
+        if (resumePhase === "backing-up") {
+          await proveRetrySourceIdle("backing-up");
         }
+        if (
+          (journal.scheduledClaim || journal.reopenedAttempt) &&
+          !control.beforeCapture
+        ) {
+          throw new OnlineBackupBlockedError(
+            "Scheduled capture authorization is unavailable",
+            "backing-up",
+          );
+        }
+        groupBackupId = await ops.createBackupGroup(
+          journal.suffix,
+          async (inventory) => {
+            if (
+              !Number.isInteger(inventory.totals.backups) ||
+              inventory.totals.backups + 2 > limit
+            ) {
+              throw new OnlineBackupBlockedError(
+                "Backup allowance changed before group creation",
+                "backing-up",
+              );
+            }
+            await proveRetrySourceIdle("backing-up");
+            const before = await ops.observeSource();
+            continuity(before);
+            await control.beforeCapture?.(journal, inventory);
+            // The final reads and authorization precede the durable intent.
+            // A lost CREATE response keeps it for exact reconciliation.
+            journal.sourceContinuityBeforeCapture = structuredClone(before);
+            journal.volumeGroupBackupIntent = true;
+            await save();
+            try {
+              await control.beforeCapture?.(journal, inventory);
+            } catch (error) {
+              // The approval can expire while the intent is being synced.
+              // This callback has not returned to the provider adapter yet.
+              journal.volumeGroupBackupIntent = false;
+              throw error;
+            }
+          },
+        );
         if (!validId(groupBackupId)) {
           throw new Error("OCI returned no group backup ID");
         }
@@ -855,6 +932,9 @@ export async function runBackupCycle(
         journal.volumeGroupBackupId = groupBackupId;
         await save();
       }
+      const before = journal.sourceContinuityBeforeCapture;
+      if (!before) throw new Error("Pre-capture source continuity is absent");
+      continuity(before, true);
       await ops.waitBackupGroup(groupBackupId);
       const available = await snapshot();
       const identity = captureIdentityFromSnapshot(
@@ -884,6 +964,7 @@ export async function runBackupCycle(
       validateBackupPairForPolicy(current, pair, policy.source, policy);
       const after = journal.sourceContinuityAfterCapture;
       if (after) {
+        continuity(after, true);
         const now = await ops.observeSource();
         continuity(now);
         if (!sameContinuity(after, now)) {
@@ -979,7 +1060,8 @@ export async function runBackupCycle(
   } catch (error) {
     const attemptedPhase = failureResumePhase ?? resumePhase;
     const serviceRetry = error instanceof SourceServiceContinuityError &&
-      attemptedPhase === "planned" && hasNoBackupEffects(journal);
+      (attemptedPhase === "planned" || attemptedPhase === "backing-up") &&
+      hasNoBackupCaptureEffects(journal);
     if (serviceRetry) journal.requiresSourceIdleProof = true;
     const retryable = (error instanceof OnlineBackupRetryableError &&
       (error.resumePhase === undefined ||

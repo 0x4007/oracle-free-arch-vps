@@ -350,7 +350,19 @@ async function rejects(run: () => Promise<unknown>, message: string) {
 Deno.test("group creation checks the live source and uses one OCI group request", async () => {
   const state = createState();
   const ops = operations(state);
-  const id = await ops.createBackupGroup(suffix);
+  let callsAtAuthorization = 0;
+  const id = await ops.createBackupGroup(suffix, (inventory) => {
+    assert(
+      inventory.sourceVolumeGroupProved && inventory.sourceAttachmentsProved,
+    );
+    assert(
+      state.calls.some((args) =>
+        args.includes("volume-group-backup") && args.includes("list")
+      ),
+    );
+    callsAtAuthorization = state.calls.length;
+    return Promise.resolve();
+  });
   assert(id === "created-group", "Provider group ID was not returned");
   const create = state.calls.find((args) =>
     args.includes("volume-group-backup") && args.includes("create")
@@ -369,6 +381,26 @@ Deno.test("group creation checks the live source and uses one OCI group request"
     ).length === 1,
     "The adapter issued more than one group create",
   );
+  assert(state.calls[callsAtAuthorization] === create);
+});
+
+Deno.test("final capture authorization can refuse after OCI reads without dispatching CREATE", async () => {
+  const state = createState();
+  let authorized = false;
+  await rejects(
+    () =>
+      operations(state).createBackupGroup(suffix, (inventory) => {
+        authorized = inventory.sourceVolumeGroupProved;
+        return Promise.reject(new Error("One-time approval closed"));
+      }),
+    "Refused authorization must stop CREATE",
+  );
+  assert(authorized);
+  assert(
+    !state.calls.some((args) =>
+      args.includes("volume-group-backup") && args.includes("create")
+    ),
+  );
 });
 
 Deno.test("create transport loss is typed as recorded-operation retry", async () => {
@@ -384,7 +416,7 @@ Deno.test("create transport loss is typed as recorded-operation retry", async ()
   const ops = operations(state, policy(), runner);
   let caught: unknown;
   try {
-    await ops.createBackupGroup(suffix);
+    await ops.createBackupGroup(suffix, () => Promise.resolve());
   } catch (error) {
     caught = error;
   }
@@ -405,7 +437,7 @@ Deno.test("source volume-group drift refuses creation before the provider mutati
   });
   const ops = operations(state);
   await rejects(
-    () => ops.createBackupGroup(suffix),
+    () => ops.createBackupGroup(suffix, () => Promise.resolve()),
     "Source group drift must fail closed",
   );
   assert(
@@ -538,7 +570,7 @@ Deno.test("final creation inventory refuses exhausted replacement headroom", asy
   );
   state.rootBackups = [];
   await rejects(
-    () => operations(state).createBackupGroup(suffix),
+    () => operations(state).createBackupGroup(suffix, () => Promise.resolve()),
     "Four retained members leave only one free slot",
   );
   assert(

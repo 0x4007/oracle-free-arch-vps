@@ -5,6 +5,28 @@ import { BackblazeOracleCycleIncompleteError } from "./backblaze-controller-cont
 import { failedBackupSourceService } from "./online-backup-contract.ts";
 import { ScheduledClaimCustodyError } from "./scheduled-claim-custody.ts";
 
+export type ScheduledReportProducer =
+  | "oracle-scheduled"
+  | "backblaze-scheduled";
+type BackupReportProducer =
+  | ScheduledReportProducer
+  | "oracle-watchdog"
+  | "backblaze-watchdog";
+
+export function backupReportInvocationId(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-f0-9]{32}$/.test(value) &&
+      value !== "0".repeat(32)
+    ? value
+    : undefined;
+}
+
+export function backupReportProvenance(
+  producer: BackupReportProducer,
+  invocation?: string,
+) {
+  return { producer, invocationId: backupReportInvocationId(invocation) };
+}
+
 const messages = {
   B2_BACKUP_ACCEPTANCE_UNKNOWN:
     "Accepted capture timestamps are future or contradictory. Inspect the private catalog receipts.",
@@ -156,7 +178,7 @@ const messages = {
   ORACLE_RETRY_PAIR_UNPROVED:
     "OCI did not prove both members of the previous accepted Oracle backup pair.",
   ORACLE_RETRY_POLICY_BINDING_UNPROVED:
-    "The failed Oracle journal and current standing approval do not bind the same source and volume group.",
+    "The saved Oracle retry policy differs from the approved source, volume group or backup limits.",
   ORACLE_RETRY_RECORD_UNPROVED:
     "The controller could not archive or persist the exact Oracle retry state.",
   ORACLE_RETRY_SCHEDULE_UNPROVED:
@@ -172,7 +194,7 @@ const messages = {
   ORACLE_SOURCE_PREFLIGHT_UNPROVED:
     "The Oracle source, volume group, free eligibility or writer preflight failed.",
   ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED:
-    "The required VPS user unit codex-remote-daemon.service was inactive or lacked a bound invocation.",
+    "The saved backup attempt failed the former codex-remote-daemon.service check. Review the blocked journal and its custody.",
   ORACLE_SOURCE_SHADOWSOCKSR_UNPROVED:
     "The required VPS system unit shadowsocksr.service was inactive or lacked a bound invocation.",
   ORACLE_SOURCE_SYSTEM_TAILSCALE_UNPROVED:
@@ -282,6 +304,24 @@ export interface BackblazeReportReasonFields {
 }
 
 const oracleFailures = new Map<string, BackblazeReportReason>([
+  ["SOURCE_POLICY_IDENTITY", "ORACLE_RETRY_POLICY_BINDING_UNPROVED"],
+  ["OCI_CONTROLLER_IDLE_BEFORE", "ORACLE_WRITER_CUSTODY_UNPROVED"],
+  ["OCI_CONTROLLER_IDLE_AFTER", "ORACLE_WRITER_CUSTODY_UNPROVED"],
+  ["OCI_INVENTORY_READ", "ORACLE_RETRY_INVENTORY_UNPROVED"],
+  ["OCI_SOURCE_CUSTODY", "ORACLE_RETRY_OCI_SOURCE_UNPROVED"],
+  ["OCI_GROUP_CUSTODY", "ORACLE_RETRY_GROUP_UNSETTLED"],
+  ["OCI_GROUP_NOT_SETTLED", "ORACLE_RETRY_GROUP_UNSETTLED"],
+  ["OCI_PREDECESSOR_GROUP_MISMATCH", "ORACLE_RETRY_PAIR_UNPROVED"],
+  ["OCI_PREDECESSOR_GROUP_UNPROVED", "ORACLE_RETRY_PAIR_UNPROVED"],
+  ["OCI_UNEXPECTED_GROUP", "ORACLE_RETRY_GROUP_UNSETTLED"],
+  ["OCI_PRECAPTURE_GROUP_PRESENT", "ORACLE_RETRY_GROUP_PRESENT"],
+  ["OCI_PRECAPTURE_PAIR_UNPROVED", "ORACLE_RETRY_PAIR_UNPROVED"],
+  ["OCI_PRECAPTURE_MEMBER_UNPROVED", "ORACLE_RETRY_MEMBER_UNPROVED"],
+  ["B2_SOURCE_IDLE", "ORACLE_RETRY_B2_SOURCE_UNPROVED"],
+  [
+    "Current backup limits differ from the retry policy",
+    "ORACLE_RETRY_POLICY_BINDING_UNPROVED",
+  ],
   [
     "Source, group, eligibility or writer preflight failed",
     "ORACLE_SOURCE_PREFLIGHT_UNPROVED",

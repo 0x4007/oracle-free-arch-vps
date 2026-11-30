@@ -3,6 +3,7 @@ import {
   assertOracleMutationAllowed,
   readGate,
 } from "./backblaze-controller-gate.ts";
+import type { RemoteSeam } from "./backblaze-file-backup.ts";
 import { backupControllerEvidence } from "./backup-controller-evidence.ts";
 import {
   backupGuestControl,
@@ -17,6 +18,8 @@ import {
 import { ociBackupOperations } from "./oci-backup-operations.ts";
 import { readPrivateJson, redactOcid, writePrivateJson } from "./oci.ts";
 import { validateBackupPair } from "./oci-restore.ts";
+import { currentClaimOwner } from "./scheduled-claim-custody.ts";
+import type { ScheduledCaptureClaim } from "./backup-scheduled.ts";
 import {
   type BackupJournal,
   type BackupPolicy,
@@ -40,9 +43,12 @@ export interface RuntimeState {
 const CONFIG = ".private/backup-controller.json";
 const STATE = ".private/backup-runtime.json";
 
-async function loadState(): Promise<RuntimeState | undefined> {
+async function readOptional<T>(
+  path: string,
+  read = readPrivateJson,
+): Promise<T | undefined> {
   try {
-    return await readPrivateJson<RuntimeState>(STATE);
+    return await read<T>(path);
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return undefined;
     throw error;
@@ -75,14 +81,68 @@ export async function backupGatePresent(
 }
 
 export interface BackupRuntimeControl extends BackupRunControl {
+  scheduledClaim?: ScheduledCaptureClaim;
   /** The preparation phase only reads remote state and writes local journals. */
   afterPreparationFailure?: () => Promise<void>;
 }
 
-export async function proveBackupRetrySourceIdle(): Promise<void> {
+export function assertCurrentBackupRetryLimits(
+  current: BackupPolicy,
+  saved: BackupPolicy,
+): void {
+  if (
+    typeof current.retainPreviousPair !== "boolean" ||
+    typeof current.allowFifthSlot !== "boolean" ||
+    current.retainPreviousPair !== saved.retainPreviousPair ||
+    current.allowFifthSlot !== saved.allowFifthSlot
+  ) throw new Error("Current backup limits differ from the retry policy");
+}
+
+export async function proveBackupRetrySourceIdle(
+  { initializeMissingLock = false } = {},
+  deps: {
+    read: typeof readPrivateJson;
+    readGate: typeof readGate;
+    remote?: Pick<RemoteSeam, "root">;
+  } = { read: readPrivateJson, readGate },
+): Promise<void> {
   const source = await import("./backblaze-file-backup.ts");
+  let mayInitialize = false;
+  if (initializeMissingLock) {
+    assertOracleMutationAllowed(await deps.readGate());
+    try {
+      const v2 = await import("./backup-v2-controller.ts");
+      const saved = await readOptional<{ schemaVersion?: unknown }>(
+        source.CONTROLLER_STATE_PATH,
+        deps.read,
+      );
+      const state = saved?.schemaVersion === 2
+        ? v2.validateBackupV2ControllerState(saved)
+        : saved === undefined
+        ? undefined
+        : source.validateControllerState(saved);
+      const privateIO = {
+        read: <T>(path: string) => readOptional<T>(path, deps.read),
+      };
+      const [retention, catalog] = await Promise.all([
+        v2.readBackupV2RetentionControl(privateIO),
+        v2.readBackupV2RetentionControl(privateIO, true),
+      ]);
+      const legacyJob = state?.schemaVersion === 2
+        ? state.legacy.job
+        : undefined;
+      mayInitialize = (!state?.job || state.job.phase === "COMPLETE") &&
+        (!legacyJob || legacyJob.phase === "COMPLETE") &&
+        (!retention || !v2.backupV2RetentionNeedsReconcile(retention)) &&
+        (!catalog || !v2.backupV2RetentionNeedsReconcile(catalog));
+    } catch {
+      // With unresolved state, only the existing inode can prove custody.
+      mayInitialize = false;
+    }
+  }
   await source.proveBackblazeSourceIdle(
-    source.realRemoteSeam(source.realRemoteRunner),
+    deps.remote ?? source.realRemoteSeam(source.realRemoteRunner),
+    { initializeMissingLock: mayInitialize },
   );
 }
 
@@ -104,41 +164,56 @@ export async function settleBackupPreparation<T>(
   }
 }
 
+const runtimeDependencies = {
+  lock: withBackupLock,
+  gatePresent: backupGatePresent,
+  readGate,
+  read: readPrivateJson,
+  write: writePrivateJson,
+  now: () => new Date(),
+  owner: currentClaimOwner,
+  guest: backupGuestControl,
+  operations: ociBackupOperations,
+  proveRetrySourceIdle: proveBackupRetrySourceIdle,
+};
+
 export async function main(
   beforeCycle?: (
     state: RuntimeState | undefined,
     config: RuntimeConfig,
   ) => Promise<BackupRuntimeControl | void>,
   options: BackupRuntimeOptions = {},
+  overrides: Partial<typeof runtimeDependencies> = {},
 ): Promise<void> {
-  await withBackupLock(".private/backup-controller.lock", async () => {
+  const deps = { ...runtimeDependencies, ...overrides };
+  await deps.lock(".private/backup-controller.lock", async () => {
     // Immediately inside the shared lock, before any config/state read,
     // callback, evidence, guest or OCI path: a Backblaze gate blocks all
     // Oracle mutation. Absence alone
     // permits; malformed gate state fails closed.
     if (
       options.skipWhenOracleMutationBlocked === true &&
-      await backupGatePresent()
+      await deps.gatePresent()
     ) {
       console.log(
         "Backup gate present; scheduled Oracle mutation will retry later",
       );
       return;
     }
-    const gate = await readGate();
+    const gate = await deps.readGate();
     assertOracleMutationAllowed(gate);
-    const config = await readPrivateJson<RuntimeConfig>(CONFIG);
+    const config = await deps.read<RuntimeConfig>(CONFIG);
     if (!["preflight", "cycle"].includes(config.action)) {
       throw new Error("Runtime action must be preflight or cycle");
     }
-    validateStandingApproval(config.policy, new Date());
+    validateStandingApproval(config.policy, deps.now());
     if (
       JSON.stringify(config.source) !== JSON.stringify(config.policy.source)
     ) throw new Error("Runtime OCI source differs from standing approval");
     if (config.volumeGroupId !== config.policy.volumeGroupId) {
       throw new Error("Runtime OCI group differs from standing approval");
     }
-    let state = await loadState();
+    let state = await readOptional<RuntimeState>(STATE, deps.read);
     if (
       state && (
         JSON.stringify(state.policy.source) !==
@@ -154,13 +229,18 @@ export async function main(
       );
     }
     const evidence = backupControllerEvidence(config);
-    const guest = backupGuestControl(config.guest);
+    const guest = deps.guest(config.guest);
     let control: BackupRuntimeControl | void = undefined;
     if (beforeCycle) {
       if (config.action !== "cycle") {
         throw new Error("Scheduled execution requires cycle mode");
       }
       control = await beforeCycle(state, config);
+    } else if (config.action === "cycle") {
+      const { prepareDirectScheduledBackup } = await import(
+        "./backup-scheduled.ts"
+      );
+      control = await prepareDirectScheduledBackup(state, config, deps);
     }
     if (config.action === "preflight") {
       await evidence.assertNoOtherController();
@@ -184,27 +264,27 @@ export async function main(
       await guest.observeSource();
       const report = {
         status: "PREFLIGHT_PASSED",
-        observedAtUtc: new Date().toISOString(),
+        observedAtUtc: deps.now().toISOString(),
         totals: inventory.totals,
         proof,
         twoBackupSlotsApproved: inventory.totals.backups + 2 <=
           Math.min(proof.backupLimit, config.policy.allowFifthSlot ? 5 : 4),
         mutationPerformed: false,
       };
-      await writePrivateJson(".private/reports/backup-preflight.json", report);
+      await deps.write(".private/reports/backup-preflight.json", report);
       console.log(JSON.stringify(report));
       return;
     }
     let reportedPhase: string | undefined;
     const operations = () =>
-      ociBackupOperations(
+      deps.operations(
         config,
         state!.policy,
         guest,
         evidence,
         async (cycle) => {
           state!.cycle = cycle;
-          await writePrivateJson(STATE, state);
+          await deps.write(STATE, state);
           if (cycle.phase !== reportedPhase) {
             reportedPhase = cycle.phase;
             console.error(JSON.stringify({
@@ -214,6 +294,10 @@ export async function main(
           }
         },
       );
+    const startJournal = (policy: BackupPolicy): BackupJournal => ({
+      ...newBackupJournal(policy, deps.now()),
+      scheduledClaim: control?.scheduledClaim ?? null,
+    });
     state = await settleBackupPreparation(async () => {
       if (state && state.cycle.mode !== "online") {
         if (
@@ -256,7 +340,7 @@ export async function main(
         const archivePath =
           `.private/cycles/${state.cycle.suffix}.before-online.json`;
         try {
-          const prior = await readPrivateJson(archivePath);
+          const prior = await deps.read(archivePath);
           if (JSON.stringify(prior) !== JSON.stringify(state)) {
             throw new Error(
               "Legacy archive already exists with different evidence",
@@ -264,7 +348,7 @@ export async function main(
           }
         } catch (error) {
           if (!(error instanceof Deno.errors.NotFound)) throw error;
-          await writePrivateJson(archivePath, state);
+          await deps.write(archivePath, state);
         }
         const policy: BackupPolicy = {
           ...config.policy,
@@ -274,15 +358,15 @@ export async function main(
             rootId: state.cycle.rootId,
           },
         };
-        state = { policy, cycle: newBackupJournal(policy, new Date()) };
-        await writePrivateJson(STATE, state);
+        state = { policy, cycle: startJournal(policy) };
+        await deps.write(STATE, state);
       }
       if (!state) {
         state = {
           policy: structuredClone(config.policy),
-          cycle: newBackupJournal(config.policy, new Date()),
+          cycle: startJournal(config.policy),
         };
-        await writePrivateJson(STATE, state);
+        await deps.write(STATE, state);
       }
       if (state.cycle.phase === "complete") {
         await runBackupCycle(state.policy, state.cycle, operations());
@@ -291,7 +375,7 @@ export async function main(
             "First restore drill and retained-pair reconciliation are required before another cycle",
           );
         }
-        await writePrivateJson(
+        await deps.write(
           `.private/cycles/${state.cycle.suffix}.json`,
           state,
         );
@@ -309,12 +393,22 @@ export async function main(
         };
         state = {
           policy,
-          cycle: newBackupJournal(policy, new Date()),
+          cycle: startJournal(policy),
           lastSuccessfulCaptureAtUtc:
             state.cycle.captureIdentity?.captureTimeUtc ??
               state.lastSuccessfulCaptureAtUtc,
         };
-        await writePrivateJson(STATE, state);
+        await deps.write(STATE, state);
+      }
+      if (state.cycle.requiresSourceIdleProof || state.cycle.reopenedAttempt) {
+        assertCurrentBackupRetryLimits(config.policy, state.policy);
+      }
+      if (
+        state.cycle.scheduledClaim === undefined ||
+        (state.cycle.scheduledClaim === null && control?.scheduledClaim)
+      ) {
+        state.cycle.scheduledClaim = control?.scheduledClaim ?? null;
+        await deps.write(STATE, state);
       }
       return state;
     }, control?.afterPreparationFailure);
@@ -322,7 +416,18 @@ export async function main(
     try {
       await runBackupCycle(state.policy, cycle, operations(), {
         ...control,
-        proveRetrySourceIdle: proveBackupRetrySourceIdle,
+        beforeCapture: async (journal, inventory) => {
+          if (journal.requiresSourceIdleProof || journal.reopenedAttempt) {
+            const latest = await deps.read<RuntimeConfig>(CONFIG);
+            if (latest.action !== "cycle") {
+              throw new Error("The controller is no longer in cycle mode");
+            }
+            assertCurrentBackupRetryLimits(latest.policy, state!.policy);
+          }
+          await control?.beforeCapture?.(journal, inventory);
+        },
+        proveRetrySourceIdle: (options) =>
+          deps.proveRetrySourceIdle(options, deps),
       });
     } finally {
       // The engine also mutates the in-memory object before calling save.
@@ -332,7 +437,7 @@ export async function main(
         state.lastSuccessfulCaptureAtUtc = cycle.captureIdentity
           ?.captureTimeUtc;
       }
-      await writePrivateJson(STATE, state);
+      await deps.write(STATE, state);
       // Finalize the scheduler claim while this same controller lock still
       // protects the authoritative journal. A later trigger cannot race it.
       await control?.afterCycle?.(cycle);

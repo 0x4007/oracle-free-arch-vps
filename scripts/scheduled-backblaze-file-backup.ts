@@ -47,12 +47,20 @@ export function backblazeScheduledOutcome(
 }
 
 export async function runScheduledBackblaze(
-  run = runBackblazePiController,
+  run?: () => Promise<BackblazeRunReport>,
   notify = notifyBackupAlerts,
+  invocationId?: string,
 ): Promise<BackblazeRunReport> {
   return await runWithBackupAlert(
     "backblaze-scheduled",
-    run,
+    run ??
+      (() =>
+        runBackblazePiController(
+          "scheduled",
+          undefined,
+          undefined,
+          invocationId,
+        )),
     backblazeScheduledOutcome,
     notify,
     console.error,
@@ -65,12 +73,17 @@ export async function runScheduledBackblaze(
           : undefined);
     },
     (report) => report.reason,
+    { invocationId },
   );
 }
 
 if (import.meta.main) {
   try {
-    const report = await runScheduledBackblaze();
+    const report = await runScheduledBackblaze(
+      undefined,
+      undefined,
+      Deno.args[0],
+    );
     console.log(JSON.stringify(report));
     const outcome = backblazeScheduledOutcome(report);
     if (outcome !== "HEALTHY" && outcome !== "DEFERRED") Deno.exitCode = 1;

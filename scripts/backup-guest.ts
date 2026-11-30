@@ -10,7 +10,6 @@ export interface GuestPolicy {
   host: "codex@vps.pavlovcik.com";
   rootUuid: string;
   stagingUuid: string;
-  activityScriptPath: string;
 }
 export interface GuestJournal {
   rootUuid: string;
@@ -48,9 +47,7 @@ export function backupGuestControl(
     policy.host !== "codex@vps.pavlovcik.com" ||
     ![policy.rootUuid, policy.stagingUuid].every((id) =>
       /^[a-f0-9-]{36}$/.test(id)
-    ) ||
-    policy.activityScriptPath !==
-      "/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/backup-guest-activity.ts"
+    )
   ) throw new Error("Guest policy is not bound to the approved VPS");
   const remote = async (command: string) => {
     const result = await runner("ssh", [
@@ -163,31 +160,11 @@ export function backupGuestControl(
       }
       // is-active with multiple units succeeds when any one is active.
       // Check each required service independently.
-      for (const unit of ["docker.service", "tailscaled.service"]) {
-        await remote("systemctl is-active " + shellQuote(unit) + " >/dev/null");
-      }
-      for (
-        const unit of [
-          "vncserver.service",
-          "tailscaled.service",
-          "codex-remote-daemon.service",
-        ]
-      ) {
+      for (const { scope, unit } of BACKUP_SOURCE_SERVICES) {
         await remote(
-          "systemctl --user is-active " + shellQuote(unit) + " >/dev/null",
+          "systemctl " + (scope === "user" ? "--user " : "") +
+            "is-active " + shellQuote(unit) + " >/dev/null",
         );
-      }
-      const socket =
-        "/home/codex/.codex/app-server-control/app-server-control.sock";
-      const daemon = JSON.parse(
-        await remote(
-          "/usr/local/bin/deno run --allow-net --allow-read=" +
-            shellQuote(socket) + " --allow-write=" + shellQuote(socket) + " " +
-            shellQuote(policy.activityScriptPath),
-        ),
-      );
-      if (!Number.isInteger(daemon.loadedThreads) || daemon.loadedThreads < 0) {
-        throw new Error("Codex daemon control API did not recover");
       }
       // Read actual served application markup, not only its health endpoint.
       let applicationReady = false;

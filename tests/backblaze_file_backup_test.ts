@@ -2707,6 +2707,32 @@ Deno.test({
   },
 });
 
+Deno.test("the scheduled Backblaze producer binds an early report before returning", async () => {
+  const h = harness({ now: new Date(WINDOW_START) });
+  const invocationId = "a".repeat(32);
+  h.deps.private.read = () => {
+    throw new Error("private controller state");
+  };
+  const writes: { path: string; value: unknown }[] = [];
+  h.deps.private.write = (path, value) => {
+    writes.push({ path, value });
+    return Promise.resolve();
+  };
+  const report = await runBackblazePiController(
+    "scheduled",
+    h.deps,
+    () => Promise.resolve(PI_CONTROLLER_CWD),
+    invocationId,
+  );
+  assert(report.reason === "B2_CONTROLLER_STATE_UNREADABLE");
+  assert(writes.length === 1 && writes[0].path === B2_REPORT_PATH);
+  const saved = writes[0].value as Record<string, unknown>;
+  assert(saved.producer === "backblaze-scheduled");
+  assert(saved.invocationId === invocationId);
+  assert(saved.reason === report.reason);
+  assert(!JSON.stringify(saved).includes("private controller state"));
+});
+
 Deno.test("an unfinished legacy deletion intent cannot resume outside the new policy", async () => {
   const oldest = generationFixture(1, WINDOW_START),
     current = generationFixture(2, WINDOW_START + 1000);
@@ -5117,9 +5143,10 @@ Deno.test("v2 scheduled admission reports the exact Oracle or source custody blo
     });
     assert(report.status === "B2_BACKUP_FAILED" && !report.healthy);
     assert(
-      report.reason === (incompleteOracle
-        ? "B2_BACKUP_ORACLE_CYCLE_INCOMPLETE"
-        : "B2_BACKUP_SOURCE_CUSTODY_UNPROVED"),
+      report.reason ===
+        (incompleteOracle
+          ? "B2_BACKUP_ORACLE_CYCLE_INCOMPLETE"
+          : "B2_BACKUP_SOURCE_CUSTODY_UNPROVED"),
     );
     assert(!JSON.stringify(report).includes("private provider string"));
     assert(h.launches.length === 0 && h.installs.length === 0);

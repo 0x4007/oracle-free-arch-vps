@@ -116,6 +116,7 @@ import {
   type BackblazeReportReason,
   backblazeReportReason,
   type BackblazeReportReasonFields,
+  backupReportProvenance,
   reasonForBackblazeError,
   withBackblazeReportReason,
 } from "./backup-v2-report-reasons.ts";
@@ -3911,23 +3912,7 @@ export async function proveBackblazeSourceIdle(
 ): Promise<void> {
   const result = await remote.root([
     "set -euo pipefail",
-    ...(initializeMissingLock
-      ? [
-        `lock=${shellQuote(SOURCE_LOCK_PATH)}`,
-        'if [[ ! -e "$lock" && ! -L "$lock" ]]; then',
-        "  base=${lock%/*}",
-        '  [[ $(realpath -e -- "$base") == "$base" && $(LC_ALL=C stat -c %u:%a:%F -- "$base") == 0:700:directory ]]',
-        // Never create a second lock inode while a process can use the old one.
-        '  deleted=$(timeout 10s find /proc/[0-9]*/fd -ignore_readdir_race -maxdepth 1 -lname "$lock (deleted)" -printf x -quit)',
-        '  test -z "$deleted"',
-        '  (umask 077; set -C; : > "$lock")',
-        "fi",
-      ]
-      : []),
-    `test -f ${shellQuote(SOURCE_LOCK_PATH)}`,
-    `test ! -L ${shellQuote(SOURCE_LOCK_PATH)}`,
-    `exec 9<${shellQuote(SOURCE_LOCK_PATH)}`,
-    "flock -n 9",
+    "prove_settled() {",
     "units=$(systemctl list-units --type=service --no-legend --plain --no-pager --state=running,activating,deactivating,reloading 'arch-vps-b2-*.service')",
     'test -z "$units"',
     "jobs=$(systemctl list-jobs --no-legend --plain --no-pager)",
@@ -3947,6 +3932,34 @@ export async function proveBackblazeSourceIdle(
     "    ($0 ~ /\\/var\\/tmp\\/arch-vps-file-(backup|recovery|verification)[-\\/ ]/ ||",
     "     $0 ~ / (entry-(worker|verify)\\.ts|backup-v2-(worker|bridge-runtime)\\.ts)( |$)/) { escaped = 1 }",
     "  END { exit !init || escaped }'",
+    "}",
+    ...(initializeMissingLock
+      ? [
+        `lock=${shellQuote(SOURCE_LOCK_PATH)}`,
+        'if [[ ! -e "$lock" && ! -L "$lock" ]]; then',
+        "  base=${lock%/*}",
+        // Refuse existing invocations before creating the inode and recheck
+        // under the lock. An open deleted inode also makes custody unknown.
+        '  deleted=$(timeout 10s find /proc/[0-9]*/fd -ignore_readdir_race -maxdepth 1 -lname "$lock (deleted)" -printf x -quit)',
+        '  test -z "$deleted"',
+        "  prove_settled",
+        "  loaded=$(systemctl list-units --all --type=service --no-legend --plain --no-pager 'arch-vps-b2-*.service')",
+        '  test -z "$loaded"',
+        '  if [[ ! -e "$base" && ! -L "$base" ]]; then',
+        "    parent=${base%/*}",
+        '    [[ $(realpath -e -- "$parent") == "$parent" && $(LC_ALL=C stat -c %u:%g:%a:%F -- "$parent") == 0:0:1777:directory ]]',
+        '    mkdir -m 0700 -- "$base"',
+        "  fi",
+        '  [[ $(realpath -e -- "$base") == "$base" && $(LC_ALL=C stat -c %u:%a:%F -- "$base") == 0:700:directory ]]',
+        '  (umask 077; set -C; : > "$lock")',
+        "fi",
+      ]
+      : []),
+    `test -f ${shellQuote(SOURCE_LOCK_PATH)}`,
+    `test ! -L ${shellQuote(SOURCE_LOCK_PATH)}`,
+    `exec 9<${shellQuote(SOURCE_LOCK_PATH)}`,
+    "flock -n 9",
+    "prove_settled",
     `test /proc/self/fd/9 -ef ${shellQuote(SOURCE_LOCK_PATH)}`,
     "echo SOURCE_IDLE",
   ].join("\n"));
@@ -5923,7 +5936,30 @@ export async function runBackblazePiController(
   mode: BackblazeMaintenanceMode = "scheduled",
   deps: PiDeps = realPiDeps(),
   controllerDir = () => Deno.realPath("."),
+  invocationId?: string,
 ): Promise<BackblazeRunReport> {
+  if (mode === "scheduled") {
+    const store = deps.private;
+    const provenance = backupReportProvenance(
+      "backblaze-scheduled",
+      invocationId,
+    );
+    // Bind health reports at their existing writes under the controller lock,
+    // including a failure recorded before the alerting entry point can notify.
+    deps = {
+      ...deps,
+      private: {
+        ...store,
+        write: (path, value) =>
+          store.write(
+            path,
+            path === B2_REPORT_PATH && isRecord(value)
+              ? { ...value, ...provenance }
+              : value,
+          ),
+      },
+    };
+  }
   const reportError = async (
     reason: BackblazeReportReason,
     mayWrite: boolean,

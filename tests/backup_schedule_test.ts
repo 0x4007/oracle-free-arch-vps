@@ -137,6 +137,25 @@ Deno.test("watchdog detects missing, failed, stalled and overdue runs", () => {
   );
 });
 
+Deno.test("watchdog measures a reopened capture from its own attempt start", () => {
+  const state = {
+    phase: "backing-up",
+    createdAtUtc: "2026-11-29T05:05:49.981Z",
+    updatedAtUtc: "2026-11-30T07:32:10.000Z",
+    reopenedAttempt: { startedAtUtc: "2026-11-30T07:31:10.000Z" },
+  };
+  const assessment = (time: string) =>
+    assessBackupWatchdog(state, new Date(time), schedule).status;
+  assert(assessment("2026-11-30T07:32:10.000Z") === "BACKUP_IN_PROGRESS");
+  assert(assessment("2026-11-30T11:31:10.000Z") === "BACKUP_IN_PROGRESS");
+  assert(assessment("2026-11-30T11:31:10.001Z") === "BACKUP_STALLED");
+  const legacy = { ...state, reopenedAttempt: undefined };
+  assert(
+    assessBackupWatchdog(legacy, new Date(state.updatedAtUtc), schedule)
+      .status === "BACKUP_STALLED",
+  );
+});
+
 Deno.test("watchdog detects a missed window as it closes, not a day later", () => {
   const state = {
     phase: "complete",

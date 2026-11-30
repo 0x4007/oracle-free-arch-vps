@@ -58,6 +58,7 @@ import {
 import {
   addBackblazeFailureReason,
   backblazeReportExplanation,
+  backupReportProvenance,
   knownBackupReportReason,
   oracleFailureReportReason,
 } from "./backup-v2-report-reasons.ts";
@@ -571,7 +572,7 @@ export function watchdogAlertOutcome(
   return backupAlertReason(status, fallback);
 }
 
-export async function main(): Promise<void> {
+export async function main(invocationId?: string): Promise<void> {
   const now = new Date();
   let oracleReport: Record<string, unknown>;
   try {
@@ -906,6 +907,14 @@ export async function main(): Promise<void> {
       Object.assign(report, delivery);
     }
   }
+  Object.assign(
+    oracleReport,
+    backupReportProvenance("oracle-watchdog", invocationId),
+  );
+  Object.assign(
+    b2Report,
+    backupReportProvenance("backblaze-watchdog", invocationId),
+  );
   await writePrivateJson(ORACLE_REPORT_PATH, oracleReport);
   await writePrivateJson(B2_REPORT_PATH, b2Report);
   console.log(JSON.stringify({ oracle: oracleReport, b2: b2Report }));
@@ -918,4 +927,4 @@ export async function main(): Promise<void> {
     Deno.exitCode = 1;
   }
 }
-if (import.meta.main) await main();
+if (import.meta.main) await main(Deno.args[0]);

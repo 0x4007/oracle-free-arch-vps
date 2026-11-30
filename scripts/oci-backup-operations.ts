@@ -406,7 +406,7 @@ export function ociBackupOperations(
         throw error;
       }
     },
-    createBackupGroup: async (suffix) => {
+    createBackupGroup: async (suffix, prepare) => {
       authorize();
       if (!/^\d{8}T\d{6}Z$/.test(suffix)) {
         throw new Error("Invalid backup suffix");
@@ -432,6 +432,7 @@ export function ociBackupOperations(
           "backing-up",
         );
       }
+      await prepare(inventory);
       const response = dataObject(
         await call(
           [

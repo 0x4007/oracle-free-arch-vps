@@ -57,18 +57,17 @@ export const BACKUP_SOURCE_SERVICES = [
     unit: "tailscaled.service",
     reason: "ORACLE_SOURCE_USER_TAILSCALE_UNPROVED",
   },
-  {
-    scope: "user",
-    unit: "codex-remote-daemon.service",
-    reason: "ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED",
-  },
 ] as const;
+
+export const RETIRED_BACKUP_SOURCE_SERVICE_KEY =
+  "user:codex-remote-daemon.service";
+const sourceFailurePrefix =
+  "Source service is not active with a bound invocation: ";
 
 type BackupSourceService = typeof BACKUP_SOURCE_SERVICES[number];
 
 function sourceContinuityFailure(service: BackupSourceService): string {
-  return "Source service is not active with a bound invocation: " +
-    `${service.scope}:${service.unit}`;
+  return sourceFailurePrefix + `${service.scope}:${service.unit}`;
 }
 
 export class SourceServiceContinuityError extends Error {
@@ -78,6 +77,14 @@ export class SourceServiceContinuityError extends Error {
 }
 
 export function failedBackupSourceService(failure: unknown) {
+  // An exact saved failure remains eligible for guarded journal recovery.
+  if (failure === sourceFailurePrefix + RETIRED_BACKUP_SOURCE_SERVICE_KEY) {
+    return {
+      scope: "user",
+      unit: "codex-remote-daemon.service",
+      reason: "ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED",
+    } as const;
+  }
   return BACKUP_SOURCE_SERVICES.find((service) =>
     sourceContinuityFailure(service) === failure
   );

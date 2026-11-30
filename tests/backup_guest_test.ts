@@ -3,22 +3,21 @@ import {
   type GuestPolicy,
   shellQuote,
 } from "../scripts/backup-guest.ts";
+import { failedBackupSourceService } from "../scripts/online-backup-contract.ts";
 
 const guestPolicy: GuestPolicy = {
   host: "codex@vps.pavlovcik.com",
   rootUuid: "a".repeat(36),
   stagingUuid: "b".repeat(36),
-  activityScriptPath:
-    "/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/backup-guest-activity.ts",
 };
 
 function assert(value: unknown): asserts value {
   if (!value) throw new Error("Assertion failed");
 }
-function fixture() {
+function fixture(policy = guestPolicy) {
   const commands: string[] = [];
   let inactive = false;
-  const control = backupGuestControl(guestPolicy, (_command, args) => {
+  const control = backupGuestControl(policy, (_command, args) => {
     const command = args.at(-1)!;
     commands.push(command);
     let stdout = "";
@@ -27,8 +26,6 @@ function fixture() {
         .map((name, i) =>
           `"${String(i).repeat(64)}" "/${name}" true 0 "unless-stopped"`
         ).join("\n");
-    } else if (command.includes("deno run")) {
-      stdout = JSON.stringify({ loadedThreads: 7 });
     } else if (command.includes("/proc/sys/kernel/random/boot_id")) {
       stdout = "a".repeat(36);
     } else if (command.includes("show -p ActiveState")) {
@@ -52,24 +49,39 @@ async function refuses(run: () => Promise<unknown>) {
   assert(rejected);
 }
 
-Deno.test("online guest acceptance permits active threads and has no mutation surface", async () => {
+Deno.test("online guest acceptance checks the six required services and applications", async () => {
   const f = fixture();
   await f.control.acceptSource();
   const proof = await f.control.observeSource();
-  assert(Object.keys(proof.serviceInvocations).length === 7);
-  assert(Object.keys(f.control).sort().join() === "acceptSource,observeSource");
-  const probe = f.commands.filter((command) =>
-    command.includes("/usr/local/bin/deno run ")
-  );
-  const socket =
-    "/home/codex/.codex/app-server-control/app-server-control.sock";
-  assert(probe.length === 1);
+  const services = [
+    "system:caddy.service",
+    "system:docker.service",
+    "system:shadowsocksr.service",
+    "system:tailscaled.service",
+    "user:tailscaled.service",
+    "user:vncserver.service",
+  ];
   assert(
-    probe[0] === "bash -c " + shellQuote(
-          "set -euo pipefail\n/usr/local/bin/deno run --allow-net --allow-read=" +
-            shellQuote(socket) + " --allow-write=" + shellQuote(socket) + " " +
-            shellQuote(guestPolicy.activityScriptPath),
-        ),
+    Object.keys(proof.serviceInvocations).sort().join() === services.join(),
+  );
+  for (const service of services) {
+    const [scope, unit] = service.split(":");
+    assert(f.commands.some((command) =>
+      command.includes(
+        "systemctl " + (scope === "user" ? "--user " : "") + "is-active ",
+      ) && command.includes(unit)
+    ));
+  }
+  assert(Object.keys(f.control).sort().join() === "acceptSource,observeSource");
+  assert(f.commands.some((command) => command.includes("curl --fail")));
+  assert(
+    f.commands.some((command) => command.includes("sudo -n docker inspect")),
+  );
+  assert(f.commands.some((command) => command.includes("cmp -s /boot/Image")));
+  assert(
+    f.commands.every((command) =>
+      !/(codex-remote-daemon|app-server-control|deno run)/.test(command)
+    ),
   );
   assert(
     f.commands.every((command) =>
@@ -78,25 +90,33 @@ Deno.test("online guest acceptance permits active threads and has no mutation su
   );
 });
 
-Deno.test("guest policy requires the exact repository probe path before starting SSH", () => {
+Deno.test("guest preflight accepts either untouched legacy private path", async () => {
   for (
     const activityScriptPath of [
       "/home/codex/ops/weekly-backup-controller/backup-guest-activity.ts",
-      "/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/backup-guest.ts",
-      "/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/../scripts/backup-guest-activity.ts",
+      "/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/backup-guest-activity.ts",
     ]
   ) {
-    let failure: unknown;
-    try {
-      backupGuestControl({ ...guestPolicy, activityScriptPath }, () => {
-        throw new Error("Unexpected SSH invocation");
-      });
-    } catch (error) {
-      failure = error;
-    }
-    assert(failure instanceof Error);
-    assert(failure.message === "Guest policy is not bound to the approved VPS");
+    const privateGuest = JSON.parse(
+      JSON.stringify({ ...guestPolicy, activityScriptPath }),
+    ) as GuestPolicy;
+    const f = fixture(privateGuest);
+    await f.control.observeSource();
+    await f.control.acceptSource();
+    assert(
+      f.commands.every((command) => !command.includes(activityScriptPath)),
+    );
   }
+});
+
+Deno.test("only the exact saved inactive daemon failure remains recognizable", () => {
+  const historical =
+    "Source service is not active with a bound invocation: user:codex-remote-daemon.service";
+  assert(
+    failedBackupSourceService(historical)?.reason ===
+      "ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED",
+  );
+  assert(failedBackupSourceService(historical + " unknown") === undefined);
 });
 
 Deno.test("online acceptance reports an inactive service without repairing it", async () => {

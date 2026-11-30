@@ -1,4 +1,6 @@
 import {
+  assertCurrentBackupRetryLimits,
+  type BackupRuntimeControl,
   main,
   proveBackupRetrySourceIdle,
   type RuntimeConfig,
@@ -31,7 +33,9 @@ import {
   ScheduledOracleRetryError,
 } from "./backup-v2-report-reasons.ts";
 import {
+  type BackupJournal,
   type BackupPair,
+  hasNoBackupCaptureEffects,
   hasNoBackupEffects,
   validateBackupPairForPolicy,
 } from "./weekly-backup.ts";
@@ -103,6 +107,13 @@ export interface WindowClaim {
       | "PREPARATION_FAILED";
     observedAtUtc: string;
   };
+}
+
+export interface ScheduledCaptureClaim {
+  windowId: string;
+  periodId?: string;
+  previousCycleSuffix?: string;
+  approvedSchedule: ApprovedSchedule;
 }
 
 export interface ScheduledCycleState {
@@ -324,6 +335,29 @@ function validateClaim(claim: WindowClaim): void {
   }
 }
 
+function captureClaimBinding(claim: WindowClaim): ScheduledCaptureClaim {
+  if (!claim.approvedSchedule) {
+    throw new Error("Scheduled claim has no approved schedule binding");
+  }
+  return {
+    windowId: claim.windowId,
+    periodId: claim.periodId,
+    previousCycleSuffix: claim.previousCycleSuffix,
+    approvedSchedule: structuredClone(claim.approvedSchedule),
+  };
+}
+
+function matchesCaptureClaim(
+  claim: WindowClaim,
+  binding: ScheduledCaptureClaim,
+): boolean {
+  return claim.windowId === binding.windowId &&
+    claim.periodId === binding.periodId &&
+    claim.previousCycleSuffix === binding.previousCycleSuffix &&
+    claim.approvedSchedule !== undefined &&
+    sameApprovedSchedule(claim.approvedSchedule, binding.approvedSchedule);
+}
+
 /** True when the runtime journal records a create intent or group ID.
  * Either field means an OCI group backup operation may have occurred and the
  * claim must keep the strict block instead of suggesting removal.
@@ -383,7 +417,7 @@ function expiredReconciliationClaim(
     existing.approvedSchedule?.acceptanceWindow?.expiresAtUtc,
   );
   if (
-    expiry === undefined || now.getTime() <= expiry || captureStarted(state)
+    expiry === undefined || now.getTime() < expiry || captureStarted(state)
   ) return undefined;
   return reconciliationClaimFor(existing, now);
 }
@@ -584,6 +618,27 @@ interface ClaimRecovery {
   status: "failed" | "complete";
 }
 
+function reopenedInventoryRecovery(
+  cycle: BackupJournal,
+): ClaimRecovery | undefined {
+  if (cycle.reopenedAttempt === undefined) return undefined;
+  const pair = cycle.previousPair;
+  const inventorySince = parseTimestamp(
+    cycle.reopenedAttempt?.predecessorCaptureAtUtc,
+  );
+  if (
+    !pair.volumeGroupBackupId || inventorySince === undefined ||
+    inventorySince >= Date.parse(cycle.createdAtUtc)
+  ) throw new ClaimRecoveryCheckError("OCI_PRECAPTURE_PAIR_UNPROVED");
+  return {
+    status: "failed",
+    knownGroupId: pair.volumeGroupBackupId,
+    knownGroupSuffix: pair.suffix,
+    inventorySince,
+    preCapture: { suffix: cycle.suffix, pair },
+  };
+}
+
 function recoveryFor(
   claim: WindowClaim,
   state: RuntimeState | undefined,
@@ -657,6 +712,10 @@ function recoveryFor(
       "failed",
     ].includes(cycle.phase)
   ) return "RUNTIME_PHASE_CUSTODY";
+  if (hasNoBackupCaptureEffects(cycle)) {
+    const reopen = reopenedInventoryRecovery(cycle);
+    if (reopen) return reopen;
+  }
   return {
     status: "failed",
     inventorySince: Math.min(createdAt, Date.parse(owner.startedAtUtc)),
@@ -962,7 +1021,9 @@ function realClaimRecovery(
         check = "OCI_SOURCE_CUSTODY";
         assertClaimInventorySettled(inventory, config, recovery);
         check = "B2_SOURCE_IDLE";
-        await proveSourceIdle();
+        await proveSourceIdle({
+          initializeMissingLock: recovery.preCapture !== undefined,
+        });
         check = "OCI_CONTROLLER_IDLE_AFTER";
         await evidence.assertNoOtherController();
       } catch (error) {
@@ -1019,25 +1080,6 @@ const scheduledBackupDeps = {
     backupGuestControl(config.guest).observeSource(),
 };
 
-const retryProofReasons: Partial<
-  Record<ClaimRecoveryCheck, BackblazeReportReason>
-> = {
-  SOURCE_POLICY_IDENTITY: "ORACLE_RETRY_POLICY_BINDING_UNPROVED",
-  OCI_CONTROLLER_IDLE_BEFORE: "ORACLE_WRITER_CUSTODY_UNPROVED",
-  OCI_CONTROLLER_IDLE_AFTER: "ORACLE_WRITER_CUSTODY_UNPROVED",
-  OCI_INVENTORY_READ: "ORACLE_RETRY_INVENTORY_UNPROVED",
-  OCI_SOURCE_CUSTODY: "ORACLE_RETRY_OCI_SOURCE_UNPROVED",
-  OCI_GROUP_CUSTODY: "ORACLE_RETRY_GROUP_UNSETTLED",
-  OCI_GROUP_NOT_SETTLED: "ORACLE_RETRY_GROUP_UNSETTLED",
-  OCI_PREDECESSOR_GROUP_MISMATCH: "ORACLE_RETRY_PAIR_UNPROVED",
-  OCI_PREDECESSOR_GROUP_UNPROVED: "ORACLE_RETRY_PAIR_UNPROVED",
-  OCI_UNEXPECTED_GROUP: "ORACLE_RETRY_GROUP_UNSETTLED",
-  OCI_PRECAPTURE_GROUP_PRESENT: "ORACLE_RETRY_GROUP_PRESENT",
-  OCI_PRECAPTURE_PAIR_UNPROVED: "ORACLE_RETRY_PAIR_UNPROVED",
-  OCI_PRECAPTURE_MEMBER_UNPROVED: "ORACLE_RETRY_MEMBER_UNPROVED",
-  B2_SOURCE_IDLE: "ORACLE_RETRY_B2_SOURCE_UNPROVED",
-};
-
 /** Reopen only an exact, settled, pre-effect service refusal from the older
  * scheduler. The shared runtime lock spans proof, archive and replacement. */
 async function reopenSettledServiceFailure(
@@ -1066,6 +1108,14 @@ async function reopenSettledServiceFailure(
   };
   if (!hasNoBackupEffects(cycle) || state.guest !== undefined) {
     return refuse("EFFECT_MARKERS_PRESENT", "ORACLE_RETRY_EFFECTS_RECORDED");
+  }
+  try {
+    assertCurrentBackupRetryLimits(config.policy, state.policy);
+  } catch {
+    return refuse(
+      "CURRENT_BACKUP_LIMITS",
+      "ORACLE_RETRY_POLICY_BINDING_UNPROVED",
+    );
   }
   if (!claim || claim.status !== "failed") {
     return refuse(
@@ -1161,7 +1211,7 @@ async function reopenSettledServiceFailure(
       : "REMOTE_IDLE_PROOF";
     return refuse(
       check,
-      retryProofReasons[check] ?? "ORACLE_RETRY_CUSTODY_UNPROVED",
+      oracleFailureReportReason(check) ?? "ORACLE_RETRY_CUSTODY_UNPROVED",
     );
   }
   try {
@@ -1173,12 +1223,18 @@ async function reopenSettledServiceFailure(
     return refuse("APPROVED_SCHEDULE", "ORACLE_RETRY_SCHEDULE_UNPROVED");
   }
 
+  const reopenedAtUtc = deps.now().toISOString();
   const replacement: RuntimeState = {
     ...state,
     cycle: {
       ...cycle,
       phase: "planned",
-      updatedAtUtc: deps.now().toISOString(),
+      updatedAtUtc: reopenedAtUtc,
+      scheduledClaim: captureClaimBinding(claim),
+      reopenedAttempt: {
+        startedAtUtc: reopenedAtUtc,
+        predecessorCaptureAtUtc: new Date(previousCapture).toISOString(),
+      },
       requiresSourceIdleProof: true,
       failure: undefined,
       retry: undefined,
@@ -1196,115 +1252,175 @@ async function reopenSettledServiceFailure(
   state.cycle = replacement.cycle;
 }
 
+function assertScheduledJournalBinding(
+  cycle: BackupJournal | undefined,
+  claim: WindowClaim | undefined,
+): void {
+  if (!cycle || cycle.phase === "complete") return;
+  const binding = cycle.scheduledClaim;
+  if (
+    (cycle.reopenedAttempt !== undefined && !binding) ||
+    binding &&
+      (!claim || claim.status === "complete" ||
+        !matchesCaptureClaim(claim, binding)) ||
+    binding === undefined && cycle.requiresSourceIdleProof === true &&
+      (!claim || claim.status === "complete")
+  ) throw new Error("Original scheduled capture claim is unproved");
+}
+
+async function prepareScheduledBackup(
+  state: RuntimeState | undefined,
+  config: RuntimeConfig,
+  existing: WindowClaim | undefined,
+  deps: typeof scheduledBackupDeps,
+  afterCycle: (cycle: BackupJournal) => void = () => {},
+): Promise<BackupRuntimeControl> {
+  // The shared lock serializes capture while source activity stays online.
+  if (existing) validateClaim(existing);
+  assertScheduledJournalBinding(state?.cycle, existing);
+  const now = deps.now();
+  const schedule = await deps.read<BackupSchedule>(
+    ".private/backup-schedule.json",
+  );
+  // Preserve the operator path when a legacy one-time claim expires.
+  const expiredLegacy = existing?.owner === undefined &&
+    existing?.status === "started" &&
+    expiredReconciliationClaim(schedule, now, state, existing) !== undefined;
+  const reconciled = expiredLegacy ? existing : await recoverScheduledClaim(
+    existing,
+    state,
+    schedule,
+    now,
+    deps.recovery(config, state),
+  );
+  await reopenSettledServiceFailure(
+    state,
+    reconciled,
+    config,
+    schedule,
+    now,
+    deps,
+  );
+  const decision = planScheduledClaim(schedule, now, state, reconciled);
+  if (decision.action === "skip") {
+    if (decision.completedClaim) {
+      await deps.write(CLAIM_PATH, decision.completedClaim);
+    }
+    if (decision.reconciliationClaim) {
+      await deps.write(CLAIM_PATH, decision.reconciliationClaim);
+    }
+    if (decision.reason === "BACKUP_RETRY_BLOCKED" && state) {
+      throw new ScheduledOracleRetryError(
+        oracleFailureReportReason(state.cycle.failure) ??
+          "ORACLE_RETRY_CAUSE_UNCLASSIFIED",
+        { suffix: state.cycle.suffix, updatedAtUtc: state.cycle.updatedAtUtc },
+      );
+    }
+    if (
+      [
+        "BACKUP_RETRY_METADATA_INVALID",
+        "ACCEPTANCE_WINDOW_EXPIRED",
+        "SCHEDULE_CLAIM_RECONCILIATION_REQUIRED",
+      ].includes(decision.reason)
+    ) throw new Error(decision.reason);
+    throw new Skipped(decision.reason);
+  }
+  if (
+    existing && !existing.approvedSchedule && state?.cycle.phase !== "complete"
+  ) {
+    throw new Error("Scheduled claim has no approved schedule binding");
+  }
+  const binding = captureClaimBinding(decision.claim);
+  const claim: WindowClaim = {
+    ...decision.claim,
+    owner: await deps.owner(
+      decision.claim.updatedAtUtc,
+      state?.cycle.suffix ?? null,
+    ),
+  };
+  await deps.write(CLAIM_PATH, claim);
+  const readOwnedClaim = async () => {
+    const current = await readOptional<WindowClaim>(CLAIM_PATH, deps.read);
+    if (
+      !current || current.status !== "started" ||
+      !matchesCaptureClaim(current, binding) ||
+      current.updatedAtUtc !== claim.updatedAtUtc ||
+      JSON.stringify(current.owner) !== JSON.stringify(claim.owner)
+    ) throw new Error("Original scheduled capture claim is unproved");
+    validateClaim(current);
+    return current;
+  };
+  return {
+    scheduledClaim: binding,
+    afterPreparationFailure: async () => {
+      await readOwnedClaim();
+      const observedAtUtc = deps.now().toISOString();
+      await deps.write(
+        CLAIM_PATH,
+        {
+          ...claim,
+          status: "failed",
+          updatedAtUtc: observedAtUtc,
+          failure: { reason: "PREPARATION_FAILED", observedAtUtc },
+        } satisfies WindowClaim,
+      );
+    },
+    afterCycle: async (cycle) => {
+      await readOwnedClaim();
+      await deps.write(CLAIM_PATH, {
+        ...claim,
+        status: cycle.phase === "complete" ? "complete" : "failed",
+        updatedAtUtc: deps.now().toISOString(),
+      });
+      afterCycle(cycle);
+    },
+    beforeCapture: async (cycle, inventory) => {
+      const reopen = reopenedInventoryRecovery(cycle);
+      if (reopen) assertClaimInventorySettled(inventory, config, reopen);
+      const current = await readOwnedClaim();
+      const latest = await deps.read<BackupSchedule>(
+        ".private/backup-schedule.json",
+      );
+      assertCaptureStillAuthorized(latest, current, deps.now());
+    },
+  };
+}
+
+/** Direct cycle mode joins the same claim path for scheduled work. */
+export async function prepareDirectScheduledBackup(
+  state: RuntimeState | undefined,
+  config: RuntimeConfig,
+  overrides: Pick<
+    typeof scheduledBackupDeps,
+    "read" | "write" | "now" | "owner"
+  >,
+): Promise<BackupRuntimeControl | undefined> {
+  const deps = { ...scheduledBackupDeps, ...overrides };
+  const claim = await readOptional<WindowClaim>(CLAIM_PATH, deps.read);
+  if (!claim || claim.status === "complete") {
+    if (claim) validateClaim(claim);
+    assertScheduledJournalBinding(state?.cycle, claim);
+    return undefined;
+  }
+  return await prepareScheduledBackup(state, config, claim, deps);
+}
+
 export async function runScheduledBackup(
   overrides: Partial<typeof scheduledBackupDeps> = {},
 ): Promise<"HEALTHY" | "DEFERRED"> {
   const deps = { ...scheduledBackupDeps, ...overrides };
   let completed = false;
   try {
-    await deps.runtime(async (state, config) => {
-      // The shared lock serializes capture; normal source activity stays online.
-      const now = deps.now();
-      const schedule = await deps.read<BackupSchedule>(
-        ".private/backup-schedule.json",
-      );
-      const existing = await readOptional<WindowClaim>(CLAIM_PATH, deps.read);
-      // Preserve the existing operator path for expired one-time approvals.
-      // That path retains the claim and never releases it for Backblaze.
-      const expiredLegacy = existing?.owner === undefined &&
-        existing?.status === "started" &&
-        expiredReconciliationClaim(schedule, now, state, existing) !==
-          undefined;
-      const reconciled = expiredLegacy ? existing : await recoverScheduledClaim(
-        existing,
+    await deps.runtime(async (state, config) =>
+      await prepareScheduledBackup(
         state,
-        schedule,
-        now,
-        deps.recovery(config, state),
-      );
-      await reopenSettledServiceFailure(
-        state,
-        reconciled,
         config,
-        schedule,
-        now,
+        await readOptional<WindowClaim>(CLAIM_PATH, deps.read),
         deps,
-      );
-      const decision = planScheduledClaim(schedule, now, state, reconciled);
-      if (decision.action === "skip") {
-        // Repair a crash between durable runtime completion and afterCycle
-        // before releasing the shared lock or allowing the B2 launch gate.
-        if (decision.completedClaim) {
-          await deps.write(CLAIM_PATH, decision.completedClaim);
-        }
-        // Persist the terminal claim before failing: a later invocation must
-        // keep skipping with its distinct reason until the operator reconciles
-        // both this stale claim and the matching failed runtime journal.
-        if (decision.reconciliationClaim) {
-          await deps.write(CLAIM_PATH, decision.reconciliationClaim);
-        }
-        if (decision.reason === "BACKUP_RETRY_BLOCKED" && state) {
-          throw new ScheduledOracleRetryError(
-            oracleFailureReportReason(state.cycle.failure) ??
-              "ORACLE_RETRY_CAUSE_UNCLASSIFIED",
-            {
-              suffix: state.cycle.suffix,
-              updatedAtUtc: state.cycle.updatedAtUtc,
-            },
-          );
-        }
-        if (
-          [
-            "BACKUP_RETRY_METADATA_INVALID",
-            "ACCEPTANCE_WINDOW_EXPIRED",
-            "SCHEDULE_CLAIM_RECONCILIATION_REQUIRED",
-          ].includes(decision.reason)
-        ) throw new Error(decision.reason);
-        throw new Skipped(decision.reason);
-      }
-      const claim: WindowClaim = {
-        ...decision.claim,
-        owner: await deps.owner(
-          decision.claim.updatedAtUtc,
-          state?.cycle.suffix ?? null,
-        ),
-      };
-      await deps.write(CLAIM_PATH, claim);
-      return {
-        afterPreparationFailure: async () => {
-          const observedAtUtc = deps.now().toISOString();
-          await deps.write(
-            CLAIM_PATH,
-            {
-              ...claim,
-              status: "failed",
-              updatedAtUtc: observedAtUtc,
-              failure: { reason: "PREPARATION_FAILED", observedAtUtc },
-            } satisfies WindowClaim,
-          );
-        },
-        afterCycle: async (cycle) => {
-          await deps.write(CLAIM_PATH, {
-            ...claim,
-            status: cycle.phase === "complete" ? "complete" : "failed",
-            updatedAtUtc: deps.now().toISOString(),
-          });
+        (cycle) => {
           completed = cycle.phase === "complete";
         },
-        beforeCapture: async () => {
-          const latest = await deps.read<BackupSchedule>(
-            ".private/backup-schedule.json",
-          );
-          // Every capture re-reads the latest approval immediately before
-          // creation. A revoked, malformed, future or changed approval, a
-          // changed weekly or one-time authority, or a closed one-time
-          // acceptance window cannot authorize a stale capture. Weekly claims
-          // stay due after the grace period; only the bounded acceptance
-          // trigger must also still be active when OCI creation starts.
-          assertCaptureStillAuthorized(latest, claim, deps.now());
-        },
-      };
-    }, { skipWhenOracleMutationBlocked: true });
+      ), { skipWhenOracleMutationBlocked: true });
   } catch (error) {
     if (error instanceof Skipped) {
       console.log(error.message);

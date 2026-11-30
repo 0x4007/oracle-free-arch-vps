@@ -2,9 +2,15 @@ import type { SourceContinuityEvidence } from "../scripts/online-backup-contract
 import {
   BACKUP_SOURCE_SERVICES,
   ONLINE_RETRY_POLICY,
+  RETIRED_BACKUP_SOURCE_SERVICE_KEY,
   SourceServiceContinuityError,
 } from "../scripts/online-backup-contract.ts";
-import type { RuntimeConfig, RuntimeState } from "../scripts/backup-runtime.ts";
+import {
+  main as runtimeMain,
+  type RuntimeConfig,
+  type RuntimeState,
+} from "../scripts/backup-runtime.ts";
+import { backupGuestControl } from "../scripts/backup-guest.ts";
 import type { BackupSchedule } from "../scripts/backup-schedule.ts";
 import {
   approvedScheduleOf,
@@ -20,6 +26,7 @@ import {
   type BackupOperations,
   type BackupPair,
   type BackupPolicy,
+  type BackupPreCaptureInventory,
   type BackupSnapshot,
   newBackupJournal,
   OnlineBackupRetryableError,
@@ -43,12 +50,28 @@ const source = {
 };
 const CONTINUITY: SourceContinuityEvidence = {
   bootId: "11111111-1111-1111-1111-111111111111",
-  serviceInvocations: {
-    "system:docker.service": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "system:caddy.service": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  },
+  serviceInvocations: Object.fromEntries(BACKUP_SOURCE_SERVICES.map(
+    ({ scope, unit }, i) => [`${scope}:${unit}`, i.toString(16).repeat(32)],
+  )),
   observedAtUtc: DATE,
 };
+
+function preCaptureInventory(
+  state: BackupSnapshot,
+  observedAtUtc: string,
+): BackupPreCaptureInventory {
+  return {
+    observedAtUtc,
+    instance: { "lifecycle-state": state.instanceState },
+    sourceAttachmentsProved: state.sourceAttachmentsProved,
+    sourceVolumeGroupProved: state.sourceVolumeGroupProved === true,
+    sourceVolumeGroup: state.volumeGroups?.[0],
+    volumeGroupBackups: state.volumeGroupBackups ?? [],
+    bootBackups: state.bootBackups,
+    rootBackups: state.rootBackups,
+    totals: { backups: state.allBackupCount },
+  };
+}
 
 function backup(
   kind: "boot" | "root",
@@ -189,14 +212,15 @@ function fixture(
       assert(state.instanceState === "RUNNING");
       return Promise.resolve();
     },
-    createBackupGroup: (suffix) => {
+    createBackupGroup: async (suffix, prepare) => {
+      await prepare(preCaptureInventory(state, ops.now().toISOString()));
       calls.push("create-group");
       assert(
         saves.at(-1)?.volumeGroupBackupIntent === true,
         "Group intent must be durable before create",
       );
-      assert(suffix === "20260906T080000Z");
-      return Promise.resolve("new-group");
+      assert(suffix === journal.suffix);
+      return "new-group";
     },
     waitBackupGroup: (id) => {
       calls.push("wait-group");
@@ -209,7 +233,7 @@ function fixture(
           "new-boot",
           "new-root",
           CAPTURE,
-          "20260906T080000Z",
+          journal.suffix,
         ),
       );
       state.allBackupCount = 4;
@@ -322,9 +346,7 @@ Deno.test("typed transient inventory failure persists backoff and resumes", asyn
   assert(f.journal.retry === undefined);
 });
 
-const remoteDaemon = BACKUP_SOURCE_SERVICES.find((service) =>
-  service.unit === "codex-remote-daemon.service"
-)!;
+const requiredService = BACKUP_SOURCE_SERVICES[0];
 
 Deno.test("mandatory service failure retries before create and blocks after create", async () => {
   for (const failureObservation of [1, 2]) {
@@ -335,7 +357,9 @@ Deno.test("mandatory service failure retries before create and blocks after crea
     const observe = f.ops.observeSource;
     f.ops.observeSource = () => {
       if (++observations === failureObservation) {
-        return Promise.reject(new SourceServiceContinuityError(remoteDaemon));
+        return Promise.reject(
+          new SourceServiceContinuityError(requiredService),
+        );
       }
       return observe();
     };
@@ -345,7 +369,7 @@ Deno.test("mandatory service failure retries before create and blocks after crea
     );
     if (failureObservation === 1) {
       assert(f.journal.retry?.disposition === "retryable");
-      assert(f.journal.retry.resumePhase === "planned");
+      assert(f.journal.retry.resumePhase === "backing-up");
       assert(f.journal.volumeGroupBackupIntent === undefined);
       assert(!f.calls.includes("create-group"));
       assert(f.journal.requiresSourceIdleProof === true);
@@ -371,6 +395,9 @@ Deno.test("mandatory service failure retries before create and blocks after crea
 
 const runtimePath = ".private/backup-runtime.json";
 const schedulePath = ".private/backup-schedule.json";
+const configPath = ".private/backup-controller.json";
+const historicalFailure =
+  "Source service is not active with a bound invocation: user:codex-remote-daemon.service";
 const settledSchedule: BackupSchedule = {
   approvedAtUtc: "2026-09-05T01:51:00.000Z",
   timeZone: "America/New_York",
@@ -381,57 +408,136 @@ const settledSchedule: BackupSchedule = {
 };
 const weeklyPeriod = "2026-09-06@America/New_York";
 
-function scheduledRetryFixture(at: string) {
-  const clock = new Date(at), f = fixture(true);
+function scheduledRetryFixture(at: string, historic = false) {
+  let clock = new Date(at);
+  const f = fixture(true);
+  const predecessorCapture = historic
+    ? "2026-11-22T05:20:06.230Z"
+    : "2026-09-05T08:00:00.000Z";
+  const claimPeriod = historic ? "2026-11-29@America/New_York" : weeklyPeriod;
+  if (historic) {
+    f.journal.createdAtUtc = "2026-11-29T05:05:49.981Z";
+    f.journal.suffix = "20261129T050549Z";
+    f.policy.acceptedPair.suffix = "20261122T050002Z";
+    f.journal.previousPair.suffix = f.policy.acceptedPair.suffix;
+    const [previous] = f.state.volumeGroupBackups!;
+    previous["display-name"] =
+      `arch-online-golden-${f.policy.acceptedPair.suffix}`;
+    for (
+      const member of [previous, ...f.state.bootBackups, ...f.state.rootBackups]
+    ) {
+      member["time-created"] = predecessorCapture;
+    }
+  }
+  const failedAt = historic
+    ? "2026-11-29T05:11:49.737Z"
+    : "2026-09-06T08:05:00.000Z";
   const runtime: RuntimeState = {
     policy: f.policy,
-    lastSuccessfulCaptureAtUtc: "2026-09-05T08:00:00.000Z",
+    lastSuccessfulCaptureAtUtc: predecessorCapture,
     cycle: {
       ...f.journal,
       phase: "failed",
-      updatedAtUtc: "2026-09-06T08:05:01.000Z",
-      failure: new SourceServiceContinuityError(remoteDaemon).message,
+      updatedAtUtc: historic
+        ? "2026-11-29T05:11:49.739Z"
+        : "2026-09-06T08:05:01.000Z",
+      failure: historicalFailure,
       retry: {
         disposition: "blocked",
         resumePhase: "planned",
         attempts: 1,
-        firstFailureAtUtc: "2026-09-06T08:05:00.000Z",
-        nextAttemptAtUtc: "2026-09-06T08:05:00.000Z",
-        deadlineAtUtc: "2026-09-06T12:05:00.000Z",
+        firstFailureAtUtc: failedAt,
+        nextAttemptAtUtc: failedAt,
+        deadlineAtUtc: new Date(
+          Date.parse(failedAt) + ONLINE_RETRY_POLICY.burstDeadlineMs,
+        ).toISOString(),
       },
     },
   };
   const owner = {
     machineId: "a".repeat(32),
     bootId: "11111111-1111-1111-1111-111111111111",
-    pid: 42,
+    pid: historic ? 706119 : 42,
     startTicks: "12345",
     journalSuffix: f.policy.acceptedPair.suffix,
-    startedAtUtc: "2026-09-06T07:59:58.000Z",
+    startedAtUtc: historic
+      ? "2026-11-29T05:00:02.067Z"
+      : "2026-09-06T07:59:58.000Z",
   };
   const claim: WindowClaim = {
-    windowId: weeklyPeriod,
-    periodId: weeklyPeriod,
+    windowId: claimPeriod,
+    periodId: claimPeriod,
     previousCycleSuffix: f.policy.acceptedPair.suffix,
     approvedSchedule: approvedScheduleOf(settledSchedule),
     status: "failed",
-    updatedAtUtc: "2026-09-06T08:05:02.000Z",
+    updatedAtUtc: historic
+      ? "2026-11-29T05:11:49.840Z"
+      : "2026-09-06T08:05:02.000Z",
     owner,
   };
-  const config = { source, policy: f.policy } as RuntimeConfig;
+  const config: RuntimeConfig = {
+    action: "cycle",
+    source,
+    policy: structuredClone(f.policy),
+    volumeGroupId: f.policy.volumeGroupId,
+    ociCliPath: "/fake/oci",
+    ociProfile: "TEST",
+    tenancyId: "tenancy",
+    guest: {
+      host: "codex@vps.pavlovcik.com",
+      rootUuid: "aaaaaaaa-1111-1111-1111-111111111111",
+      stagingUuid: "bbbbbbbb-2222-2222-2222-222222222222",
+    },
+  };
   const records = new Map<string, unknown>([
     [runtimePath, runtime],
     [CLAIM_PATH, claim],
     [schedulePath, settledSchedule],
+    [configPath, config],
   ]);
   const reads = (path: string) => Promise.resolve(records.get(path));
+  const read = <T>(path: string): Promise<T> => {
+    if (!records.has(path)) {
+      return Promise.reject(new Deno.errors.NotFound(path));
+    }
+    return Promise.resolve(structuredClone(records.get(path)) as T);
+  };
   const writes: string[] = [];
   const checks: string[] = [];
+  const guestCommands: string[] = [];
+  const guest = backupGuestControl(config.guest, (command, args) => {
+    assert(command === "ssh");
+    const shell = args.at(-1)!;
+    guestCommands.push(shell);
+    let stdout = "";
+    if (
+      shell.includes("codex-remote-daemon.service") ||
+      shell.includes("app-server-control.sock")
+    ) {
+      return Promise.resolve({ code: 1, stdout, stderr: "" });
+    }
+    if (shell.includes("/proc/sys/kernel/random/boot_id")) {
+      stdout = CONTINUITY.bootId;
+    }
+    if (shell.includes("InvocationID")) {
+      stdout = `ActiveState=active\nInvocationID=${"a".repeat(32)}`;
+    }
+    if (shell.includes("docker inspect")) {
+      stdout = ["guacamole", "guacd"].map((name) =>
+        `"${
+          "a".repeat(64)
+        }" "/guacamole-trial-${name}-1" true 0 "unless-stopped"`
+      ).join("\n");
+    }
+    return Promise.resolve({ code: 0, stdout, stderr: "" });
+  });
   const behavior = {
     ownerState: "dead" as "dead" | "live" | "unknown",
     sourceActive: true,
     interruption: "",
     busyAtProof: 0,
+    beforeFinalRead: () => {},
+    afterIntentSave: () => {},
   };
   let proofs = 0;
   const write = (path: string, value: unknown) => {
@@ -453,6 +559,11 @@ function scheduledRetryFixture(at: string) {
       : Promise.resolve();
   };
   f.ops.now = () => clock;
+  const create = f.ops.createBackupGroup;
+  f.ops.createBackupGroup = (suffix, prepare) => {
+    behavior.beforeFinalRead();
+    return create(suffix, prepare);
+  };
   const wait = f.ops.waitBackupGroup;
   f.ops.waitBackupGroup = async (id) => {
     await wait(id);
@@ -465,18 +576,51 @@ function scheduledRetryFixture(at: string) {
     ) item["time-created"] = clock.toISOString();
   };
 
+  const runtimeOverrides: NonNullable<Parameters<typeof runtimeMain>[2]> = {
+    lock: (_path, work) => work(),
+    now: () => clock,
+    read,
+    write,
+    gatePresent: () => Promise.resolve(false),
+    readGate: () => Promise.resolve(null),
+    owner: (startedAtUtc, journalSuffix) =>
+      Promise.resolve({ ...owner, startedAtUtc, journalSuffix }),
+    guest: () => guest,
+    operations: (_config, _policy, _guest, _evidence, save) => ({
+      ...f.ops,
+      save: async (cycle) => {
+        await f.ops.save(cycle);
+        await save(cycle);
+        if (cycle.volumeGroupBackupIntent && !cycle.volumeGroupBackupId) {
+          behavior.afterIntentSave();
+        }
+      },
+      ...(historic
+        ? {
+          observeSource: guest.observeSource,
+          acceptSource: guest.acceptSource,
+        }
+        : {}),
+    }),
+    proveRetrySourceIdle: () => {
+      checks.push("retry-source");
+      return ++proofs === behavior.busyAtProof
+        ? Promise.reject(new Error("Unproved source lock"))
+        : Promise.resolve();
+    },
+  };
   const run = () =>
     runScheduledBackup({
       now: () => clock,
-      read: async <T>(path: string) => await reads(path) as T,
+      read,
       write,
       owner: (startedAtUtc, journalSuffix) =>
         Promise.resolve({ ...owner, startedAtUtc, journalSuffix }),
       observeSource: () => {
         checks.push("source");
         return behavior.sourceActive
-          ? Promise.resolve(CONTINUITY)
-          : Promise.reject(new SourceServiceContinuityError(remoteDaemon));
+          ? historic ? guest.observeSource() : Promise.resolve(CONTINUITY)
+          : Promise.reject(new SourceServiceContinuityError(requiredService));
       },
       recovery: () => ({
         read: reads,
@@ -488,46 +632,30 @@ function scheduledRetryFixture(at: string) {
         proveIdle: (proof) => {
           checks.push("idle");
           assertClaimInventorySettled(
-            {
-              ...f.state,
-              observedAtUtc: at,
-              instance: { "lifecycle-state": "RUNNING" },
-              sourceVolumeGroup: { id: f.policy.volumeGroupId },
-              sourceVolumeGroupProved: true,
-              volumeGroupBackups: f.state.volumeGroupBackups!,
-            },
+            preCaptureInventory(f.state, clock.toISOString()),
             config,
             proof,
           );
           return Promise.resolve();
         },
       }),
-      runtime: async (beforeCycle, options) => {
-        assert(beforeCycle && options?.skipWhenOracleMutationBlocked);
-        const state = structuredClone(records.get(runtimePath)) as RuntimeState;
-        const control = await beforeCycle(state, config);
-        assert(control);
-        try {
-          await runBackupCycle(state.policy, state.cycle, f.ops, {
-            ...control,
-            proveRetrySourceIdle: () => {
-              checks.push("retry-source");
-              return ++proofs === behavior.busyAtProof
-                ? Promise.reject(new Error("Unproved source lock"))
-                : Promise.resolve();
-            },
-          });
-        } finally {
-          if (state.cycle.phase === "complete") {
-            state.lastSuccessfulCaptureAtUtc = state.cycle.captureIdentity
-              ?.captureTimeUtc;
-          }
-          await write(runtimePath, state);
-          await control.afterCycle?.(state.cycle);
-        }
-      },
+      runtime: (beforeCycle, options) =>
+        runtimeMain(beforeCycle, options, runtimeOverrides),
     });
-  return { run, f, runtime, claim, records, writes, checks, behavior };
+  return {
+    run,
+    runDirect: () => runtimeMain(undefined, {}, runtimeOverrides),
+    setClock: (time: string) => clock = new Date(time),
+    f,
+    runtime,
+    claim,
+    config,
+    records,
+    writes,
+    checks,
+    behavior,
+    guestCommands,
+  };
 }
 
 Deno.test("a settled weekly service refusal resumes the same suffix without crediting two periods", async () => {
@@ -570,7 +698,7 @@ Deno.test("pre-effect retry leaves unknown, live, and unexpected custody unchang
       ["intent", "ORACLE_RETRY_EFFECTS_RECORDED"],
       ["owner-live", "SCHEDULED_CLAIM_OWNER_LIVE"],
       ["owner-unknown", "ORACLE_RETRY_OWNER_UNPROVED"],
-      ["source-unavailable", "ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED"],
+      ["source-unavailable", "ORACLE_SOURCE_DOCKER_UNPROVED"],
       ["approval", "ORACLE_RETRY_SCHEDULE_UNPROVED"],
       ["group", "ORACLE_RETRY_GROUP_PRESENT"],
       ["member", "ORACLE_RETRY_MEMBER_UNPROVED"],
@@ -694,6 +822,315 @@ Deno.test("a crash after reopening requires fresh source custody on the next sch
   assert(!t.f.calls.includes("create-group"));
 });
 
+Deno.test("the November 29 claim completes once through the scheduler with the retired daemon unavailable", async () => {
+  const now = "2026-11-30T07:31:10.000Z";
+  const t = scheduledRetryFixture(now, true);
+  const failedEvidence = JSON.stringify({ claim: t.claim, state: t.runtime });
+  assert(await t.run() === "HEALTHY");
+  assert(JSON.stringify(t.records.get(t.writes[0])) === failedEvidence);
+  const saved = t.records.get(runtimePath) as RuntimeState;
+  const claim = t.records.get(CLAIM_PATH) as WindowClaim;
+  assert(saved.cycle.phase === "complete");
+  assert(saved.cycle.createdAtUtc === "2026-11-29T05:05:49.981Z");
+  assert(saved.cycle.suffix === "20261129T050549Z");
+  assert(saved.cycle.reopenedAttempt?.startedAtUtc === now);
+  assert(saved.cycle.captureIdentity?.captureTimeUtc === now);
+  assert(claim.periodId === "2026-11-29@America/New_York");
+  assert(claim.status === "complete");
+  const commands = t.guestCommands.length;
+  assert(commands > 0);
+  assert(
+    t.guestCommands.every((command) =>
+      !/codex-remote-daemon|app-server-control/.test(command)
+    ),
+  );
+  for (const { unit } of BACKUP_SOURCE_SERVICES) {
+    assert(
+      t.guestCommands.some((command) =>
+        command.includes(unit) && command.includes("InvocationID")
+      ),
+    );
+    assert(
+      t.guestCommands.some((command) =>
+        command.includes(unit) && command.includes("is-active")
+      ),
+    );
+  }
+  assert(await t.run() === "HEALTHY");
+  assert(t.guestCommands.length === commands);
+  assert(t.f.calls.filter((call) => call === "create-group").length === 1);
+  assert(t.f.state.volumeGroupBackups?.length === 1);
+});
+
+Deno.test("both orphaned reopen and final create refuse a new standalone source member", async () => {
+  for (const interruption of [true, false]) {
+    const t = scheduledRetryFixture("2026-09-07T08:00:00.000Z");
+    const addMember = () => {
+      t.f.state.bootBackups.push(backup("boot", "unexpected-standalone"));
+      t.f.state.allBackupCount++;
+    };
+    if (interruption) {
+      t.behavior.interruption = "journal-after";
+      await rejects(t.run, "The reopened journal was interrupted");
+      t.behavior.interruption = "";
+      addMember();
+    } else {
+      t.behavior.beforeFinalRead = addMember;
+    }
+    await rejects(t.run, "A newer standalone source member must fence CREATE");
+    const saved = t.records.get(runtimePath) as RuntimeState;
+    assert(saved.cycle.failure === "OCI_PRECAPTURE_MEMBER_UNPROVED");
+    assert(saved.cycle.volumeGroupBackupIntent === undefined);
+    assert(!t.f.calls.includes("create-group"));
+  }
+});
+
+Deno.test("reopening refuses changed backup limits on both sides of a journal interruption", async () => {
+  for (const key of ["retainPreviousPair", "allowFifthSlot"] as const) {
+    for (const interruption of [true, false]) {
+      const t = scheduledRetryFixture("2026-09-07T08:00:00.000Z");
+      if (interruption) {
+        t.behavior.interruption = "journal-after";
+        await rejects(t.run, "The reopened journal was interrupted");
+        t.behavior.interruption = "";
+      }
+      t.config.policy[key] = !t.config.policy[key];
+      await rejects(t.run, "A changed limit must fence CREATE");
+      assert(!t.f.calls.includes("create-group"));
+      assert(!t.f.calls.includes("delete-group"));
+    }
+  }
+});
+
+Deno.test("final OCI inventory preserves the verified provider slot ceiling", async () => {
+  const t = scheduledRetryFixture("2026-09-07T08:00:00.000Z");
+  t.f.state.freeBackupLimit = 4;
+  t.behavior.beforeFinalRead = () => {
+    t.f.state.allBackupCount++;
+    t.f.state.bootBackups.push({
+      ...backup("boot", "unrelated-standalone"),
+      "boot-volume-id": "unrelated-volume",
+    });
+  };
+  await rejects(t.run, "The new member fills the last spare provider slot");
+  assert(!t.f.calls.includes("create-group"));
+  const saved = t.records.get(runtimePath) as RuntimeState;
+  assert(saved.cycle.volumeGroupBackupIntent === undefined);
+  assert(
+    saved.cycle.failure === "Backup allowance changed before group creation",
+  );
+});
+
+function oneTimeRetry(at: string) {
+  const t = scheduledRetryFixture(at);
+  t.runtime.cycle.retry!.disposition = "retryable";
+  t.runtime.cycle.requiresSourceIdleProof = true;
+  const schedule: BackupSchedule = {
+    ...settledSchedule,
+    acceptanceWindow: {
+      approvedAtUtc: "2026-09-06T07:00:00.000Z",
+      startsAtUtc: "2026-09-06T07:30:00.000Z",
+      expiresAtUtc: "2026-09-06T10:00:00.000Z",
+      exactOperation: "one online scheduler acceptance capture",
+    },
+  };
+  t.claim.windowId = "acceptance@2026-09-06T07:30:00.000Z";
+  t.claim.approvedSchedule = approvedScheduleOf(schedule);
+  t.records.set(schedulePath, schedule);
+  return t;
+}
+
+Deno.test("direct cycle reuses the original one-time approval and rechecks it before intent", async () => {
+  const allowed = oneTimeRetry("2026-09-06T08:20:00.000Z");
+  await allowed.runDirect();
+  assert(
+    allowed.f.calls.filter((call) => call === "create-group").length === 1,
+  );
+  assert(
+    (allowed.records.get(CLAIM_PATH) as WindowClaim).status === "complete",
+  );
+  for (
+    const point of [
+      "expired",
+      "reconciled",
+      "final-read",
+      "intent-sync",
+      "claim-changed",
+    ]
+  ) {
+    const t = oneTimeRetry(
+      point === "expired" || point === "reconciled"
+        ? "2026-09-06T10:00:00.000Z"
+        : "2026-09-06T08:20:00.000Z",
+    );
+    if (point === "reconciled") {
+      await rejects(t.run, "The scheduler marks the expired claim for review");
+      assert(
+        (t.records.get(CLAIM_PATH) as WindowClaim).status ===
+          "reconciliation-required",
+      );
+    }
+    if (point === "final-read") {
+      t.behavior.beforeFinalRead = () => t.setClock("2026-09-06T10:00:00.000Z");
+    }
+    if (point === "intent-sync") {
+      t.behavior.afterIntentSave = () => t.setClock("2026-09-06T10:00:00.000Z");
+    }
+    if (point === "claim-changed") {
+      t.behavior.beforeFinalRead = () => t.records.delete(CLAIM_PATH);
+    }
+    await rejects(t.runDirect, `Direct cycle must stop after ${point}`);
+    assert(!t.f.calls.includes("create-group"));
+    const saved = t.records.get(runtimePath) as RuntimeState;
+    assert(
+      saved.cycle.volumeGroupBackupIntent ===
+        (point === "intent-sync" ? false : undefined),
+    );
+    if (point === "claim-changed") assert(!t.records.has(CLAIM_PATH));
+  }
+});
+
+Deno.test("direct catch-up preserves weekly authority and a replaced or missing claim cannot resume it", async () => {
+  const allowed = scheduledRetryFixture("2026-09-14T08:00:00.000Z");
+  allowed.runtime.cycle.retry!.disposition = "retryable";
+  allowed.runtime.cycle.requiresSourceIdleProof = true;
+  await allowed.runDirect();
+  const claim = allowed.records.get(CLAIM_PATH) as WindowClaim;
+  assert(claim.periodId === weeklyPeriod && claim.status === "complete");
+
+  for (const change of ["removed", "replacement"]) {
+    const t = oneTimeRetry("2026-09-06T08:20:00.000Z");
+    t.behavior.busyAtProof = 2;
+    await rejects(
+      t.runDirect,
+      "The original claim binding is saved before backoff",
+    );
+    const saved = t.records.get(runtimePath) as RuntimeState;
+    assert(saved.cycle.scheduledClaim?.windowId === t.claim.windowId);
+    if (change === "removed") {
+      t.records.delete(CLAIM_PATH);
+    } else {
+      t.records.set(schedulePath, settledSchedule);
+      t.records.set(CLAIM_PATH, {
+        ...t.claim,
+        windowId: weeklyPeriod,
+        approvedSchedule: approvedScheduleOf(settledSchedule),
+      });
+    }
+    t.setClock(saved.cycle.retry!.nextAttemptAtUtc);
+    await rejects(t.runDirect, "The original claim must remain available");
+    assert(!t.f.calls.includes("create-group"));
+  }
+});
+
+Deno.test("direct standing approval starts an unscheduled cycle without any schedule record", async () => {
+  const t = scheduledRetryFixture("2026-09-06T08:00:00.000Z");
+  for (const path of [runtimePath, CLAIM_PATH, schedulePath]) {
+    t.records.delete(path);
+  }
+  await t.runDirect();
+  const saved = t.records.get(runtimePath) as RuntimeState;
+  assert(saved.cycle.phase === "complete");
+  assert(saved.cycle.scheduledClaim === null);
+  assert(!t.records.has(CLAIM_PATH));
+  assert(t.f.calls.filter((call) => call === "create-group").length === 1);
+});
+
+Deno.test("pre-create retry refreshes the saved guest baseline after idle backoff", async () => {
+  for (const stillDown of [false, true]) {
+    const f = fixture();
+    let now = new Date(DATE);
+    f.ops.now = () => now;
+    f.journal.phase = "backing-up";
+    f.journal.requiresSourceIdleProof = true;
+    f.journal.sourceContinuityBeforeCapture = structuredClone(CONTINUITY);
+    const nextServiceId = "e".repeat(32);
+    await rejects(
+      () =>
+        runBackupCycle(f.policy, f.journal, f.ops, {
+          proveRetrySourceIdle: () => Promise.reject(new Error("Source busy")),
+        }),
+      "The idle check is retryable",
+    );
+    now = new Date(f.journal.retry!.nextAttemptAtUtc);
+    const checks: string[] = [];
+    f.ops.observeSource = () => {
+      checks.push("observe");
+      if (stillDown) {
+        return Promise.reject(
+          new SourceServiceContinuityError(requiredService),
+        );
+      }
+      const fresh = structuredClone(CONTINUITY);
+      fresh.serviceInvocations["system:docker.service"] = nextServiceId;
+      return Promise.resolve(fresh);
+    };
+    const resume = () =>
+      runBackupCycle(f.policy, f.journal, f.ops, {
+        proveRetrySourceIdle: () => {
+          checks.push("idle");
+          return Promise.resolve();
+        },
+      });
+    if (stillDown) {
+      await rejects(
+        resume,
+        "An unavailable required service must fence CREATE",
+      );
+      assert(!f.calls.includes("create-group"));
+    } else {
+      await resume();
+      assert((f.journal as BackupJournal).phase === "complete");
+      assert(
+        f.journal.sourceContinuityBeforeCapture?.serviceInvocations[
+          "system:docker.service"
+        ] === nextServiceId,
+      );
+    }
+    assert(checks.slice(0, 3).join(",") === "idle,idle,observe");
+  }
+});
+
+Deno.test("a recorded create keeps the historic baseline and compares all remaining services", async () => {
+  for (const drift of [false, true]) {
+    const f = fixture();
+    const historical = structuredClone(CONTINUITY);
+    historical.serviceInvocations[RETIRED_BACKUP_SOURCE_SERVICE_KEY] = "f"
+      .repeat(32);
+    f.journal.phase = "backing-up";
+    f.journal.volumeGroupBackupIntent = true;
+    f.journal.volumeGroupBackupId = "new-group";
+    f.journal.requiresSourceIdleProof = true;
+    f.journal.sourceContinuityBeforeCapture = historical;
+    await f.ops.waitBackupGroup("new-group");
+    f.ops.waitBackupGroup = () => Promise.resolve();
+    f.ops.observeSource = () => {
+      const later = structuredClone(CONTINUITY);
+      if (drift) {
+        later.serviceInvocations["system:caddy.service"] = "e".repeat(32);
+      }
+      return Promise.resolve(later);
+    };
+    const resume = () =>
+      runBackupCycle(f.policy, f.journal, f.ops, {
+        proveRetrySourceIdle: () =>
+          Promise.reject(
+            new Error("Recorded operations cannot bootstrap locks"),
+          ),
+      });
+    if (drift) {
+      await rejects(resume, "A required service changed after recorded intent");
+      assert(f.journal.retry?.disposition === "blocked");
+      assert(!f.calls.some((call) => call.startsWith("delete")));
+    } else {
+      await resume();
+      assert((f.journal as BackupJournal).phase === "complete");
+    }
+    assert(f.journal.sourceContinuityBeforeCapture === historical);
+    assert(!f.calls.includes("create-group"));
+  }
+});
+
 Deno.test("retry burst cools down after the bounded deadline", async () => {
   const f = fixture();
   let nowMs = Date.parse(DATE);
@@ -749,9 +1186,10 @@ Deno.test("failed journal without resume metadata stays blocked", async () => {
 Deno.test("lost create response reconciles the same group without a duplicate", async () => {
   const f = fixture();
   let createCalls = 0;
-  f.ops.createBackupGroup = (suffix) => {
+  f.ops.createBackupGroup = async (suffix, prepare) => {
     createCalls++;
     assert(suffix === f.journal.suffix);
+    await prepare(preCaptureInventory(f.state, f.ops.now().toISOString()));
     assert(f.journal.volumeGroupBackupIntent === true);
     if (createCalls === 1) {
       f.state.bootBackups.push(backup("boot", "new-boot", "new-group"));
@@ -1003,13 +1441,13 @@ Deno.test("grouped pair validator uses IDs and source metadata, never member dis
   );
 });
 
-Deno.test("a failed final pre-create read withdraws only the unsent intent", async () => {
+Deno.test("a failed final pre-create read leaves no create intent", async () => {
   const f = fixture();
   const create = f.ops.createBackupGroup;
   let attempts = 0;
   let now = Date.parse(DATE);
   f.ops.now = () => new Date(now);
-  f.ops.createBackupGroup = async (suffix) => {
+  f.ops.createBackupGroup = async (suffix, prepare) => {
     if (++attempts === 1) {
       throw new OnlineBackupRetryableError(
         "final inventory unavailable",
@@ -1017,13 +1455,13 @@ Deno.test("a failed final pre-create read withdraws only the unsent intent", asy
         "external-read",
       );
     }
-    return await create(suffix);
+    return await create(suffix, prepare);
   };
   await rejects(
     () => runBackupCycle(f.policy, f.journal, f.ops),
     "the failed read must remain visible",
   );
-  assert(f.journal.volumeGroupBackupIntent === false);
+  assert(f.journal.volumeGroupBackupIntent === undefined);
   assert(f.journal.retry?.disposition === "retryable");
   now = Date.parse(f.journal.retry!.nextAttemptAtUtc);
   await runBackupCycle(f.policy, f.journal, f.ops);
