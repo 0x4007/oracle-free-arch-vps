@@ -343,7 +343,8 @@ Use this procedure for `job-410e8074-6064-44d7-8d5c-73351a012076`, its worker ga
    ~~~bash
    unit=arch-vps-b2-v2-worker-410e8074-6064-44d7-8d5c-73351a012076-06b0749c-c1ec-4e3e-9413-1bb166090d48.service
    old_generation=/var/tmp/arch-vps-file-backup/generation-410e8074-6064-44d7-8d5c-73351a012076/v2-06b0749c-c1ec-4e3e-9413-1bb166090d48/0ead44f72aea4cbba6bf405597265805
-   test -z "$(sudo -n systemctl list-units --all --type=service --plain --no-legend --no-pager -- "$unit")"
+   listed_unit=$(sudo -n systemctl list-units --all --type=service --plain --no-legend --no-pager -- "$unit") || exit "$?"
+   test -z "$listed_unit" || exit 1
    for artifact in gate.json status.json failure.json native-custody.ndjson journal/upload-journal.ndjson; do
      sudo -n test -s "$old_generation/$artifact"
    done

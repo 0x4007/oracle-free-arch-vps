@@ -12,6 +12,12 @@ For the live root, count the exact GNU tar warnings for a file changing or disap
 
 The controller retains custody while a source can still be running. After a native timeout or failure, it verifies the gate, boot, invocation, source status, native journal, empty process tree and free source lock. A verifier failure also requires decrypt-bridge settlement. The controller records the exact failure proof before releasing custody. An eligible scheduled run can then archive the failed state and start one new job with fresh capture and gate IDs. The incomplete generation and its journals remain available to ordinary retention. A current accepted capture still satisfies the period. [November 30 recovery procedure](BACKUP-REPAIR-RUNBOOK.md#recover-the-november-30-failed-backblaze-worker)
 
+### Weekly replacement capture budget
+
+The first proved terminal failure counts as attempt 1. Its first replacement can start on the next eligible scheduled run. Further failures use the existing `ONLINE_RETRY_POLICY` across distinct capture IDs in the same weekly period. Attempt 2 waits 30 minutes after failure and the exponential delay caps at one hour. Six attempts or a four-hour burst leads to a 24-hour cooldown. The weekly total survives cooldowns. A verifier-only retry of the same capture adds no upload attempt. The controller derives this history from the SHA-256-bound predecessor archives recorded before each replacement. Failure alerts include the attempt count and earliest retry time in UTC.
+
+Scheduled retention still runs when a proved job becomes or remains `FAILED`. The existing grace period, source proofs, protected catalog and unresolved PUT rules govern cleanup. A saved, successful worker result can finish its original settlement after an interrupted gate clear. A cancelled Pi keeper that remains failed is retired only after an exact empty-cgroup proof and a fresh manager check.
+
 ## Scheduled retry after a required source service becomes unavailable — 2026-11-30
 
 A required service with an inactive state or missing invocation ID prevents an online Oracle capture. Before the controller records any capture effect, it rechecks this condition using the existing retry policy. These retries keep a durable requirement to prove the VPS backup source idle at admission and immediately before a new create intent. A failed service check after capture stays blocked so a changed source cannot be accepted.
