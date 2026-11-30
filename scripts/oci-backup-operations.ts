@@ -11,6 +11,7 @@ import {
 } from "./oci.ts";
 import { RetryableObservationError } from "./online-backup-contract.ts";
 import {
+  type BackupInventory,
   type BackupInventoryConfig,
   backupSnapshot,
   type FreeResourceSurfaceEvidence,
@@ -21,9 +22,11 @@ import {
   type BackupOperations,
   type BackupPair,
   type BackupPolicy,
+  type BackupRetirement,
   OnlineBackupBlockedError,
   OnlineBackupRetryableError,
   type ResumableBackupPhase,
+  validateRetirementSuccessor,
   validateStandingApproval,
 } from "./weekly-backup.ts";
 
@@ -325,6 +328,21 @@ export function ociBackupOperations(
       await time.sleep(5000);
     }
   };
+  const deleteRetiredBackup = async (
+    args: string[],
+    inventory: BackupInventory,
+    { successor, authorize }: BackupRetirement,
+  ) => {
+    if (policy.retainPreviousPair !== false || !authorize) {
+      throw new OnlineBackupBlockedError(
+        "ORACLE_RETIREMENT_APPROVAL_UNPROVED",
+        "retiring",
+      );
+    }
+    validateRetirementSuccessor(inventory, successor, policy);
+    await authorize();
+    await call(args, "retiring", "recorded-operation");
+  };
   return {
     now: time.now,
     save,
@@ -411,27 +429,36 @@ export function ociBackupOperations(
       if (!/^\d{8}T\d{6}Z$/.test(suffix)) {
         throw new Error("Invalid backup suffix");
       }
-      // The caller has finished the source idle and guest observations. Read
-      // fresh source, group and capacity before authorizing durable intent.
-      const inventory = await sourceInventory("backing-up");
-      if (inventory.totals.backups + 2 > (policy.allowFifthSlot ? 5 : 4)) {
-        throw new OnlineBackupBlockedError(
-          "Two free backup slots are unavailable at final creation check",
-          "backing-up",
-        );
-      }
       const displayName = `arch-online-golden-${suffix}`;
-      if (
-        active(inventory.volumeGroupBackups).some((item) =>
-          item["display-name"] === displayName
-        )
-      ) {
-        throw new OnlineBackupBlockedError(
-          "Matching group backup already exists; reconcile intent",
-          "backing-up",
-        );
+      const creationInventory = async () => {
+        const inventory = await sourceInventory("backing-up");
+        if (inventory.totals.backups + 2 > (policy.allowFifthSlot ? 5 : 4)) {
+          throw new OnlineBackupBlockedError(
+            "Two free backup slots are unavailable at final creation check",
+            "backing-up",
+          );
+        }
+        if (
+          active(inventory.volumeGroupBackups).some((item) =>
+            item["display-name"] === displayName
+          )
+        ) {
+          throw new OnlineBackupBlockedError(
+            "Matching group backup already exists; reconcile intent",
+            "backing-up",
+          );
+        }
+        return inventory;
+      };
+      // Guest observations are finished before either provider inventory.
+      const intent = await prepare(await creationInventory());
+      try {
+        await intent.authorize(await creationInventory());
+      } catch (error) {
+        intent.withdrawUnsent();
+        throw error;
       }
-      await prepare(inventory);
+      // From here onward an ambiguous response retains the durable intent.
       const response = dataObject(
         await call(
           [
@@ -465,7 +492,7 @@ export function ociBackupOperations(
         "backing-up",
         "recorded-operation",
       ),
-    deleteBackupGroup: async (id, members) => {
+    deleteBackupGroup: async (id, members, retirement) => {
       authorize();
       await evidence.assertNoOtherController();
       const source = await instance("retiring");
@@ -516,7 +543,7 @@ export function ociBackupOperations(
         (root && root["volume-group-backup-id"] !== id)
       ) throw new Error("Recorded member is not bound to the group backup");
       if (!deleting) {
-        await call(
+        await deleteRetiredBackup(
           [
             "bv",
             "volume-group-backup",
@@ -525,13 +552,13 @@ export function ociBackupOperations(
             id,
             "--force",
           ],
-          "retiring",
-          "recorded-operation",
+          inventory,
+          retirement,
         );
       }
       await waitAbsent([id, members.bootId, members.rootId], "retiring");
     },
-    deleteBackup: async (kind, id) => {
+    deleteBackup: async (kind, id, retirement) => {
       authorize();
       await evidence.assertNoOtherController();
       const source = await instance("retiring");
@@ -562,7 +589,7 @@ export function ociBackupOperations(
         throw new Error("Grouped members must be deleted through their group");
       }
       if (stringField(item, "lifecycle-state") !== "TERMINATING") {
-        await call(
+        await deleteRetiredBackup(
           [
             "bv",
             kind === "boot" ? "boot-volume-backup" : "backup",
@@ -571,8 +598,8 @@ export function ociBackupOperations(
             id,
             "--force",
           ],
-          "retiring",
-          "recorded-operation",
+          inventory,
+          retirement,
         );
       }
       await waitAbsent([id], "retiring");

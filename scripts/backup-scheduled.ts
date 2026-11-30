@@ -35,6 +35,9 @@ import {
 import {
   type BackupJournal,
   type BackupPair,
+  equalBackupPair,
+  equalBackupSource,
+  equalStandingBackupApproval,
   hasNoBackupCaptureEffects,
   hasNoBackupEffects,
   validateBackupPairForPolicy,
@@ -524,10 +527,18 @@ export function planScheduledClaim(
   }
 
   if (!cycleComplete && existing && isAcceptanceWindowId(existing.windowId)) {
-    // A one-time approval cannot silently turn into a standing approval after
-    // its exact bounded window expires. The existing journal remains for
-    // explicit reconciliation, and no new identity is allocated here.
-    if (currentWindow(schedule, now) !== existing.windowId) {
+    const cycle = state?.cycle;
+    const phase = cycle?.phase === "failed"
+      ? cycle.retry?.resumePhase
+      : cycle?.phase;
+    const acceptedAt = parseTimestamp(cycle?.sourceAcceptedAtUtc);
+    const accepted = (phase === "source-accepted" || phase === "retiring") &&
+      typeof cycle?.volumeGroupBackupId === "string" &&
+      cycle.volumeGroupBackupId !== "" && acceptedAt !== undefined &&
+      acceptedAt <= now.getTime();
+    // The one-time window gates new creation. A capture with a saved source
+    // acceptance can finish reconciliation under current standing authority.
+    if (!accepted && currentWindow(schedule, now) !== existing.windowId) {
       return { action: "skip", reason: "ACCEPTANCE_WINDOW_EXPIRED" };
     }
   }
@@ -987,6 +998,25 @@ export function assertClaimInventorySettled(
   }
 }
 
+function assertClaimPolicyBinding(
+  config: RuntimeConfig,
+  state: RuntimeState | undefined,
+): void {
+  if (
+    config.action !== "cycle" ||
+    !equalBackupSource(config.source, config.policy.source) ||
+    config.volumeGroupId !== config.policy.volumeGroupId ||
+    (state && (
+      !equalBackupSource(state.policy.source, config.source) ||
+      state.policy.volumeGroupId !== config.policy.volumeGroupId ||
+      !equalStandingBackupApproval(
+        state.policy.standingApproval,
+        config.policy.standingApproval,
+      )
+    ))
+  ) throw new Error("Claim source or standing approval differs");
+}
+
 function realClaimRecovery(
   config: RuntimeConfig,
   state: RuntimeState | undefined,
@@ -998,17 +1028,7 @@ function realClaimRecovery(
     async proveIdle(recovery) {
       let check: ClaimRecoveryCheck = "SOURCE_POLICY_IDENTITY";
       try {
-        if (
-          config.action !== "cycle" ||
-          JSON.stringify(config.source) !==
-            JSON.stringify(config.policy.source) ||
-          config.volumeGroupId !== config.policy.volumeGroupId ||
-          (state && (JSON.stringify(state.policy.source) !==
-              JSON.stringify(config.source) ||
-            state.policy.volumeGroupId !== config.policy.volumeGroupId ||
-            JSON.stringify(state.policy.standingApproval) !==
-              JSON.stringify(config.policy.standingApproval)))
-        ) throw new Error("Claim source or standing approval differs");
+        assertClaimPolicyBinding(config, state);
         check = "OCI_PREDECESSOR_ACCEPTANCE";
         if (state?.cycle.phase === "complete") {
           assertBackblazeLaunchAllowed(state, undefined);
@@ -1110,6 +1130,7 @@ async function reopenSettledServiceFailure(
     return refuse("EFFECT_MARKERS_PRESENT", "ORACLE_RETRY_EFFECTS_RECORDED");
   }
   try {
+    assertClaimPolicyBinding(config, state);
     assertCurrentBackupRetryLimits(config.policy, state.policy);
   } catch {
     return refuse(
@@ -1143,8 +1164,8 @@ async function reopenSettledServiceFailure(
         /\.\d{3}Z$/,
         "Z",
       ) ||
-    JSON.stringify(cycle.source) !== JSON.stringify(state.policy.source) ||
-    JSON.stringify(pair) !== JSON.stringify(state.policy.acceptedPair) ||
+    !equalBackupSource(cycle.source, state.policy.source) ||
+    !equalBackupPair(pair, state.policy.acceptedPair) ||
     claim.previousCycleSuffix !== pair.suffix ||
     previousCapture >= Math.min(ownerStarted, created) ||
     firstFailure < created || lastFailure < ownerStarted ||
@@ -1381,7 +1402,7 @@ async function prepareScheduledBackup(
       const latest = await deps.read<BackupSchedule>(
         ".private/backup-schedule.json",
       );
-      assertCaptureStillAuthorized(latest, current, deps.now());
+      return () => assertCaptureStillAuthorized(latest, current, deps.now());
     },
   };
 }

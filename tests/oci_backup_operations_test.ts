@@ -1,5 +1,10 @@
 import { ociBackupOperations } from "../scripts/oci-backup-operations.ts";
 import {
+  main as runtimeMain,
+  type RuntimeConfig,
+  type RuntimeState,
+} from "../scripts/backup-runtime.ts";
+import {
   newBackupJournal,
   OnlineBackupRetryableError,
   runBackupCycle,
@@ -14,6 +19,7 @@ import type {
 } from "../scripts/oci.ts";
 import type { BackupGuestControl } from "../scripts/oci-backup-operations.ts";
 import type { BackupPair, BackupPolicy } from "../scripts/weekly-backup.ts";
+import { oracleFailureReportReason } from "../scripts/backup-v2-report-reasons.ts";
 
 function assert(value: unknown, message = "Assertion failed"): asserts value {
   if (!value) throw new Error(message);
@@ -30,6 +36,16 @@ const suffix = "20260906T080000Z";
 const sourceBootId = "boot-1";
 const sourceRootId = "root-1";
 const sourceGroupBackupId = "group-1";
+const successor: BackupPair = {
+  suffix,
+  bootId: "new-boot",
+  rootId: "new-root",
+  volumeGroupBackupId: "new-group",
+};
+const createIntent = {
+  authorize: () => Promise.resolve(),
+  withdrawUnsent: () => {},
+};
 
 function instance(): JsonRecord {
   return {
@@ -100,6 +116,7 @@ interface MockState {
   bootBackups: JsonRecord[];
   rootBackups: JsonRecord[];
   group?: JsonRecord;
+  successor?: JsonRecord;
   groupGetStates?: string[];
   groupGetIndex: number;
   deleted: boolean;
@@ -178,6 +195,15 @@ function createState(
 }
 
 function runnerFor(state: MockState) {
+  const removeGroup = () => {
+    state.deleted = true;
+    state.bootBackups = state.bootBackups.filter((item) =>
+      item["volume-group-backup-id"] !== state.group?.id
+    );
+    state.rootBackups = state.rootBackups.filter((item) =>
+      item["volume-group-backup-id"] !== state.group?.id
+    );
+  };
   // The synchronous fixture still implements the asynchronous command runner.
   // deno-lint-ignore require-await
   return async (_command: string, args: string[]): Promise<CommandResult> => {
@@ -241,20 +267,19 @@ function runnerFor(state: MockState) {
     if (
       args.includes("bv") && args.includes("boot-volume-backup") &&
       args.includes("list")
-    ) return json(state.deleted ? [] : state.bootBackups);
+    ) return json(state.bootBackups);
     if (
       args.includes("bv") && args.includes("backup") &&
       args.includes("list")
-    ) return json(state.deleted ? [] : state.rootBackups);
+    ) return json(state.rootBackups);
     if (
       args.includes("bv") && args.includes("volume-group-backup") &&
       args.includes("list")
     ) {
       const result = state.deleted || !state.group ? [] : [{ ...state.group }];
+      if (state.successor) result.push(state.successor);
       if (state.group?.["lifecycle-state"] === "TERMINATING") {
-        state.deleted = true;
-        state.bootBackups = [];
-        state.rootBackups = [];
+        removeGroup();
       }
       return json(result);
     }
@@ -280,9 +305,7 @@ function runnerFor(state: MockState) {
       assert(state.group, "The mock group is absent");
       const next = state.groupGetStates?.[state.groupGetIndex++];
       if (next === "TERMINATED") {
-        state.deleted = true;
-        state.bootBackups = [];
-        state.rootBackups = [];
+        removeGroup();
       }
       return json({
         ...state.group,
@@ -295,9 +318,17 @@ function runnerFor(state: MockState) {
     ) {
       assert(state.group, "The mock group is absent");
       // OCI can remove the object before GET can ever return TERMINATED.
-      state.deleted = true;
-      state.bootBackups = [];
-      state.rootBackups = [];
+      removeGroup();
+      return json([]);
+    }
+    if (args.includes("delete") && args.includes("boot-volume-backup")) {
+      const id = args[args.indexOf("--boot-volume-backup-id") + 1];
+      state.bootBackups = state.bootBackups.filter((item) => item.id !== id);
+      return json([]);
+    }
+    if (args.includes("delete") && args.includes("backup")) {
+      const id = args[args.indexOf("--volume-backup-id") + 1];
+      state.rootBackups = state.rootBackups.filter((item) => item.id !== id);
       return json([]);
     }
     throw new Error(`Unhandled OCI command: ${args.join(" ")}`);
@@ -366,8 +397,13 @@ Deno.test("group creation checks the live source and uses one OCI group request"
         args.includes("volume-group-backup") && args.includes("list")
       ),
     );
-    callsAtAuthorization = state.calls.length;
-    return Promise.resolve();
+    return Promise.resolve({
+      ...createIntent,
+      authorize: () => {
+        callsAtAuthorization = state.calls.length;
+        return Promise.resolve();
+      },
+    });
   });
   assert(id === "created-group", "Provider group ID was not returned");
   const create = state.calls.find((args) =>
@@ -422,7 +458,7 @@ Deno.test("create transport loss is typed as recorded-operation retry", async ()
   const ops = operations(state, policy(), runner);
   let caught: unknown;
   try {
-    await ops.createBackupGroup(suffix, () => Promise.resolve());
+    await ops.createBackupGroup(suffix, () => Promise.resolve(createIntent));
   } catch (error) {
     caught = error;
   }
@@ -443,7 +479,7 @@ Deno.test("source volume-group drift refuses creation before the provider mutati
   });
   const ops = operations(state);
   await rejects(
-    () => ops.createBackupGroup(suffix, () => Promise.resolve()),
+    () => ops.createBackupGroup(suffix, () => Promise.resolve(createIntent)),
     "Source group drift must fail closed",
   );
   assert(
@@ -455,14 +491,14 @@ Deno.test("source volume-group drift refuses creation before the provider mutati
 });
 
 Deno.test("recorded group identity drift refuses cascading deletion", async () => {
-  const state = createState({ groupVolumeId: "different-group" });
-  const ops = operations(state);
+  const state = createState({ grouped: true, groupVolumeId: "different-group" });
+  const ops = operations(state, retirementPolicy(true));
   await rejects(
     () =>
       ops.deleteBackupGroup(sourceGroupBackupId, {
         bootId: sourceBootId,
         rootId: sourceRootId,
-      }),
+      }, { successor }),
     "Recorded group drift must fail closed",
   );
   assert(
@@ -491,21 +527,15 @@ Deno.test("group waiter waits through COMMITTED until AVAILABLE", async () => {
 
 Deno.test("grouped retention deletes one wrapper and proves member cascade", async () => {
   const state = createState({ grouped: true });
-  const ops = operations(
-    state,
-    policy({
-      suffix: "20260905T080000Z",
-      bootId: sourceBootId,
-      rootId: sourceRootId,
-      volumeGroupBackupId: sourceGroupBackupId,
-    }),
-  );
+  addSuccessor(state);
+  const ops = operations(state, retirementPolicy(true));
   await ops.deleteBackupGroup(sourceGroupBackupId, {
     bootId: sourceBootId,
     rootId: sourceRootId,
-  });
+  }, { successor, authorize: () => Promise.resolve() });
   assert(state.deleted, "Group termination was not observed");
-  assert(state.bootBackups.length === 0 && state.rootBackups.length === 0);
+  assert(state.bootBackups.map((item) => item.id).join() === successor.bootId);
+  assert(state.rootBackups.map((item) => item.id).join() === successor.rootId);
   assert(
     state.calls.some((args) =>
       args.includes("volume-group-backup") && args.includes("delete") &&
@@ -535,16 +565,11 @@ Deno.test("group deletion resumes with a missing member and never repeats DELETE
   state.group!["lifecycle-state"] = "TERMINATING";
   state.bootBackups = [];
   state.rootBackups[0]["lifecycle-state"] = "TERMINATING";
-  const selected = policy({
-    suffix: "20260905T080000Z",
-    bootId: sourceBootId,
-    rootId: sourceRootId,
-    volumeGroupBackupId: sourceGroupBackupId,
-  });
+  const selected = retirementPolicy(true);
   await operations(state, selected).deleteBackupGroup(sourceGroupBackupId, {
     bootId: sourceBootId,
     rootId: sourceRootId,
-  });
+  }, { successor });
   assert(!state.calls.some((args) => args.includes("delete")));
   assert(state.deleted);
 });
@@ -576,7 +601,11 @@ Deno.test("final creation inventory refuses exhausted replacement headroom", asy
   );
   state.rootBackups = [];
   await rejects(
-    () => operations(state).createBackupGroup(suffix, () => Promise.resolve()),
+    () =>
+      operations(state).createBackupGroup(
+        suffix,
+        () => Promise.resolve(createIntent),
+      ),
     "Four retained members leave only one free slot",
   );
   assert(
@@ -584,6 +613,150 @@ Deno.test("final creation inventory refuses exhausted replacement headroom", asy
       args.includes("volume-group-backup") && args.includes("create")
     ),
   );
+});
+
+function retirementPolicy(grouped: boolean): BackupPolicy {
+  return grouped
+    ? policy({
+      suffix: "20260905T080000Z",
+      bootId: sourceBootId,
+      rootId: sourceRootId,
+      volumeGroupBackupId: sourceGroupBackupId,
+    })
+    : policy();
+}
+
+function addSuccessor(state: MockState): void {
+  const id = successor.volumeGroupBackupId!;
+  state.successor = groupBackup(id, successor.bootId, successor.rootId);
+  state.bootBackups.push(member("boot", successor.bootId, id));
+  state.rootBackups.push(member("root", successor.rootId, id));
+}
+
+Deno.test("actual Oracle DELETE revalidates the accepted successor and current standing authority", async () => {
+  const cases = [
+    ["grouped rotation", true, "none", 1],
+    ["vanished successor", true, "successor-missing", 0],
+    ["invalid successor member", true, "successor-wrong", 0],
+    ["retention enabled before group DELETE", true, "retain", 0],
+    ["standing approval revoked before group DELETE", true, "approval", 0],
+    ["standalone rotation", false, "none", 2],
+    ["retention enabled between standalone DELETEs", false, "retain", 1],
+    ["vanished successor between standalone DELETEs", false, "successor-missing", 1],
+  ] as const;
+  const configPath = ".private/backup-controller.json";
+  const runtimePath = ".private/backup-runtime.json";
+  const now = () => new Date("2026-09-06T08:00:00.000Z");
+  for (const [name, grouped, drift, expectedDeletes] of cases) {
+    const pending = retirementPolicy(grouped);
+    const state = createState({ grouped });
+    if (!grouped) {
+      state.bootBackups = [member("boot", pending.acceptedPair.bootId, null)];
+      state.rootBackups = [member("root", pending.acceptedPair.rootId, null)];
+    }
+    addSuccessor(state);
+    const initial = config();
+    const controller: RuntimeConfig = {
+      ...initial,
+      action: "cycle",
+      guest: {
+        host: "codex@vps.pavlovcik.com",
+        rootUuid: "11111111-1111-1111-1111-111111111111",
+        stagingUuid: "22222222-2222-2222-2222-222222222222",
+      },
+      policy: {
+        ...structuredClone(pending),
+        // The configuration still names the seed, not the rotated pair.
+        acceptedPair: { suffix: "20260901T080000Z", bootId: "seed-b", rootId: "seed-r" },
+      },
+    };
+    const records = new Map<string, unknown>([
+      [configPath, controller],
+      [runtimePath, {
+        policy: pending,
+        cycle: {
+          ...newBackupJournal(pending, now()),
+          phase: "retiring",
+          bootId: successor.bootId,
+          rootId: successor.rootId,
+          volumeGroupBackupId: successor.volumeGroupBackupId,
+          sourceAcceptedAtUtc: now().toISOString(),
+        },
+      }],
+    ]);
+    let inventory = 0;
+    let configReads = 0;
+    // The engine first proves retirement, then the adapter reads again.
+    // Standalone retirement does the same for each exact member.
+    const finalInventory = grouped ? 2 : 6;
+    const base = runnerFor(state);
+    const runner: CommandRunner = (command, args) => {
+      if (args.includes("region-subscription")) inventory++;
+      if (inventory === finalInventory) {
+        if (args.includes("volume-group-backup") && args.includes("list")) {
+          if (drift === "successor-missing") state.successor = undefined;
+        }
+        if (args.includes("backup") && args.includes("list")) {
+          if (drift === "successor-wrong") {
+            state.rootBackups.find((item) => item.id === successor.rootId)!
+              .type = "INCREMENTAL";
+          }
+        }
+        if (args.includes("volume-attachment")) {
+          if (drift === "retain") controller.policy.retainPreviousPair = true;
+          if (drift === "approval") {
+            controller.policy.standingApproval.approvedAtUtc = "2026-09-06T09:00:00Z";
+          }
+        }
+      }
+      return base(command, args);
+    };
+    let failure: unknown;
+    try {
+      await runtimeMain(undefined, {}, {
+        lock: (_path, work) => work(),
+        now,
+        readGate: () => Promise.resolve(null),
+        read: <T>(path: string): Promise<T> => {
+          if (path === configPath) configReads++;
+          return records.has(path)
+            ? Promise.resolve(structuredClone(records.get(path)) as T)
+            : Promise.reject(new Deno.errors.NotFound(path));
+        },
+        write: (path, value) => {
+          records.set(path, structuredClone(value));
+          return Promise.resolve();
+        },
+        operations: (_config, selected, _guest, _evidence, save) => ({
+          ...operations(state, selected, runner),
+          save,
+        }),
+      });
+    } catch (error) {
+      failure = error;
+    }
+    const saved = records.get(runtimePath) as RuntimeState;
+    const deletes = state.calls.filter((args) => args.includes("delete"));
+    assert(deletes.length === expectedDeletes, name);
+    assert(inventory >= finalInventory, name);
+    if (drift === "none") {
+      assert(!failure && saved.cycle.phase === "complete", name);
+      assert(configReads === 1 + expectedDeletes, name);
+    } else {
+      assert(failure instanceof Error && saved.cycle.phase === "failed", name);
+      const reason = drift === "retain" || drift === "approval"
+        ? "ORACLE_RETIREMENT_APPROVAL_UNPROVED"
+        : "ORACLE_RETIREMENT_SUCCESSOR_UNPROVED";
+      assert(saved.cycle.failure === reason, name);
+      assert(oracleFailureReportReason(saved.cycle.failure) === reason, name);
+      assert(state.rootBackups.some((item) =>
+        item.id === pending.acceptedPair.rootId
+      ), name);
+      if (expectedDeletes === 1) {
+        assert(deletes[0].includes(pending.acceptedPair.bootId), name);
+      }
+    }
+  }
 });
 
 Deno.test("final OCI creation inventory follows retry custody and the six guest service reads", async () => {
@@ -672,5 +845,75 @@ Deno.test("final OCI creation inventory follows retry custody and the six guest 
       ),
       drift,
     );
+  }
+});
+
+Deno.test("the OCI adapter refreshes final inventory after intent and preserves sent intents", async () => {
+  for (
+    const drift of ["slots", "group", "candidate", "read-failure", "send-loss"] as const
+  ) {
+    const state = createState();
+    const selected = policy();
+    state.bootBackups = [member("boot", selected.acceptedPair.bootId, null)];
+    state.rootBackups = [member("root", selected.acceptedPair.rootId, null)];
+    const base = runnerFor(state);
+    let intentSaved = false;
+    let readAfterIntent = false;
+    let sends = 0;
+    const ops = operations(state, selected, async (command, args) => {
+      if (intentSaved && args.includes("region-subscription")) {
+        readAfterIntent = true;
+        if (drift === "read-failure") throw new Error("inventory transport");
+      }
+      if (args.includes("create")) {
+        assert(readAfterIntent, "A new provider read must follow intent");
+        sends++;
+        if (drift === "send-loss") {
+          await base(command, args);
+          throw new Error("provider response lost");
+        }
+      }
+      return await base(command, args);
+    });
+    const snapshot = ops.snapshot;
+    ops.snapshot = async () => ({
+      ...await snapshot(),
+      freeBackupLimit: 4,
+    });
+    ops.observeSource = () =>
+      Promise.resolve({
+        bootId: "11111111-1111-1111-1111-111111111111",
+        serviceInvocations: Object.fromEntries(BACKUP_SOURCE_SERVICES.map(
+          ({ scope, unit }) => [`${scope}:${unit}`, "a".repeat(32)],
+        )),
+        observedAtUtc: ops.now().toISOString(),
+      });
+    ops.save = (saved) => {
+      if (!intentSaved && saved.volumeGroupBackupIntent) {
+        intentSaved = true;
+        if (drift === "slots") {
+          state.bootBackups.push(member("boot", "extra", null));
+        }
+        if (drift === "group") state.sourceVolumeIds[1] = "other-root";
+        if (drift === "candidate") state.successor = groupBackup("candidate");
+      }
+      return Promise.resolve();
+    };
+    const journal = newBackupJournal(selected, ops.now());
+    await rejects(
+      () => runBackupCycle(selected, journal, ops),
+      drift,
+    );
+    assert(intentSaved && readAfterIntent, drift);
+    assert(sends === (drift === "send-loss" ? 1 : 0), drift);
+    assert(journal.volumeGroupBackupIntent === (drift === "send-loss"), drift);
+    assert(
+      journal.retry?.disposition ===
+        (drift === "read-failure" || drift === "send-loss"
+          ? "retryable"
+          : "blocked"),
+      drift,
+    );
+    assert(!state.calls.some((args) => args.includes("delete")), drift);
   }
 });

@@ -155,6 +155,10 @@ const messages = {
     "OCI needs two free backup slots for the recovery pair. Check the current backup allowance and inventory.",
   ORACLE_GROUP_CUSTODY_UNPROVED:
     "The Oracle group backup create outcome is ambiguous. Reconcile the exact operation before retrying.",
+  ORACLE_RETIREMENT_APPROVAL_UNPROVED:
+    "Current Oracle authority does not permit retiring the previous pair. Check the standing approval, source group and retention policy.",
+  ORACLE_RETIREMENT_SUCCESSOR_UNPROVED:
+    "OCI did not prove both available FULL members of the accepted replacement group. Keep the previous recovery pair and check current inventory.",
   ORACLE_RETRY_CAUSE_UNCLASSIFIED:
     "The Oracle cycle requires reconciliation. Inspect the failed cycle and its originating journal entry.",
   ORACLE_RETRY_B2_SOURCE_UNPROVED:
@@ -306,10 +310,16 @@ export interface BackblazeReportReasonFields {
 }
 
 const oracleFailures = new Map<string, BackblazeReportReason>([
+  ["ORACLE_RETIREMENT_APPROVAL_UNPROVED", "ORACLE_RETIREMENT_APPROVAL_UNPROVED"],
+  [
+    "ORACLE_RETIREMENT_SUCCESSOR_UNPROVED",
+    "ORACLE_RETIREMENT_SUCCESSOR_UNPROVED",
+  ],
   ["SOURCE_POLICY_IDENTITY", "ORACLE_RETRY_POLICY_BINDING_UNPROVED"],
   ["OCI_CONTROLLER_IDLE_BEFORE", "ORACLE_WRITER_CUSTODY_UNPROVED"],
   ["OCI_CONTROLLER_IDLE_AFTER", "ORACLE_WRITER_CUSTODY_UNPROVED"],
   ["OCI_INVENTORY_READ", "ORACLE_RETRY_INVENTORY_UNPROVED"],
+  ["OCI inventory transport failed", "ORACLE_RETRY_INVENTORY_UNPROVED"],
   ["OCI_SOURCE_CUSTODY", "ORACLE_RETRY_OCI_SOURCE_UNPROVED"],
   ["OCI_GROUP_CUSTODY", "ORACLE_RETRY_GROUP_UNSETTLED"],
   ["OCI_GROUP_NOT_SETTLED", "ORACLE_RETRY_GROUP_UNSETTLED"],
@@ -359,6 +369,18 @@ const oracleFailures = new Map<string, BackblazeReportReason>([
   [
     "Ambiguous group backup creation; do not retry creation",
     "ORACLE_GROUP_CUSTODY_UNPROVED",
+  ],
+  [
+    "Matching group backup already exists; reconcile intent",
+    "ORACLE_RETRY_GROUP_PRESENT",
+  ],
+  [
+    "Approved schedule changed while the capture was pending",
+    "ORACLE_RETRY_SCHEDULE_UNPROVED",
+  ],
+  [
+    "One-time scheduler acceptance window closed",
+    "ORACLE_RETRY_SCHEDULE_UNPROVED",
   ],
   [
     "Backblaze source custody is unproved before Oracle retry",

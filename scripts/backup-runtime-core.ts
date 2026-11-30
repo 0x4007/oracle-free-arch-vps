@@ -30,7 +30,9 @@ import {
   type BackupPolicy,
   type BackupRunControl,
   equalBackupSource,
+  equalStandingBackupApproval,
   newBackupJournal,
+  OnlineBackupBlockedError,
   runBackupCycle,
   validateStandingApproval,
 } from "./weekly-backup.ts";
@@ -114,7 +116,7 @@ function validateRuntimeApproval(config: RuntimeConfig, now: Date): void {
   }
 }
 
-async function assertCurrentBackupCreateAuthority(
+async function assertCurrentBackupMutationAuthority(
   read: typeof readPrivateJson,
   now: () => Date,
   original: RuntimeConfig,
@@ -127,13 +129,15 @@ async function assertCurrentBackupCreateAuthority(
     if (
       !equalBackupSource(latest.source, pending.source) ||
       latest.volumeGroupId !== pending.volumeGroupId ||
-      Date.parse(latest.policy.standingApproval.approvedAtUtc) !==
-        Date.parse(pending.standingApproval.approvedAtUtc) ||
+      !equalStandingBackupApproval(
+        latest.policy.standingApproval,
+        pending.standingApproval,
+      ) ||
       latest.tenancyId !== original.tenancyId ||
       latest.ociCliPath !== original.ociCliPath ||
       latest.ociProfile !== original.ociProfile ||
       latest.groupAccountingProved !== original.groupAccountingProved
-    ) throw new Error("OCI create binding changed");
+    ) throw new Error("OCI mutation binding changed");
   } catch (error) {
     throw new Error("Current OCI approval differs from the pending capture", {
       cause: error,
@@ -247,10 +251,10 @@ export async function main(
     if (
       state && (
         !equalBackupSource(state.policy.source, config.policy.source) ||
-        state.policy.standingApproval.exactOperation !==
-          config.policy.standingApproval.exactOperation ||
-        Date.parse(state.policy.standingApproval.approvedAtUtc) !==
-          Date.parse(config.policy.standingApproval.approvedAtUtc)
+        !equalStandingBackupApproval(
+          state.policy.standingApproval,
+          config.policy.standingApproval,
+        )
       )
     ) {
       throw new Error(
@@ -442,17 +446,34 @@ export async function main(
       return state;
     }, control?.afterPreparationFailure);
     const cycle = state.cycle;
+    const policy = state.policy;
+    const assertMutationAuthority = () =>
+      assertCurrentBackupMutationAuthority(
+        deps.read,
+        deps.now,
+        config,
+        policy,
+      );
     try {
-      await runBackupCycle(state.policy, cycle, operations(), {
+      await runBackupCycle(policy, cycle, operations(), {
         ...control,
         beforeCapture: async (journal, inventory) => {
-          await control?.beforeCapture?.(journal, inventory);
-          await assertCurrentBackupCreateAuthority(
-            deps.read,
-            deps.now,
-            config,
-            state!.policy,
+          const checkDeadline = await control?.beforeCapture?.(
+            journal,
+            inventory,
           );
+          await assertMutationAuthority();
+          return checkDeadline;
+        },
+        authorizeRetirement: async () => {
+          try {
+            await assertMutationAuthority();
+          } catch {
+            throw new OnlineBackupBlockedError(
+              "ORACLE_RETIREMENT_APPROVAL_UNPROVED",
+              "retiring",
+            );
+          }
         },
         proveRetrySourceIdle: (options) =>
           deps.proveRetrySourceIdle(options, deps),

@@ -206,6 +206,16 @@ export function hasNoBackupEffects(journal: BackupJournal): boolean {
     journal.sourceContinuityBeforeCapture === undefined;
 }
 
+export interface BackupRetirement {
+  successor: BackupPair;
+  authorize?: () => Promise<void>;
+}
+
+export interface BackupCreateIntent {
+  authorize(inventory: BackupPreCaptureInventory): Promise<void>;
+  withdrawUnsent(): void;
+}
+
 /** The online provider adapter has no source outage or recovery methods. */
 export interface BackupOperations {
   now(): Date;
@@ -213,25 +223,34 @@ export interface BackupOperations {
   save(journal: BackupJournal): Promise<void>;
   observeSource(): Promise<SourceContinuityEvidence>;
   acceptSource(): Promise<void>;
-  /** Do the final provider reads, then call prepare before dispatching CREATE. */
+  /** Reconcile again after prepare durably records the intent. */
   createBackupGroup(
     suffix: string,
-    prepare: (inventory: BackupPreCaptureInventory) => Promise<void>,
+    prepare: (
+      inventory: BackupPreCaptureInventory,
+    ) => Promise<BackupCreateIntent>,
   ): Promise<string>;
   waitBackupGroup(id: string): Promise<void>;
   deleteBackupGroup(
     id: string,
     members: Pick<BackupPair, "bootId" | "rootId">,
+    retirement: BackupRetirement,
   ): Promise<void>;
   /** Used only for an old standalone pair. Grouped pairs use the method above. */
-  deleteBackup(kind: "boot" | "root", id: string): Promise<void>;
+  deleteBackup(
+    kind: "boot" | "root",
+    id: string,
+    retirement: BackupRetirement,
+  ): Promise<void>;
 }
 
 export interface BackupRunControl {
   beforeCapture?: (
     journal: BackupJournal,
     inventory: BackupPreCaptureInventory,
-  ) => Promise<void>;
+  ) => Promise<void | (() => void)>;
+  /** Runtime authority is checked at each provider DELETE, after inventory. */
+  authorizeRetirement?: () => Promise<void>;
   proveRetrySourceIdle?: (
     options: { initializeMissingLock: boolean },
   ) => Promise<void>;
@@ -241,19 +260,25 @@ export interface BackupRunControl {
 
 export function equalBackupSource(a: BackupSource, b: BackupSource): boolean {
   return Object.keys(a).length === SOURCE_KEYS.length &&
+    Object.keys(b).length === SOURCE_KEYS.length &&
     SOURCE_KEYS.every((key) =>
       typeof a[key] === "string" && a[key] !== "" && a[key] === b[key]
     );
 }
 
-function equalOptional(a: string | undefined, b: string | undefined): boolean {
-  return (a ?? "") === (b ?? "");
+export function equalStandingBackupApproval(
+  current: BackupPolicy["standingApproval"],
+  saved: BackupPolicy["standingApproval"],
+): boolean {
+  return current.exactOperation === saved.exactOperation &&
+    Date.parse(current.approvedAtUtc) === Date.parse(saved.approvedAtUtc) &&
+    equalBackupSource(current.source, saved.source);
 }
 
-function equalPair(a: BackupPair, b: BackupPair): boolean {
+export function equalBackupPair(a: BackupPair, b: BackupPair): boolean {
   return a.suffix === b.suffix && a.bootId === b.bootId &&
     a.rootId === b.rootId &&
-    equalOptional(a.volumeGroupBackupId, b.volumeGroupBackupId);
+    a.volumeGroupBackupId === b.volumeGroupBackupId;
 }
 
 function parseUtc(value: unknown, label: string): number {
@@ -473,6 +498,39 @@ export function validateBackupPairForPolicy(
       identity.bootBackupId !== pair.bootId ||
       identity.rootBackupId !== pair.rootId
     ) throw new Error("Grouped pair member IDs do not match its group capture");
+  }
+}
+
+export function validateRetirementSuccessor(
+  inventory: BackupPairInventory,
+  successor: BackupPair,
+  policy: BackupPolicy,
+): void {
+  const predecessor = policy.acceptedPair;
+  const retiringIds = [
+    predecessor.bootId,
+    predecessor.rootId,
+    predecessor.volumeGroupBackupId,
+  ];
+  const successorIds = [
+    successor.bootId,
+    successor.rootId,
+    successor.volumeGroupBackupId,
+  ];
+  try {
+    if (
+      !validId(successor.volumeGroupBackupId) ||
+      !SUFFIX_PATTERN.test(successor.suffix) ||
+      successor.suffix === predecessor.suffix ||
+      new Set(successorIds).size !== successorIds.length ||
+      successorIds.some((id) => retiringIds.includes(id))
+    ) throw new Error("Replacement does not identify a separate backup pair");
+    validateBackupPairForPolicy(inventory, successor, policy.source, policy);
+  } catch {
+    throw new OnlineBackupBlockedError(
+      "ORACLE_RETIREMENT_SUCCESSOR_UNPROVED",
+      "retiring",
+    );
   }
 }
 
@@ -773,7 +831,7 @@ export async function runBackupCycle(
   ) throw new Error("Backup journal has an unknown online phase");
   if (
     !equalBackupSource(journal.source, policy.source) ||
-    !equalPair(journal.previousPair, policy.acceptedPair) ||
+    !equalBackupPair(journal.previousPair, policy.acceptedPair) ||
     !SUFFIX_PATTERN.test(journal.suffix) ||
     journal.suffix === journal.previousPair.suffix
   ) throw new Error("Backup journal belongs to another source or rotation");
@@ -829,6 +887,10 @@ export async function runBackupCycle(
   failureResumePhase = resumePhase;
 
   try {
+    if (retryBeforeAttempt && journal.reopenedAttempt) {
+      journal.reopenedAttempt.startedAtUtc = ops.now().toISOString();
+      await save();
+    }
     if (journal.phase === "planned") {
       const current = await snapshot();
       const limit = ceiling(policy, current);
@@ -895,32 +957,37 @@ export async function runBackupCycle(
         await proveRetrySourceIdle("backing-up");
         const before = await ops.observeSource();
         continuity(before);
+        const authorize = async (inventory: BackupPreCaptureInventory) => {
+          if (
+            !Number.isInteger(inventory.totals.backups) ||
+            inventory.totals.backups + 2 > limit
+          ) {
+            throw new OnlineBackupBlockedError(
+              "Backup allowance changed before group creation",
+              "backing-up",
+            );
+          }
+          const checkDeadline = await control.beforeCapture?.(
+            journal,
+            inventory,
+          );
+          checkDeadline?.();
+        };
         groupBackupId = await ops.createBackupGroup(
           journal.suffix,
           async (inventory) => {
-            if (
-              !Number.isInteger(inventory.totals.backups) ||
-              inventory.totals.backups + 2 > limit
-            ) {
-              throw new OnlineBackupBlockedError(
-                "Backup allowance changed before group creation",
-                "backing-up",
-              );
-            }
-            await control.beforeCapture?.(journal, inventory);
+            await authorize(inventory);
             // The final reads and authorization precede the durable intent.
             // A lost CREATE response keeps it for exact reconciliation.
             journal.sourceContinuityBeforeCapture = structuredClone(before);
             journal.volumeGroupBackupIntent = true;
             await save();
-            try {
-              await control.beforeCapture?.(journal, inventory);
-            } catch (error) {
-              // The approval can expire while the intent is being synced.
-              // This callback has not returned to the provider adapter yet.
-              journal.volumeGroupBackupIntent = false;
-              throw error;
-            }
+            return {
+              authorize,
+              withdrawUnsent: () => {
+                journal.volumeGroupBackupIntent = false;
+              },
+            };
           },
         );
         if (!validId(groupBackupId)) {
@@ -998,51 +1065,44 @@ export async function runBackupCycle(
 
     if (journal.phase === "retiring") {
       if (policy.retainPreviousPair) {
-        throw new Error("Retention policy prohibits deletion");
+        throw new OnlineBackupBlockedError(
+          "ORACLE_RETIREMENT_APPROVAL_UNPROVED",
+          "retiring",
+        );
       }
       if (!journal.sourceAcceptedAtUtc) {
         throw new Error("Source acceptance is absent");
       }
       const current = await snapshot(true);
       const replacementPair = replacement(journal);
-      validateBackupPairForPolicy(
-        current,
-        replacementPair,
-        policy.source,
-        policy,
-      );
+      validateRetirementSuccessor(current, replacementPair, policy);
       if (current.instanceState !== "RUNNING") {
         throw new Error("Source is not running during retention");
       }
+      const retirement: BackupRetirement = {
+        successor: replacementPair,
+        authorize: control.authorizeRetirement,
+      };
       if (journal.previousPair.volumeGroupBackupId) {
         await ops.deleteBackupGroup(journal.previousPair.volumeGroupBackupId, {
           bootId: journal.previousPair.bootId,
           rootId: journal.previousPair.rootId,
-        });
+        }, retirement);
       } else {
         for (const kind of ["boot", "root"] as const) {
           const beforeDelete = await snapshot(true);
-          validateBackupPairForPolicy(
-            beforeDelete,
-            replacementPair,
-            policy.source,
-            policy,
-          );
+          validateRetirementSuccessor(beforeDelete, replacementPair, policy);
           await ops.deleteBackup(
             kind,
             kind === "boot"
               ? journal.previousPair.bootId
               : journal.previousPair.rootId,
+            retirement,
           );
         }
       }
       const remaining = await snapshot(true);
-      validateBackupPairForPolicy(
-        remaining,
-        replacementPair,
-        policy.source,
-        policy,
-      );
+      validateRetirementSuccessor(remaining, replacementPair, policy);
       for (
         const id of [journal.previousPair.bootId, journal.previousPair.rootId]
       ) {
