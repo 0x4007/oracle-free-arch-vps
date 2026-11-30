@@ -11,6 +11,7 @@ import {
 } from "./oci.ts";
 import { RetryableObservationError } from "./online-backup-contract.ts";
 import {
+  type BackupInventory,
   type BackupInventoryConfig,
   backupSnapshot,
   type FreeResourceSurfaceEvidence,
@@ -21,9 +22,11 @@ import {
   type BackupOperations,
   type BackupPair,
   type BackupPolicy,
+  type BackupRetirement,
   OnlineBackupBlockedError,
   OnlineBackupRetryableError,
   type ResumableBackupPhase,
+  validateRetirementSuccessor,
   validateStandingApproval,
 } from "./weekly-backup.ts";
 
@@ -151,6 +154,35 @@ export function ociBackupOperations(
     ...config,
     volumeGroupId: policy.volumeGroupId,
   });
+  const verifyEligibility = async (resumePhase?: ResumableBackupPhase) => {
+    let proof;
+    try {
+      proof = await evidence.verify();
+    } catch (error) {
+      if (
+        error instanceof RetryableObservationError ||
+        error instanceof OciCommandError
+      ) {
+        throw new OnlineBackupRetryableError(
+          "Controller evidence transport failed",
+          resumePhase,
+          "external-read",
+        );
+      }
+      throw error;
+    }
+    if (
+      !Number.isInteger(proof.backupLimit) ||
+      proof.backupLimit < 2 || proof.backupLimit > 5
+    ) throw new Error("Current free backup allowance is not proved");
+    return {
+      accountAndLimitsProved: proof.accountAndLimitsProved &&
+        proof.objectStorageComplete && proof.objectStorageWithinLimit,
+      backupLimit: proof.backupLimit,
+      groupAccountingProved: proof.groupAccountingProved,
+      writersAbsent: true,
+    };
+  };
   const transportRunner: CommandRunner = async (command, args) => {
     try {
       return await runner(command, args);
@@ -325,31 +357,27 @@ export function ociBackupOperations(
       await time.sleep(5000);
     }
   };
+  const deleteRetiredBackup = async (
+    args: string[],
+    inventory: BackupInventory,
+    { acceptedCycle, authorize }: BackupRetirement,
+  ) => {
+    if (policy.retainPreviousPair !== false || !authorize) {
+      throw new OnlineBackupBlockedError(
+        "ORACLE_RETIREMENT_APPROVAL_UNPROVED",
+        "retiring",
+      );
+    }
+    await authorize();
+    validateRetirementSuccessor(inventory, acceptedCycle, policy, time.now());
+    await call(args, "retiring", "recorded-operation");
+  };
   return {
     now: time.now,
     save,
     snapshot: async () => {
       authorize();
-      let proof;
-      try {
-        proof = await evidence.verify();
-      } catch (error) {
-        if (
-          error instanceof RetryableObservationError ||
-          error instanceof OciCommandError
-        ) {
-          throw new OnlineBackupRetryableError(
-            "Controller evidence transport failed",
-            undefined,
-            "external-read",
-          );
-        }
-        throw error;
-      }
-      if (
-        !Number.isInteger(proof.backupLimit) ||
-        proof.backupLimit < 2 || proof.backupLimit > 5
-      ) throw new Error("Current free backup allowance is not proved");
+      const proof = await verifyEligibility();
       await evidence.assertNoOtherController();
       let inventory;
       try {
@@ -370,13 +398,7 @@ export function ociBackupOperations(
         }
         throw error;
       }
-      return backupSnapshot(inventory, {
-        accountAndLimitsProved: proof.accountAndLimitsProved &&
-          proof.objectStorageComplete && proof.objectStorageWithinLimit,
-        backupLimit: proof.backupLimit,
-        groupAccountingProved: proof.groupAccountingProved,
-        writersAbsent: true,
-      });
+      return backupSnapshot(inventory, proof);
     },
     observeSource: async () => {
       try {
@@ -406,32 +428,53 @@ export function ociBackupOperations(
         throw error;
       }
     },
-    createBackupGroup: async (suffix) => {
+    createBackupGroup: async (suffix, prepare) => {
       authorize();
       if (!/^\d{8}T\d{6}Z$/.test(suffix)) {
         throw new Error("Invalid backup suffix");
       }
-      // This is the final source/group/attachment check before mutation. It
-      // also gives an ambiguous provider response a complete inventory to
-      // reconcile, rather than blindly issuing a second create.
-      const inventory = await sourceInventory("backing-up");
-      if (inventory.totals.backups + 2 > (policy.allowFifthSlot ? 5 : 4)) {
-        throw new OnlineBackupBlockedError(
-          "Two free backup slots are unavailable at final creation check",
-          "backing-up",
-        );
-      }
       const displayName = `arch-online-golden-${suffix}`;
-      if (
-        active(inventory.volumeGroupBackups).some((item) =>
-          item["display-name"] === displayName
-        )
-      ) {
-        throw new OnlineBackupBlockedError(
-          "Matching group backup already exists; reconcile intent",
-          "backing-up",
-        );
+      const proof = await verifyEligibility("backing-up");
+      // Apply the same limits and account evidence to each fresh inventory.
+      const creationInventory = async () => {
+        const inventory = await sourceInventory("backing-up");
+        const current = backupSnapshot(inventory, proof);
+        if (!current.freeEligibilityProved) {
+          throw new OnlineBackupBlockedError(
+            "Source, group, eligibility or writer preflight failed",
+            "backing-up",
+          );
+        }
+        if (
+          current.allBackupCount + 2 >
+            Math.min(current.freeBackupLimit, policy.allowFifthSlot ? 5 : 4)
+        ) {
+          throw new OnlineBackupBlockedError(
+            "Two free backup slots are unavailable at final creation check",
+            "backing-up",
+          );
+        }
+        if (
+          active(inventory.volumeGroupBackups).some((item) =>
+            item["display-name"] === displayName
+          )
+        ) {
+          throw new OnlineBackupBlockedError(
+            "Matching group backup already exists; reconcile intent",
+            "backing-up",
+          );
+        }
+        return inventory;
+      };
+      // Guest observations are finished before either provider inventory.
+      const intent = await prepare(await creationInventory());
+      try {
+        await intent.authorize(await creationInventory());
+      } catch (error) {
+        intent.withdrawUnsent();
+        throw error;
       }
+      // From here onward an ambiguous response retains the durable intent.
       const response = dataObject(
         await call(
           [
@@ -465,7 +508,7 @@ export function ociBackupOperations(
         "backing-up",
         "recorded-operation",
       ),
-    deleteBackupGroup: async (id, members) => {
+    deleteBackupGroup: async (id, members, retirement) => {
       authorize();
       await evidence.assertNoOtherController();
       const source = await instance("retiring");
@@ -516,7 +559,7 @@ export function ociBackupOperations(
         (root && root["volume-group-backup-id"] !== id)
       ) throw new Error("Recorded member is not bound to the group backup");
       if (!deleting) {
-        await call(
+        await deleteRetiredBackup(
           [
             "bv",
             "volume-group-backup",
@@ -525,13 +568,13 @@ export function ociBackupOperations(
             id,
             "--force",
           ],
-          "retiring",
-          "recorded-operation",
+          inventory,
+          retirement,
         );
       }
       await waitAbsent([id, members.bootId, members.rootId], "retiring");
     },
-    deleteBackup: async (kind, id) => {
+    deleteBackup: async (kind, id, retirement) => {
       authorize();
       await evidence.assertNoOtherController();
       const source = await instance("retiring");
@@ -562,7 +605,7 @@ export function ociBackupOperations(
         throw new Error("Grouped members must be deleted through their group");
       }
       if (stringField(item, "lifecycle-state") !== "TERMINATING") {
-        await call(
+        await deleteRetiredBackup(
           [
             "bv",
             kind === "boot" ? "boot-volume-backup" : "backup",
@@ -571,8 +614,8 @@ export function ociBackupOperations(
             id,
             "--force",
           ],
-          "retiring",
-          "recorded-operation",
+          inventory,
+          retirement,
         );
       }
       await waitAbsent([id], "retiring");

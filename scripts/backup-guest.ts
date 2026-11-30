@@ -1,6 +1,8 @@
 import {
+  BACKUP_SOURCE_SERVICES,
   RetryableObservationError,
   type SourceContinuityEvidence,
+  SourceServiceContinuityError,
 } from "./online-backup-contract.ts";
 import { type CommandRunner, defaultRunner } from "./oci.ts";
 
@@ -8,7 +10,6 @@ export interface GuestPolicy {
   host: "codex@vps.pavlovcik.com";
   rootUuid: string;
   stagingUuid: string;
-  activityScriptPath: string;
 }
 export interface GuestJournal {
   rootUuid: string;
@@ -46,9 +47,6 @@ export function backupGuestControl(
     policy.host !== "codex@vps.pavlovcik.com" ||
     ![policy.rootUuid, policy.stagingUuid].every((id) =>
       /^[a-f0-9-]{36}$/.test(id)
-    ) ||
-    !/^\/home\/codex\/ops\/[a-zA-Z0-9/_.-]+\.ts$/.test(
-      policy.activityScriptPath,
     )
   ) throw new Error("Guest policy is not bound to the approved VPS");
   const remote = async (command: string) => {
@@ -127,40 +125,20 @@ export function backupGuestControl(
         throw new Error("Invalid source boot ID");
       }
       const serviceInvocations: Record<string, string> = {};
-      for (
-        const [scope, units] of [
-          ["system", [
-            "docker.service",
-            "caddy.service",
-            "shadowsocksr.service",
-            "tailscaled.service",
-          ]],
-          ["user", [
-            "vncserver.service",
-            "tailscaled.service",
-            "codex-remote-daemon.service",
-          ]],
-        ] as const
-      ) {
-        for (const unit of units) {
-          const output = await remote(
-            "systemctl " + (scope === "user" ? "--user " : "") +
-              "show -p ActiveState -p InvocationID " + shellQuote(unit),
-          );
-          const values = Object.fromEntries(
-            output.split("\n").map((line) => line.split("=")),
-          );
-          if (
-            values.ActiveState !== "active" ||
-            !/^[a-f0-9]{32}$/.test(values.InvocationID ?? "")
-          ) {
-            throw new Error(
-              "Source service is not active with a bound invocation: " + scope +
-                ":" + unit,
-            );
-          }
-          serviceInvocations[scope + ":" + unit] = values.InvocationID;
-        }
+      for (const service of BACKUP_SOURCE_SERVICES) {
+        const { scope, unit } = service;
+        const output = await remote(
+          "systemctl " + (scope === "user" ? "--user " : "") +
+            "show -p ActiveState -p InvocationID " + shellQuote(unit),
+        );
+        const values = Object.fromEntries(
+          output.split("\n").map((line) => line.split("=")),
+        );
+        if (
+          values.ActiveState !== "active" ||
+          !/^[a-f0-9]{32}$/.test(values.InvocationID ?? "")
+        ) throw new SourceServiceContinuityError(service);
+        serviceInvocations[scope + ":" + unit] = values.InvocationID;
       }
       return {
         bootId,
@@ -182,31 +160,11 @@ export function backupGuestControl(
       }
       // is-active with multiple units succeeds when any one is active.
       // Check each required service independently.
-      for (const unit of ["docker.service", "tailscaled.service"]) {
-        await remote("systemctl is-active " + shellQuote(unit) + " >/dev/null");
-      }
-      for (
-        const unit of [
-          "vncserver.service",
-          "tailscaled.service",
-          "codex-remote-daemon.service",
-        ]
-      ) {
+      for (const { scope, unit } of BACKUP_SOURCE_SERVICES) {
         await remote(
-          "systemctl --user is-active " + shellQuote(unit) + " >/dev/null",
+          "systemctl " + (scope === "user" ? "--user " : "") +
+            "is-active " + shellQuote(unit) + " >/dev/null",
         );
-      }
-      const socket =
-        "/home/codex/.codex/app-server-control/app-server-control.sock";
-      const daemon = JSON.parse(
-        await remote(
-          "/usr/local/bin/deno run --allow-net --allow-read=" +
-            shellQuote(socket) + " --allow-write=" + shellQuote(socket) + " " +
-            shellQuote(policy.activityScriptPath),
-        ),
-      );
-      if (!Number.isInteger(daemon.loadedThreads) || daemon.loadedThreads < 0) {
-        throw new Error("Codex daemon control API did not recover");
       }
       // Read actual served application markup, not only its health endpoint.
       let applicationReady = false;

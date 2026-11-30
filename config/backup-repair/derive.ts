@@ -21,6 +21,9 @@ const b2Entries = [
 const pending = [
   ...b2Entries,
   "scripts/alerting-backup-scheduled.ts",
+  "scripts/backup-runtime.ts",
+  "scripts/backup-recovery.ts",
+  "scripts/oci-group-restore-run.ts",
   "scripts/scheduled-backblaze-file-backup.ts",
   "scripts/plan-backblaze-retention.ts",
   "scripts/verify-backblaze-catalog.ts",

@@ -234,8 +234,6 @@ const controllerConfig = (action: "cycle" | "preflight") => ({
     host: "codex@controller",
     rootUuid: "root-uuid",
     stagingUuid: "staging-uuid",
-    activityScriptPath:
-      "/home/codex/ops/weekly-backup-controller/backup-guest-activity.ts",
   },
 });
 

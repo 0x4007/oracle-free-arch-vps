@@ -28,13 +28,12 @@ import {
   type ReleaseManifest,
   RELEASES_ROOT,
   type RemoteSeam,
+  type SourceIdleOptions,
   validateCatalogEntry,
   validateControllerState,
   validateReleaseManifest,
-  verifyUnitName,
   weekWindow,
   withinCatchUp,
-  workerUnitNameOf,
 } from "./backblaze-file-backup.ts";
 import {
   assertBackupV2StatusTransition,
@@ -256,7 +255,7 @@ export interface BackupV2ControllerCapabilities {
   };
   create(periodKey: string): Promise<BackupV2WorkerSettings>;
   /** Includes existing Oracle/scheduled claim, legacy invocation/lock settlement. */
-  admit(legacy: ControllerState): Promise<void>;
+  admit(legacy: ControllerState, freshCapture?: boolean): Promise<void>;
   install(settings: BackupV2WorkerSettings): Promise<void>;
   launch(
     settings: BackupV2WorkerSettings,
@@ -631,7 +630,7 @@ export async function stepBackupV2Controller(
     }
     await withBackblazeReportReason(
       "B2_BACKUP_ADMISSION_BLOCKED",
-      () => deps.admit(state.legacy),
+      () => deps.admit(state.legacy, true),
     );
     await deps.archive(input);
     const settings = validateBackupV2WorkerSettings(
@@ -1757,7 +1756,7 @@ export function realBackupV2ControllerCapabilities(
         publicationAttemptId: crypto.randomUUID(),
       });
     },
-    async admit(legacy) {
+    async admit(legacy, freshCapture = false) {
       const oracleState = await deps.private.read(
         ".private/backup-runtime.json",
       );
@@ -1768,32 +1767,21 @@ export function realBackupV2ControllerCapabilities(
       );
       assertBackblazeLaunchAllowed(oracleState, claim);
       if (legacy.job && !["COMPLETE", "FAILED"].includes(legacy.job.phase)) {
-        fail();
+        throw new BackblazeReportError("B2_BACKUP_SOURCE_CUSTODY_UNPROVED");
       }
-      const check = await deps.remote.root(
-        `flock -n ${shellQuote(GATE_SOURCE_LOCK_PATH)} true`,
-      );
-      if (check.code !== 0) fail();
-      if (legacy.job) {
-        for (
-          const name of [
-            workerUnitNameOf(legacy.job.envelope.request.generation),
-            verifyUnitName(legacy.job.envelope.request.generation),
-          ]
-        ) {
-          const observed = await deps.remote.observe(
-            name,
-            legacy.job.envelope.request.jobId,
+      await withBackblazeReportReason(
+        "B2_BACKUP_SOURCE_CUSTODY_UNPROVED",
+        async () => {
+          await proveBackblazeSourceIdle(
+            deps.remote,
+            await backupV2SourceIdleOptions(
+              normalizeBackupV2ControllerState(legacy),
+              deps.private,
+              { initializeMissingLock: freshCapture, now: deps.now() },
+            ),
           );
-          if (
-            !observed.reachable || !observed.lockFree ||
-            Number(observed.props.get("MainPID") || 0) !== 0 ||
-            Number(observed.props.get("ControlPID") || 0) !== 0 ||
-            (observed.props.get("LoadState") !== "not-found" &&
-              Number(observed.props.get("TasksCurrent") || 0) !== 0)
-          ) fail();
-        }
-      }
+        },
+      );
     },
     async install(settings) {
       const recipient = (await loadSourceConfig(deps)).recipientBytes;
@@ -2268,6 +2256,86 @@ type CleanupProof = {
     & { code: 0 };
 };
 
+async function legacySourceIdleOptions(
+  legacy: ControllerState | undefined,
+  privateIO: Pick<PrivateSeam, "read">,
+  now: Date,
+): Promise<SourceIdleOptions> {
+  const operator = legacy?.job?.phase === "FAILED"
+    ? await (await import("./backblaze-operator-continuation.ts"))
+      .readOperatorSourceIdleEvidence(legacy, privateIO, now)
+    : undefined;
+  return {
+    legacyJob: legacy?.job,
+    operator,
+    now,
+    readLegacyCheckpoint: (jobId) =>
+      privateIO.read(
+        `${PIP_JOB_EVIDENCE_PATH}/${jobId}/settled-controller.json`,
+      ),
+  };
+}
+
+async function backupV2MaintenanceSettled(
+  privateIO: Pick<PrivateSeam, "read">,
+): Promise<boolean> {
+  const [retention, catalog] = await Promise.all([
+    readBackupV2RetentionControl(privateIO),
+    readBackupV2RetentionControl(privateIO, true),
+  ]);
+  return (!retention || !backupV2RetentionNeedsReconcile(retention)) &&
+    (!catalog || !backupV2RetentionNeedsReconcile(catalog));
+}
+
+/** Separately authorize an inode replacement and any loaded legacy unit. */
+export async function backupV2SourceIdleOptions(
+  state: BackupV2ControllerState | undefined,
+  privateIO: Pick<PrivateSeam, "read">,
+  { initializeMissingLock = false, now = new Date() } = {},
+): Promise<SourceIdleOptions> {
+  return {
+    ...await legacySourceIdleOptions(state?.legacy, privateIO, now),
+    proveLoadedUnits: true,
+    initializeMissingLock: initializeMissingLock &&
+      await backupV2SourceCanReplaceLock(state, privateIO).catch(() => false),
+  };
+}
+
+async function backupV2SourceCanReplaceLock(
+  state: BackupV2ControllerState | undefined,
+  privateIO: Pick<PrivateSeam, "read">,
+): Promise<boolean> {
+  const job = state?.job;
+  if (job && job.phase !== "COMPLETE") {
+    if (job.phase !== "FAILED") return false;
+    for (
+      const gate of job.activeKind === "worker"
+        ? [job.workerGate]
+        : [job.workerGate, job.verifierGate]
+    ) {
+      if (!gate.custody) return false;
+      const saved = await privateIO.read<
+        CleanupProof & {
+          cancellation?: boolean;
+        }
+      >(proofPath(gate));
+      const stop = saved?.exactStop;
+      if (
+        !stop || stop.code !== 0 || stop.completed !== true ||
+        stop.unitName !== gate.unitName ||
+        stop.invocationId !== gate.custody.invocationId ||
+        stop.sourceBootId !== gate.sourceBootId ||
+        !isDeepStrictEqual(saved.gate, gate) ||
+        saved.proof?.sourceBootId !== gate.sourceBootId ||
+        !isDeepStrictEqual(saved.proof.identity, gate.custody) ||
+        (saved.cancellation !== true &&
+          !backupV2ProcessesSettled(gate, saved.proof))
+      ) return false;
+    }
+  }
+  return await backupV2MaintenanceSettled(privateIO);
+}
+
 async function prepareAcceptedBackupV2ScratchCleanup(
   job: BackupV2ControllerJob,
   maintenanceJobId: string,
@@ -2304,6 +2372,7 @@ async function prepareAcceptedBackupV2ScratchCleanup(
 
 async function proveRetentionIdle(
   deps: PiDeps,
+  state: BackupV2ControllerState,
   initializeMissingLock = false,
 ): Promise<void> {
   await withBackblazeReportReason(
@@ -2316,7 +2385,15 @@ async function proveRetentionIdle(
   );
   await withBackblazeReportReason(
     "B2_RETENTION_CUSTODY_UNPROVED",
-    () => proveBackblazeSourceIdle(deps.remote, { initializeMissingLock }),
+    async () => {
+      await proveBackblazeSourceIdle(
+        deps.remote,
+        await backupV2SourceIdleOptions(state, deps.private, {
+          initializeMissingLock,
+          now: deps.now(),
+        }),
+      );
+    },
   );
 }
 
@@ -2436,7 +2513,7 @@ async function startRetentionControl(
   verifyCatalogOnly: boolean,
 ): Promise<BackupV2RetentionControl> {
   // Only fresh admission, with the Pi gate absent, can initialize the lock.
-  await proveRetentionIdle(deps, true);
+  await proveRetentionIdle(deps, state, true);
   const settings = withoutKey(
     await withBackblazeReportReason(
       "B2_RETENTION_SOURCE_PREFLIGHT_FAILED",
@@ -2771,7 +2848,7 @@ async function readPrivatePlan(
 }
 
 interface BackupV2RetentionCycleSeam {
-  proveIdle(deps: PiDeps): Promise<void>;
+  proveIdle(deps: PiDeps, state: BackupV2ControllerState): Promise<void>;
   installRuntime(
     control: BackupV2RetentionControl,
     deps: PiDeps,
@@ -3122,7 +3199,7 @@ export async function runBackupV2RetentionCycle(
   }
   if (current.phase === "REQUESTED") {
     if (live !== null) same(validateBackupV2Gate(live), current.gate);
-    await io.proveIdle(deps);
+    await io.proveIdle(deps, state);
     const before = await caps.observe(current.gate);
     if (
       before.unit !== "ABSENT" ||
@@ -3199,7 +3276,7 @@ export async function runBackupV2RetentionCycle(
       if (observed.unit === "ABSENT" && !current.gate.custody) {
         // With no acknowledged invocation, the exact unique unit can be
         // retried after a controller crash preceding the launch.
-        await io.proveIdle(deps);
+        await io.proveIdle(deps, state);
         await launch();
         return report(true);
       }

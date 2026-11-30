@@ -26,6 +26,70 @@ export interface SourceContinuityEvidence {
   observedAtUtc: string;
 }
 
+export const BACKUP_SOURCE_SERVICES = [
+  {
+    scope: "system",
+    unit: "docker.service",
+    reason: "ORACLE_SOURCE_DOCKER_UNPROVED",
+  },
+  {
+    scope: "system",
+    unit: "caddy.service",
+    reason: "ORACLE_SOURCE_CADDY_UNPROVED",
+  },
+  {
+    scope: "system",
+    unit: "shadowsocksr.service",
+    reason: "ORACLE_SOURCE_SHADOWSOCKSR_UNPROVED",
+  },
+  {
+    scope: "system",
+    unit: "tailscaled.service",
+    reason: "ORACLE_SOURCE_SYSTEM_TAILSCALE_UNPROVED",
+  },
+  {
+    scope: "user",
+    unit: "vncserver.service",
+    reason: "ORACLE_SOURCE_VNC_UNPROVED",
+  },
+  {
+    scope: "user",
+    unit: "tailscaled.service",
+    reason: "ORACLE_SOURCE_USER_TAILSCALE_UNPROVED",
+  },
+] as const;
+
+export const RETIRED_BACKUP_SOURCE_SERVICE_KEY =
+  "user:codex-remote-daemon.service";
+const sourceFailurePrefix =
+  "Source service is not active with a bound invocation: ";
+
+type BackupSourceService = typeof BACKUP_SOURCE_SERVICES[number];
+
+function sourceContinuityFailure(service: BackupSourceService): string {
+  return sourceFailurePrefix + `${service.scope}:${service.unit}`;
+}
+
+export class SourceServiceContinuityError extends Error {
+  constructor(service: BackupSourceService) {
+    super(sourceContinuityFailure(service));
+  }
+}
+
+export function failedBackupSourceService(failure: unknown) {
+  // An exact saved failure remains eligible for guarded journal recovery.
+  if (failure === sourceFailurePrefix + RETIRED_BACKUP_SOURCE_SERVICE_KEY) {
+    return {
+      scope: "user",
+      unit: "codex-remote-daemon.service",
+      reason: "ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED",
+    } as const;
+  }
+  return BACKUP_SOURCE_SERVICES.find((service) =>
+    sourceContinuityFailure(service) === failure
+  );
+}
+
 export interface MachineRestoreProof {
   generation: string;
   indexSha256: string;

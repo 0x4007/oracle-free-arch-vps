@@ -3,7 +3,14 @@ import type {
   OnlineCaptureIdentity,
   SourceContinuityEvidence,
 } from "./online-backup-contract.ts";
-import { ONLINE_RETRY_POLICY } from "./online-backup-contract.ts";
+import {
+  BACKUP_SOURCE_SERVICES,
+  ONLINE_RETRY_POLICY,
+  RETIRED_BACKUP_SOURCE_SERVICE_KEY,
+  SourceServiceContinuityError,
+} from "./online-backup-contract.ts";
+import type { ScheduledCaptureClaim } from "./backup-scheduled.ts";
+import type { BackupInventory } from "./oci-backup-inventory.ts";
 import { type JsonRecord, numberField, stringField } from "./oci.ts";
 
 const SUFFIX_PATTERN = /^\d{8}T\d{6}Z$/;
@@ -106,9 +113,17 @@ export interface BackupJournal {
   phase: BackupPhase;
   createdAtUtc: string;
   updatedAtUtc: string;
+  /** The most recent retry start, independent of generation age. */
+  attemptStartedAtUtc?: string;
+  /** Null identifies a cycle started with direct standing approval. */
+  scheduledClaim?: ScheduledCaptureClaim | null;
+  /** Keep the original generation and predecessor cutoff across retries. */
+  reopenedAttempt?: { startedAtUtc: string; predecessorCaptureAtUtc: string };
 
   /** Failed phase remains visible while this metadata controls a safe resume. */
   retry?: OnlineBackupRetry;
+  /** Pre-create service retries recheck the VPS source lock before effects. */
+  requiresSourceIdleProof?: true;
 
   /** Durable group create intent and returned ID. Intent is saved before the
    * provider call and the ID is saved before any waiter is started. */
@@ -152,6 +167,64 @@ export interface BackupSnapshot {
   writersAbsent: boolean;
 }
 
+type BackupPairInventory = Pick<
+  BackupSnapshot,
+  "bootBackups" | "rootBackups" | "volumeGroupBackups"
+>;
+
+export type BackupPreCaptureInventory =
+  & Pick<
+    BackupInventory,
+    | "observedAtUtc"
+    | "instance"
+    | "sourceAttachmentsProved"
+    | "sourceVolumeGroupProved"
+    | "sourceVolumeGroup"
+    | "volumeGroupBackups"
+    | "bootBackups"
+    | "rootBackups"
+  >
+  & { totals: Pick<BackupInventory["totals"], "backups"> };
+
+/** A saved baseline or a withdrawn, provably unsent intent allows new proof. */
+export function hasNoBackupCaptureEffects(journal: BackupJournal): boolean {
+  return (journal.volumeGroupBackupIntent === undefined ||
+    journal.volumeGroupBackupIntent === false) &&
+    journal.volumeGroupBackupId === undefined &&
+    journal.captureIdentity === undefined &&
+    journal.sourceContinuityAfterCapture === undefined &&
+    journal.sourceAcceptedAtUtc === undefined &&
+    journal.bootId === undefined && journal.rootId === undefined &&
+    journal.stoppedEpoch === undefined && journal.bootIntent === undefined &&
+    journal.rootIntent === undefined &&
+    journal.outageStartedAtUtc === undefined &&
+    journal.recoveryStatus === undefined;
+}
+
+/** The legacy service refusal must predate even the first guest observation. */
+export function hasNoBackupEffects(journal: BackupJournal): boolean {
+  return hasNoBackupCaptureEffects(journal) &&
+    journal.volumeGroupBackupIntent === undefined &&
+    journal.sourceContinuityBeforeCapture === undefined;
+}
+
+type BackupCaptureRecord =
+  & Pick<
+    BackupJournal,
+    "volumeGroupBackupId" | "bootId" | "rootId" | "sourceAcceptedAtUtc"
+  >
+  & { captureIdentity?: Partial<OnlineCaptureIdentity> };
+
+export interface BackupRetirement {
+  acceptedCycle: BackupCaptureRecord & Pick<BackupJournal, "suffix">;
+  authorize?: () => Promise<void>;
+}
+
+export interface BackupCreateIntent {
+  authorize(inventory: BackupPreCaptureInventory): Promise<void>;
+  withdrawUnsent(): void;
+}
+
 /** The online provider adapter has no source outage or recovery methods. */
 export interface BackupOperations {
   now(): Date;
@@ -159,37 +232,62 @@ export interface BackupOperations {
   save(journal: BackupJournal): Promise<void>;
   observeSource(): Promise<SourceContinuityEvidence>;
   acceptSource(): Promise<void>;
-  createBackupGroup(suffix: string): Promise<string>;
+  /** Reconcile again after prepare durably records the intent. */
+  createBackupGroup(
+    suffix: string,
+    prepare: (
+      inventory: BackupPreCaptureInventory,
+    ) => Promise<BackupCreateIntent>,
+  ): Promise<string>;
   waitBackupGroup(id: string): Promise<void>;
   deleteBackupGroup(
     id: string,
     members: Pick<BackupPair, "bootId" | "rootId">,
+    retirement: BackupRetirement,
   ): Promise<void>;
   /** Used only for an old standalone pair. Grouped pairs use the method above. */
-  deleteBackup(kind: "boot" | "root", id: string): Promise<void>;
+  deleteBackup(
+    kind: "boot" | "root",
+    id: string,
+    retirement: BackupRetirement,
+  ): Promise<void>;
 }
 
 export interface BackupRunControl {
-  beforeCapture?: () => Promise<void>;
+  beforeCapture?: (
+    journal: BackupJournal,
+    inventory: BackupPreCaptureInventory,
+  ) => Promise<void | (() => void)>;
+  /** Runtime authority is checked at each provider DELETE, after inventory. */
+  authorizeRetirement?: () => Promise<void>;
+  proveRetrySourceIdle?: (
+    options: { initializeMissingLock: boolean },
+  ) => Promise<void>;
   /** Runtime-only hook invoked after the final journal write. */
   afterCycle?: (cycle: BackupJournal) => Promise<void>;
 }
 
-function equalSource(a: BackupSource, b: BackupSource): boolean {
+export function equalBackupSource(a: BackupSource, b: BackupSource): boolean {
   return Object.keys(a).length === SOURCE_KEYS.length &&
+    Object.keys(b).length === SOURCE_KEYS.length &&
     SOURCE_KEYS.every((key) =>
       typeof a[key] === "string" && a[key] !== "" && a[key] === b[key]
     );
 }
 
-function equalOptional(a: string | undefined, b: string | undefined): boolean {
-  return (a ?? "") === (b ?? "");
+export function equalStandingBackupApproval(
+  current: BackupPolicy["standingApproval"],
+  saved: BackupPolicy["standingApproval"],
+): boolean {
+  return current.exactOperation === saved.exactOperation &&
+    Date.parse(current.approvedAtUtc) === Date.parse(saved.approvedAtUtc) &&
+    equalBackupSource(current.source, saved.source);
 }
 
-function equalPair(a: BackupPair, b: BackupPair): boolean {
+export function equalBackupPair(a: BackupPair, b: BackupPair): boolean {
   return a.suffix === b.suffix && a.bootId === b.bootId &&
     a.rootId === b.rootId &&
-    equalOptional(a.volumeGroupBackupId, b.volumeGroupBackupId);
+    a.volumeGroupBackupId === b.volumeGroupBackupId;
 }
 
 function parseUtc(value: unknown, label: string): number {
@@ -215,7 +313,7 @@ export function validateStandingApproval(
     policy.standingApproval.exactOperation !==
       "weekly paired backup rotation" ||
     approvedAt > now.getTime() ||
-    !equalSource(policy.source, policy.standingApproval.source) ||
+    !equalBackupSource(policy.source, policy.standingApproval.source) ||
     !validId(policy.volumeGroupId)
   ) {
     throw new Error("Standing backup approval does not bind the exact source");
@@ -256,7 +354,7 @@ export function newBackupJournal(
 }
 
 function memberFor(
-  snapshot: BackupSnapshot,
+  snapshot: BackupPairInventory,
   id: string,
 ): { item: JsonRecord; kind: "boot" | "root" } | undefined {
   const boot = (snapshot.bootBackups ?? []).filter((item) => item.id === id);
@@ -305,7 +403,7 @@ function exactIds(value: unknown, label: string): string[] {
 }
 
 function findGroup(
-  snapshot: BackupSnapshot,
+  snapshot: BackupPairInventory,
   id: string,
 ): JsonRecord | undefined {
   const matches = (snapshot.volumeGroupBackups ?? []).filter((item) =>
@@ -317,7 +415,7 @@ function findGroup(
 
 function captureIdentityFromSnapshot(
   policy: BackupPolicy,
-  snapshot: BackupSnapshot,
+  snapshot: BackupPairInventory,
   groupBackupId: string,
   expectedSuffix?: string,
 ): OnlineCaptureIdentity {
@@ -385,7 +483,7 @@ function captureIdentityFromSnapshot(
 /** Validate an accepted pair against current inventory. Grouped pairs are
  * validated by actual group membership; names are never used for members. */
 export function validateBackupPairForPolicy(
-  snapshot: BackupSnapshot,
+  snapshot: BackupPairInventory,
   pair: BackupPair,
   source: BackupSource,
   policy?: BackupPolicy,
@@ -412,6 +510,80 @@ export function validateBackupPairForPolicy(
   }
 }
 
+export function hasAcceptedBackupCapture(
+  cycle: BackupCaptureRecord | undefined,
+  volumeGroupId: string | undefined,
+  now: Date,
+): cycle is BackupCaptureRecord & { captureIdentity: OnlineCaptureIdentity } {
+  const identity = cycle?.captureIdentity;
+  if (
+    !cycle || identity?.kind !== "oci-volume-group" ||
+    identity.consistency !== "crash-consistent" ||
+    !validId(volumeGroupId) || identity.volumeGroupId !== volumeGroupId ||
+    !validId(identity.volumeGroupBackupId) ||
+    identity.volumeGroupBackupId !== cycle.volumeGroupBackupId ||
+    !validId(identity.bootBackupId) || identity.bootBackupId !== cycle.bootId ||
+    !validId(identity.rootBackupId) || identity.rootBackupId !== cycle.rootId ||
+    new Set([
+        identity.volumeGroupBackupId,
+        identity.bootBackupId,
+        identity.rootBackupId,
+      ]).size !== 3 ||
+    typeof identity.captureTimeUtc !== "string" ||
+    typeof cycle.sourceAcceptedAtUtc !== "string"
+  ) return false;
+  const captureAt = Date.parse(identity.captureTimeUtc);
+  const acceptedAt = Date.parse(cycle.sourceAcceptedAtUtc);
+  return Number.isFinite(captureAt) && captureAt <= acceptedAt &&
+    acceptedAt <= now.getTime();
+}
+
+export function validateRetirementSuccessor(
+  inventory: BackupPairInventory,
+  cycle: BackupRetirement["acceptedCycle"],
+  policy: BackupPolicy,
+  now: Date,
+): void {
+  const predecessor = policy.acceptedPair;
+  const retiringIds = [
+    predecessor.bootId,
+    predecessor.rootId,
+    predecessor.volumeGroupBackupId,
+  ];
+  try {
+    if (!hasAcceptedBackupCapture(cycle, policy.volumeGroupId, now)) {
+      throw new Error("Saved capture acceptance is unproved");
+    }
+    const saved = cycle.captureIdentity;
+    const successorIds = [
+      saved.bootBackupId,
+      saved.rootBackupId,
+      saved.volumeGroupBackupId,
+    ];
+    if (
+      !SUFFIX_PATTERN.test(cycle.suffix) ||
+      cycle.suffix === predecessor.suffix ||
+      successorIds.some((id) => retiringIds.includes(id))
+    ) throw new Error("Replacement does not identify a separate backup pair");
+    const current = captureIdentityFromSnapshot(
+      policy,
+      inventory,
+      saved.volumeGroupBackupId,
+      cycle.suffix,
+    );
+    if (
+      current.bootBackupId !== saved.bootBackupId ||
+      current.rootBackupId !== saved.rootBackupId ||
+      Date.parse(current.captureTimeUtc) !== Date.parse(saved.captureTimeUtc)
+    ) throw new Error("Replacement differs from the saved accepted capture");
+  } catch {
+    throw new OnlineBackupBlockedError(
+      "ORACLE_RETIREMENT_SUCCESSOR_UNPROVED",
+      "retiring",
+    );
+  }
+}
+
 function replacement(journal: BackupJournal): BackupPair {
   if (!journal.bootId || !journal.rootId || !journal.volumeGroupBackupId) {
     throw new Error("Online replacement capture is incomplete");
@@ -429,14 +601,29 @@ function replacement(journal: BackupJournal): BackupPair {
   };
 }
 
-function continuity(value: SourceContinuityEvidence): void {
+const CURRENT_SOURCE_SERVICE_KEYS = BACKUP_SOURCE_SERVICES.map(
+  ({ scope, unit }) => `${scope}:${unit}`,
+);
+
+function continuity(value: SourceContinuityEvidence, historical = false): void {
   if (
-    !validId(value.bootId) || !value.serviceInvocations ||
+    !/^[a-f0-9-]{36}$/.test(value.bootId) || !value.serviceInvocations ||
     typeof value.serviceInvocations !== "object" ||
-    Object.keys(value.serviceInvocations).length === 0
+    Array.isArray(value.serviceInvocations)
   ) throw new Error("Source continuity observation is incomplete");
-  for (const id of Object.values(value.serviceInvocations)) {
-    if (!validId(id)) throw new Error("Source service invocation is malformed");
+  const expected = historical &&
+      Object.hasOwn(value.serviceInvocations, RETIRED_BACKUP_SOURCE_SERVICE_KEY)
+    ? [...CURRENT_SOURCE_SERVICE_KEYS, RETIRED_BACKUP_SOURCE_SERVICE_KEY]
+    : CURRENT_SOURCE_SERVICE_KEYS;
+  if (
+    Object.keys(value.serviceInvocations).length !== expected.length ||
+    expected.some((key) =>
+      !Object.hasOwn(value.serviceInvocations, key) ||
+      typeof value.serviceInvocations[key] !== "string" ||
+      !/^[a-f0-9]{32}$/.test(value.serviceInvocations[key])
+    )
+  ) {
+    throw new Error("Source service invocation is malformed");
   }
   parseUtc(value.observedAtUtc, "Source continuity observation time");
 }
@@ -448,9 +635,7 @@ function sameContinuity(
   if (before.bootId !== after.bootId) return false;
   const a = before.serviceInvocations;
   const b = after.serviceInvocations;
-  const keys = Object.keys(a);
-  return keys.length === Object.keys(b).length &&
-    keys.every((key) => a[key] === b[key]);
+  return CURRENT_SOURCE_SERVICE_KEYS.every((key) => a[key] === b[key]);
 }
 
 function sourceProof(
@@ -459,7 +644,7 @@ function sourceProof(
   retiring = false,
 ): void {
   if (
-    !equalSource(current.source, policy.source) ||
+    !equalBackupSource(current.source, policy.source) ||
     !current.sourceAttachmentsProved ||
     !current.writersAbsent ||
     !current.sourceVolumeGroupProved ||
@@ -477,7 +662,19 @@ function sourceProof(
 }
 
 function ceiling(policy: BackupPolicy, snapshot: BackupSnapshot): number {
+  if (
+    !Number.isInteger(snapshot.freeBackupLimit) ||
+    snapshot.freeBackupLimit < 2 ||
+    snapshot.freeBackupLimit > 5
+  ) throw new Error("Current free backup allowance is not proved");
   return Math.min(snapshot.freeBackupLimit, policy.allowFifthSlot ? 5 : 4);
+}
+
+function backupCount(count: number): number {
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new Error("Current backup count is not proved");
+  }
+  return count;
 }
 
 function candidateGroupIds(
@@ -695,11 +892,33 @@ export async function runBackupCycle(
     ].includes(journal.phase)
   ) throw new Error("Backup journal has an unknown online phase");
   if (
-    !equalSource(journal.source, policy.source) ||
-    !equalPair(journal.previousPair, policy.acceptedPair) ||
+    !equalBackupSource(journal.source, policy.source) ||
+    !equalBackupPair(journal.previousPair, policy.acceptedPair) ||
     !SUFFIX_PATTERN.test(journal.suffix) ||
     journal.suffix === journal.previousPair.suffix
   ) throw new Error("Backup journal belongs to another source or rotation");
+  const proveRetrySourceIdle = async (phase: ResumableBackupPhase) => {
+    if (journal.requiresSourceIdleProof === undefined) return;
+    if (
+      journal.requiresSourceIdleProof !== true || !control.proveRetrySourceIdle
+    ) {
+      throw new OnlineBackupBlockedError(
+        "Required Oracle retry source custody proof is unavailable",
+        phase,
+      );
+    }
+    try {
+      await control.proveRetrySourceIdle({
+        initializeMissingLock: hasNoBackupCaptureEffects(journal),
+      });
+    } catch {
+      throw new OnlineBackupRetryableError(
+        "Backblaze source custody is unproved before Oracle retry",
+        phase,
+        "external-read",
+      );
+    }
+  };
   let failureResumePhase: ResumableBackupPhase | undefined;
   const save = async (phase: BackupPhase = journal.phase) => {
     journal.phase = phase;
@@ -730,31 +949,35 @@ export async function runBackupCycle(
   failureResumePhase = resumePhase;
 
   try {
+    if (retryBeforeAttempt) {
+      const startedAtUtc = ops.now().toISOString();
+      journal.attemptStartedAtUtc = startedAtUtc;
+      if (journal.reopenedAttempt) {
+        journal.reopenedAttempt.startedAtUtc = startedAtUtc;
+      }
+      await save();
+    }
     if (journal.phase === "planned") {
       const current = await snapshot();
-      const limit = ceiling(policy, current);
+      if (current.instanceState !== "RUNNING") {
+        throw new Error("Source must remain RUNNING for an online capture");
+      }
       // A group creates exactly two member backup objects. Group-wrapper
       // accounting is separately proved by the primary before live approval.
       if (
-        current.instanceState !== "RUNNING" ||
-        !Number.isInteger(current.freeBackupLimit) ||
-        current.allBackupCount + 2 > limit
+        backupCount(current.allBackupCount) + 2 > ceiling(policy, current)
       ) {
         throw new Error(
-          "Source is not running or two backup slots are unavailable",
+          "Two free backup slots are unavailable at initial creation check",
         );
       }
-      await control.beforeCapture?.();
-      const before = await ops.observeSource();
-      continuity(before);
-      journal.sourceContinuityBeforeCapture = structuredClone(before);
+      if (candidateGroupIds(current, journal.suffix).length === 0) {
+        await proveRetrySourceIdle("planned");
+      }
       await save("backing-up");
     }
 
     if (journal.phase === "backing-up") {
-      const before = journal.sourceContinuityBeforeCapture ??
-        await ops.observeSource();
-      continuity(before);
       const current = await snapshot();
       if (current.instanceState !== "RUNNING") {
         throw new Error("Source must remain RUNNING for an online capture");
@@ -764,30 +987,85 @@ export async function runBackupCycle(
         journal,
         current,
       );
+      if (
+        journal.requiresSourceIdleProof === true && groupBackupId &&
+        journal.volumeGroupBackupIntent !== true && !journal.volumeGroupBackupId
+      ) {
+        throw new OnlineBackupBlockedError(
+          "Unbound OCI group present before Oracle retry create",
+          "backing-up",
+        );
+      }
       if (!groupBackupId) {
+        if (!hasNoBackupCaptureEffects(journal)) {
+          throw new OnlineBackupBlockedError(
+            "Backup journal has unresolved capture effects",
+            "backing-up",
+          );
+        }
         const limit = ceiling(policy, current);
-        if (current.allBackupCount + 2 > limit) {
+        if (backupCount(current.allBackupCount) + 2 > limit) {
           throw new Error("Backup allowance changed before group creation");
         }
-        await control.beforeCapture?.();
-        // This save is the durable create intent and completes before OCI sees
-        // the request. The returned ID is saved by the next save before wait.
-        journal.volumeGroupBackupIntent = true;
-        await save();
-        try {
-          groupBackupId = await ops.createBackupGroup(journal.suffix);
-        } catch (error) {
-          // The adapter can prove that its final read failed before sending
-          // CREATE. Only that typed boundary can withdraw this fresh intent.
-          // A lost mutation response retains intent for exact reconciliation.
-          if (
-            error instanceof OnlineBackupRetryableError &&
-            error.kind === "external-read" &&
-            (error.resumePhase === undefined ||
-              error.resumePhase === "backing-up")
-          ) journal.volumeGroupBackupIntent = false;
-          throw error;
+        if (resumePhase === "backing-up") {
+          await proveRetrySourceIdle("backing-up");
         }
+        if (
+          (journal.scheduledClaim || journal.reopenedAttempt) &&
+          !control.beforeCapture
+        ) {
+          throw new OnlineBackupBlockedError(
+            "Scheduled capture authorization is unavailable",
+            "backing-up",
+          );
+        }
+        // The last OCI inventory must follow the slow source observations.
+        await proveRetrySourceIdle("backing-up");
+        const before = await ops.observeSource();
+        continuity(before);
+        const authorize = async (inventory: BackupPreCaptureInventory) => {
+          if (backupCount(inventory.totals.backups) + 2 > limit) {
+            throw new OnlineBackupBlockedError(
+              "Backup allowance changed before group creation",
+              "backing-up",
+            );
+          }
+          try {
+            validateBackupPairForPolicy(
+              inventory,
+              policy.acceptedPair,
+              policy.source,
+              policy,
+            );
+          } catch {
+            throw new OnlineBackupBlockedError(
+              "OCI_PRECAPTURE_PAIR_UNPROVED",
+              "backing-up",
+            );
+          }
+          const checkDeadline = await control.beforeCapture?.(
+            journal,
+            inventory,
+          );
+          checkDeadline?.();
+        };
+        groupBackupId = await ops.createBackupGroup(
+          journal.suffix,
+          async (inventory) => {
+            await authorize(inventory);
+            // The final reads and authorization precede the durable intent.
+            // A lost CREATE response keeps it for exact reconciliation.
+            journal.sourceContinuityBeforeCapture = structuredClone(before);
+            journal.volumeGroupBackupIntent = true;
+            await save();
+            return {
+              authorize,
+              withdrawUnsent: () => {
+                journal.volumeGroupBackupIntent = false;
+              },
+            };
+          },
+        );
         if (!validId(groupBackupId)) {
           throw new Error("OCI returned no group backup ID");
         }
@@ -798,6 +1076,9 @@ export async function runBackupCycle(
         journal.volumeGroupBackupId = groupBackupId;
         await save();
       }
+      const before = journal.sourceContinuityBeforeCapture;
+      if (!before) throw new Error("Pre-capture source continuity is absent");
+      continuity(before, true);
       await ops.waitBackupGroup(groupBackupId);
       const available = await snapshot();
       const identity = captureIdentityFromSnapshot(
@@ -827,6 +1108,7 @@ export async function runBackupCycle(
       validateBackupPairForPolicy(current, pair, policy.source, policy);
       const after = journal.sourceContinuityAfterCapture;
       if (after) {
+        continuity(after, true);
         const now = await ops.observeSource();
         continuity(now);
         if (!sameContinuity(after, now)) {
@@ -859,51 +1141,46 @@ export async function runBackupCycle(
 
     if (journal.phase === "retiring") {
       if (policy.retainPreviousPair) {
-        throw new Error("Retention policy prohibits deletion");
-      }
-      if (!journal.sourceAcceptedAtUtc) {
-        throw new Error("Source acceptance is absent");
+        throw new OnlineBackupBlockedError(
+          "ORACLE_RETIREMENT_APPROVAL_UNPROVED",
+          "retiring",
+        );
       }
       const current = await snapshot(true);
-      const replacementPair = replacement(journal);
-      validateBackupPairForPolicy(
-        current,
-        replacementPair,
-        policy.source,
-        policy,
-      );
+      const acceptedCycle = structuredClone(journal);
+      validateRetirementSuccessor(current, acceptedCycle, policy, ops.now());
       if (current.instanceState !== "RUNNING") {
         throw new Error("Source is not running during retention");
       }
+      const retirement: BackupRetirement = {
+        acceptedCycle,
+        authorize: control.authorizeRetirement,
+      };
       if (journal.previousPair.volumeGroupBackupId) {
         await ops.deleteBackupGroup(journal.previousPair.volumeGroupBackupId, {
           bootId: journal.previousPair.bootId,
           rootId: journal.previousPair.rootId,
-        });
+        }, retirement);
       } else {
         for (const kind of ["boot", "root"] as const) {
           const beforeDelete = await snapshot(true);
-          validateBackupPairForPolicy(
+          validateRetirementSuccessor(
             beforeDelete,
-            replacementPair,
-            policy.source,
+            acceptedCycle,
             policy,
+            ops.now(),
           );
           await ops.deleteBackup(
             kind,
             kind === "boot"
               ? journal.previousPair.bootId
               : journal.previousPair.rootId,
+            retirement,
           );
         }
       }
       const remaining = await snapshot(true);
-      validateBackupPairForPolicy(
-        remaining,
-        replacementPair,
-        policy.source,
-        policy,
-      );
+      validateRetirementSuccessor(remaining, acceptedCycle, policy, ops.now());
       for (
         const id of [journal.previousPair.bootId, journal.previousPair.rootId]
       ) {
@@ -921,8 +1198,13 @@ export async function runBackupCycle(
     }
   } catch (error) {
     const attemptedPhase = failureResumePhase ?? resumePhase;
-    const retryable = error instanceof OnlineBackupRetryableError &&
-      (error.resumePhase === undefined || error.resumePhase === attemptedPhase);
+    const serviceRetry = error instanceof SourceServiceContinuityError &&
+      (attemptedPhase === "planned" || attemptedPhase === "backing-up") &&
+      hasNoBackupCaptureEffects(journal);
+    if (serviceRetry) journal.requiresSourceIdleProof = true;
+    const retryable = (error instanceof OnlineBackupRetryableError &&
+      (error.resumePhase === undefined ||
+        error.resumePhase === attemptedPhase)) || serviceRetry;
     journal.failure = failureText(error);
     journal.retry = retryForFailure(
       retryBeforeAttempt,

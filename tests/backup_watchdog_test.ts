@@ -76,6 +76,47 @@ Deno.test("retry watchdog distinguishes waiting, due, cooldown and ambiguity", (
     "BACKUP_BLOCKED_RECONCILIATION",
   );
 });
+
+Deno.test("Oracle retry watchdog exposes its durable cause through fixed text", () => {
+  const blocked = {
+    phase: "failed",
+    retry: { ...retry, disposition: "blocked" as const },
+  };
+  const reason = assessOracleRetry({
+    ...blocked,
+    failure:
+      "Source service is not active with a bound invocation: user:codex-remote-daemon.service",
+  }, now);
+  if (
+    !reason || !("reason" in reason) ||
+    reason.reason !== "ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED" ||
+    !reason.message?.includes("codex-remote-daemon.service")
+  ) throw new Error("Expected the allowlisted source service reason");
+  for (
+    const failure of [
+      "Two free backup slots are unavailable at initial creation check",
+      "Backup allowance changed before group creation",
+      "Two free backup slots are unavailable at final creation check",
+    ]
+  ) {
+    const capacity = assessOracleRetry({ ...blocked, failure }, now);
+    if (
+      !capacity || !("reason" in capacity) ||
+      capacity.reason !== "ORACLE_BACKUP_SLOTS_UNAVAILABLE" ||
+      !capacity.message?.includes("two free backup slots") ||
+      JSON.stringify(capacity).includes(failure)
+    ) throw new Error("Expected the fixed Oracle capacity reason");
+  }
+  const unknown = assessOracleRetry(
+    { ...blocked, failure: "private error" },
+    now,
+  );
+  if (
+    !unknown || !("reason" in unknown) ||
+    unknown.reason !== "ORACLE_RETRY_CAUSE_UNCLASSIFIED" ||
+    JSON.stringify(unknown).includes("private error")
+  ) throw new Error("Raw errors must stay in the private journal");
+});
 Deno.test("retry watchdog refuses malformed or future evidence", () => {
   assertStatus({ ...retry, attempts: -1 }, "INVALID_RETRY_STATE");
   assertStatus(

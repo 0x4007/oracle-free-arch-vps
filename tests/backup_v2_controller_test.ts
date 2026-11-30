@@ -7,6 +7,7 @@ import {
 } from "../scripts/backblaze-capture.ts";
 import {
   buildRequestEnvelope,
+  CONTROLLER_STATE_PATH,
   type ControllerState,
   GATE_PATH,
   newJobState,
@@ -70,6 +71,7 @@ import {
   stepBackupV2Controller,
   validateBackupV2ControllerState,
 } from "../scripts/backup-v2-controller.ts";
+import { proveBackupRetrySourceIdle } from "../scripts/backup-runtime.ts";
 import { createBackupV2InventorySummary } from "../scripts/backup-v2-inventory.ts";
 import {
   backupV2ProtectionPageName,
@@ -353,23 +355,39 @@ function receipt(result: BackupV2Result): BackupV2Receipt {
 }
 function legacy(): ControllerState {
   const r = settings().envelope.request;
+  const envelope = buildRequestEnvelope({
+    jobUuid: uuid(99),
+    periodKey: r.periodKey,
+    requestedAtUtc: r.requestedAtUtc,
+    recipientSha256: r.recipientSha256,
+    recipientFingerprint: r.recipientFingerprint,
+    sourceRevision: r.sourceRevision,
+    sourceConfigSha256: r.sourceConfigSha256,
+  });
+  const invocationId = "9".repeat(32);
   return {
     schemaVersion: 1,
     catalog: [],
     job: {
-      ...newJobState(
-        buildRequestEnvelope({
-          jobUuid: uuid(99),
-          periodKey: r.periodKey,
-          requestedAtUtc: r.requestedAtUtc,
-          recipientSha256: r.recipientSha256,
-          recipientFingerprint: r.recipientFingerprint,
-          sourceRevision: r.sourceRevision,
-          sourceConfigSha256: r.sourceConfigSha256,
-        }),
-        new Date(START),
-      ),
+      ...newJobState(envelope, new Date(START)),
       phase: "FAILED",
+      workerInvocationId: invocationId,
+      workerStatus: {
+        schemaVersion: 1,
+        jobId: envelope.request.jobId,
+        periodKey: envelope.request.periodKey,
+        generation: envelope.request.generation,
+        requestSha256: envelope.requestSha256,
+        requestedAtUtc: envelope.request.requestedAtUtc,
+        deadlineAtUtc: envelope.request.deadlineAtUtc,
+        invocationId,
+        state: "FAILED",
+        startedAtUtc: START,
+        updatedAtUtc: START,
+        heartbeatAtUtc: START,
+        finishedAtUtc: START,
+        errorCode: "CAPTURE_FAILED",
+      },
       failure: { code: "CAPTURE_FAILED", atUtc: START },
     },
   };
@@ -656,6 +674,28 @@ Deno.test("complete cloud receipt waits for bridge closure and accepted period n
   state = await stepBackupV2Controller(state, f.deps);
   equal(state.catalog[0], accepted);
   equal(f.calls.filter((c) => c === "launch:worker").length, 1);
+  equal(state.legacy, legacy());
+  await proveBackupRetrySourceIdle({ initializeMissingLock: true }, {
+    read: <T>(path: string) =>
+      path === CONTROLLER_STATE_PATH
+        ? Promise.resolve(state as T)
+        : Promise.reject(new Deno.errors.NotFound(path)),
+    readGate: () => Promise.resolve(null),
+    remote: {
+      root: (script) => {
+        assert(script.includes('ln -T -- "$staged" "$lock"'));
+        assert(script.includes(state.legacy.job!.workerInvocationId!));
+        assert(script.includes(state.legacy.job!.envelope.requestSha256));
+        return Promise.resolve({
+          code: 0,
+          stdout: "SOURCE_IDLE\n",
+          stderr: "",
+        });
+      },
+    },
+  });
+  equal(state.catalog[0], accepted);
+  equal(state.legacy, legacy());
 });
 Deno.test("bridge closure failure keeps verifier gate and no accepted catalog", async () => {
   let { f, state, gate } = await verifying();

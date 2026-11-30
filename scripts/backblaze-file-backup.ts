@@ -29,6 +29,7 @@ import { createHash } from "node:crypto";
 import {
   assertBackblazeLaunchAllowed,
   type BackupControllerGate,
+  backupUnitCgroupPaths,
   GATE_BACKUP_CGROUP_ROOT,
   GATE_BACKUP_SLICE,
   GATE_DEADLINE_HOURS,
@@ -116,10 +117,12 @@ import {
   type BackblazeReportReason,
   backblazeReportReason,
   type BackblazeReportReasonFields,
+  backupReportProvenance,
   reasonForBackblazeError,
   withBackblazeReportReason,
 } from "./backup-v2-report-reasons.ts";
 import { withBackupLock } from "./backup-lock.ts";
+import { BACKUP_V2_LIMITS } from "./backup-v2-profile.ts";
 import { backupV2ChildEnvironment } from "./backup-v2-supervisor.ts";
 import { shellQuote } from "./backup-guest.ts";
 import type { CommandResult } from "./oci.ts";
@@ -3905,51 +3908,383 @@ export async function backblazeScheduledClaim(
   );
 }
 
+export type OperatorSourceIdleEvidence =
+  | { missing: string[] }
+  | {
+    invocation: string;
+    state: "ACCEPTED" | "FAILED";
+    artifacts: { file: string; sha256: string; maxBytes: number }[];
+  };
+
+export interface SourceIdleOptions {
+  initializeMissingLock?: boolean;
+  proveLoadedUnits?: boolean;
+  legacyJob?: ControllerJob;
+  operator?: OperatorSourceIdleEvidence;
+  readLegacyCheckpoint?: (jobId: string) => Promise<unknown>;
+  now?: Date;
+}
+
+type LegacyTerminalUnit = {
+  name: string;
+  invocation: string;
+  state: string;
+  checks: string[];
+};
+
+const LEGACY_PROOF_REQUIRED = "LEGACY_UNIT_EVIDENCE_REQUIRED ";
+// Use the same count bound as the source gate census.
+const MAX_LEGACY_UNITS = 256;
+
+/** V1 has no clear tombstone. Bind the saved terminal status to the
+ * immutable request and the source's own status or result file. */
+function legacySourceIdleEvidence(
+  job: ControllerJob,
+  operator: OperatorSourceIdleEvidence | undefined,
+  now: Date,
+) {
+  const { envelope } = job;
+  const directory = BACKUP_BASE + "/jobs/" + envelope.request.jobId;
+  const check = (file: string, hash: string, bound: number) =>
+    "verify_legacy_artifact " +
+    [directory + "/" + file, hash, String(bound)].map(shellQuote).join(" ");
+  const terminal = (verifier: boolean) => {
+    const raw = verifier ? job.verifierStatus : job.workerStatus;
+    const status = raw ? parseObservedSource(raw, verifier, job) : null;
+    const invocation = verifier
+      ? job.verifierInvocationId
+      : job.workerInvocationId;
+    if (
+      !status || !invocation || status.invocationId !== invocation ||
+      status.finishedAtUtc === null ||
+      Date.parse(status.updatedAtUtc) > now.getTime()
+    ) return undefined;
+    const name = (verifier ? verifyUnitName : workerUnitNameOf)(
+      envelope.request.generation,
+    );
+    const checks = [
+      check("request.json", envelope.requestSha256, MAX_STATUS_BYTES),
+    ];
+    if (!verifier && job.verifierInvocationId) {
+      // The verifier replaces status.json. The previously validated worker
+      // result remains bound to the saved worker status and request.
+      if (
+        !raw || !("resultSha256" in raw) || !raw.resultSha256 ||
+        status.state !== "PENDING_VERIFIER" ||
+        raw.resultSha256 !== job.resultSha256
+      ) return undefined;
+      checks.push(check(RESULT_FILE, raw.resultSha256, MAX_RESULT_BYTES));
+    } else {
+      const hash = createHash("sha256")
+        .update(JSON.stringify(status, null, 2) + "\n").digest("hex");
+      checks.push(check(STATUS_FILE, hash, MAX_STATUS_BYTES));
+    }
+    if (status.state === "ACCEPTED") {
+      checks.push(check(
+        RECEIPT_FILE,
+        (status as VerifierStatus).receiptSha256!,
+        MAX_RECEIPT_BYTES,
+      ));
+    }
+    return { name, invocation, state: status.state, status, checks };
+  };
+  if (
+    !["FAILED", "COMPLETE"].includes(job.phase) ||
+    (job.phase === "FAILED" && !operator) ||
+    (job.prune?.plan.length && !job.prune.completedAtUtc) ||
+    (job.cleanup && job.cleanup.status !== "DONE")
+  ) return undefined;
+  const worker = terminal(false), verifier = terminal(true);
+  const last = job.verifierInvocationId ? verifier : worker;
+  if (
+    job.phase === "FAILED" && (
+      !last || last.status.state !== "FAILED" || !job.failure ||
+      (last.status.errorCode ??
+          (job.verifierInvocationId ? "VERIFIER_FAILED" : "WORKER_FAILED")) !==
+        job.failure.code ||
+      Date.parse(last.status.updatedAtUtc) > Date.parse(job.failure.atUtc) ||
+      Date.parse(job.failure.atUtc) > now.getTime() ||
+      (job.verifierInvocationId && !worker) ||
+      (!job.verifierInvocationId && job.verifierStatus)
+    )
+  ) return undefined;
+  const known: LegacyTerminalUnit[] =
+    job.phase === "COMPLETE" && verifier?.status.state !== "ACCEPTED"
+      ? []
+      : [worker, verifier].filter((evidence) => evidence !== undefined);
+  const required = job.phase === "FAILED"
+    ? [...new Set([...(worker?.checks ?? []), ...last!.checks])]
+    : [];
+  if (operator && "artifacts" in operator) {
+    const checks = operator.artifacts.map(({ file, sha256, maxBytes }) =>
+      check(file, sha256, maxBytes)
+    );
+    known.push({
+      name: verifyUnitName(envelope.request.generation),
+      invocation: operator.invocation,
+      state: operator.state,
+      checks,
+    });
+    required.push(...checks);
+  }
+  return {
+    known,
+    required,
+  };
+}
+
+/** Older V1 generations must have their own retained accepted controller
+ * checkpoint. The catalog summary alone cannot bind the worker invocation. */
+function archivedLegacySourceEvidence(
+  raw: unknown,
+  jobId: string,
+  now: Date,
+): LegacyTerminalUnit[] {
+  const { job, catalog } = validateControllerState(raw);
+  const entry = catalog.find(({ index }) =>
+    index.generation === job?.envelope.request.generation
+  );
+  if (
+    !job || job.envelope.request.jobId !== jobId ||
+    job.phase !== "COMPLETE" || job.cleanup?.status !== "DONE" ||
+    job.workerStatus?.state !== "PENDING_VERIFIER" ||
+    job.verifierStatus?.state !== "ACCEPTED" ||
+    job.workerInvocationId === job.verifierInvocationId ||
+    job.failure || job.operatorRecovery || !entry ||
+    Date.parse(entry.acceptedAtUtc) <
+      Date.parse(job.verifierStatus.updatedAtUtc) ||
+    Date.parse(entry.acceptedAtUtc) > now.getTime()
+  ) {
+    throw new Error(
+      "Historical backup checkpoint does not bind a completed job",
+    );
+  }
+  const { request } = job.envelope;
+  const { index, publishedIndex, receipt } = entry;
+  validateAcceptedReceipt(receipt, index, {
+    generation: request.generation,
+    indexSha256: publishedIndex.indexSha256,
+    recipientSha256: request.recipientSha256,
+    recipientFingerprint: request.recipientFingerprint,
+  });
+  if (
+    createHash("sha256").update(JSON.stringify(index)).digest("hex") !==
+      publishedIndex.indexSha256 ||
+    createHash("sha256").update(JSON.stringify(receipt, null, 2) + "\n")
+        .digest("hex") !== job.verifierStatus.receiptSha256
+  ) throw new Error("Historical backup checkpoint and receipt differ");
+  const proof = legacySourceIdleEvidence(job, undefined, now);
+  if (proof?.known.length !== 2) {
+    throw new Error("Historical backup terminal identities are unproved");
+  }
+  const checks = [...new Set(proof.known.flatMap((unit) => unit.checks))];
+  return proof.known.map((unit) => ({ ...unit, checks }));
+}
+
 export async function proveBackblazeSourceIdle(
   remote: Pick<RemoteSeam, "root">,
-  { initializeMissingLock = false } = {},
+  {
+    initializeMissingLock = false,
+    proveLoadedUnits = false,
+    legacyJob,
+    operator,
+    readLegacyCheckpoint,
+    now = new Date(),
+  }: SourceIdleOptions = {},
 ): Promise<void> {
-  const result = await remote.root([
-    "set -euo pipefail",
-    ...(initializeMissingLock
-      ? [
-        `lock=${shellQuote(SOURCE_LOCK_PATH)}`,
-        'if [[ ! -e "$lock" && ! -L "$lock" ]]; then',
-        "  base=${lock%/*}",
-        '  [[ $(realpath -e -- "$base") == "$base" && $(LC_ALL=C stat -c %u:%a:%F -- "$base") == 0:700:directory ]]',
-        // Never create a second lock inode while a process can use the old one.
-        '  deleted=$(timeout 10s find /proc/[0-9]*/fd -ignore_readdir_race -maxdepth 1 -lname "$lock (deleted)" -printf x -quit)',
-        '  test -z "$deleted"',
-        '  (umask 077; set -C; : > "$lock")',
-        "fi",
-      ]
-      : []),
-    `test -f ${shellQuote(SOURCE_LOCK_PATH)}`,
-    `test ! -L ${shellQuote(SOURCE_LOCK_PATH)}`,
-    `exec 9<${shellQuote(SOURCE_LOCK_PATH)}`,
-    "flock -n 9",
-    "units=$(systemctl list-units --type=service --no-legend --plain --no-pager --state=running,activating,deactivating,reloading 'arch-vps-b2-*.service')",
-    'test -z "$units"',
-    "jobs=$(systemctl list-jobs --no-legend --plain --no-pager)",
-    'case "$jobs" in *arch-vps-b2-*) exit 1 ;; esac',
-    // The cgroup v2 root has no cgroup.events file; cgroup.controllers is what
-    // proves the unified hierarchy is mounted and readable there.
-    "test -r /sys/fs/cgroup/cgroup.controllers",
-    `for events in /sys/fs/cgroup${GATE_BACKUP_CGROUP_ROOT}/cgroup.events /sys/fs/cgroup/system.slice/arch-vps-b2-*.service/cgroup.events; do`,
-    '  if test -e "$events"; then grep -qx "populated 0" "$events"; fi',
-    "done",
-    "processes=$(ps -eo pid=,comm=,args=)",
-    "printf '%s\\n' \"$processes\" | awk '",
-    "  $1 == 1 { init = 1 }",
-    '  $2 == "zstd" && $0 ~ / -3 -T1 --check -c( |$)/ { escaped = 1 }',
-    '  $2 == "tar" && $0 ~ / (-C |--directory=)\\/( |$)/ { escaped = 1 }',
-    "  $2 ~ /^(deno|bash|sh|tar|zstd|gpg|unshare)$/ &&",
-    "    ($0 ~ /\\/var\\/tmp\\/arch-vps-file-(backup|recovery|verification)[-\\/ ]/ ||",
-    "     $0 ~ / (entry-(worker|verify)\\.ts|backup-v2-(worker|bridge-runtime)\\.ts)( |$)/) { escaped = 1 }",
-    "  END { exit !init || escaped }'",
-    `test /proc/self/fd/9 -ef ${shellQuote(SOURCE_LOCK_PATH)}`,
-    "echo SOURCE_IDLE",
-  ].join("\n"));
+  let legacy: ReturnType<typeof legacySourceIdleEvidence>;
+  if ((initializeMissingLock || proveLoadedUnits) && legacyJob) {
+    try {
+      legacy = legacySourceIdleEvidence(legacyJob, operator, now);
+    } catch {
+      // The existing inode can still prove idle custody.
+    }
+  }
+  const recoverLock = initializeMissingLock && (!legacyJob || legacy);
+  const inspectLoaded = recoverLock || proveLoadedUnits;
+  const operatorAbsence = operator && "missing" in operator && legacyJob
+    ? operator.missing.map((file) => {
+      const path = shellQuote(
+        `${BACKUP_BASE}/jobs/${legacyJob.envelope.request.jobId}/${file}`,
+      );
+      return `  [[ ! -e ${path} && ! -L ${path} ]]`;
+    })
+    : [];
+  const probe = (historical: LegacyTerminalUnit[] = []) =>
+    remote.root([
+      "set -euo pipefail",
+      `lock=${shellQuote(SOURCE_LOCK_PATH)}`,
+      "prove_settled() {",
+      "units=$(systemctl list-units --type=service --no-legend --plain --no-pager --state=running,activating,deactivating,reloading 'arch-vps-b2-*.service')",
+      'test -z "$units"',
+      "jobs=$(systemctl list-jobs --no-legend --plain --no-pager)",
+      'case "$jobs" in *arch-vps-b2-*) exit 1 ;; esac',
+      // The cgroup v2 root has no cgroup.events file; cgroup.controllers is what
+      // proves the unified hierarchy is mounted and readable there.
+      "test -r /sys/fs/cgroup/cgroup.controllers",
+      `for events in /sys/fs/cgroup${GATE_BACKUP_CGROUP_ROOT}/cgroup.events /sys/fs/cgroup/system.slice/arch-vps-b2-*.service/cgroup.events; do`,
+      '  if test -e "$events"; then grep -qx "populated 0" "$events"; fi',
+      "done",
+      "processes=$(ps -eo pid=,comm=,args=)",
+      "printf '%s\\n' \"$processes\" | awk '",
+      "  $1 == 1 { init = 1 }",
+      '  $2 == "zstd" && $0 ~ / -3 -T1 --check -c( |$)/ { escaped = 1 }',
+      '  $2 == "tar" && $0 ~ / (-C |--directory=)\\/( |$)/ { escaped = 1 }',
+      "  $2 ~ /^(deno|bash|sh|tar|zstd|gpg|unshare)$/ &&",
+      "    ($0 ~ /\\/var\\/tmp\\/arch-vps-file-(backup|recovery|verification)[-\\/ ]/ ||",
+      "     $0 ~ / (entry-(worker|verify|operator)\\.ts|backup-v2-(worker|bridge-runtime)\\.ts)( |$)/) { escaped = 1 }",
+      "  END { exit !init || escaped }'",
+      "}",
+      ...(inspectLoaded
+        ? [
+          "owned_source_dir() {",
+          '  [[ $(realpath -e -- "$1") == "$1" && $(LC_ALL=C stat -c %u:%a:%F -- "$1") == 0:700:directory ]]',
+          "}",
+          "verify_legacy_artifact() {",
+          "  local path=$1 hash=$2 bound=$3 dir=${1%/*} bytes digest",
+          '  owned_source_dir "$dir"',
+          '  owned_source_dir "${dir%/*}"',
+          '  owned_source_dir "${dir%/*/*}"',
+          '  [[ -f "$path" && ! -L "$path" && $(LC_ALL=C stat -c %u:%a:%h -- "$path") == 0:600:1 ]]',
+          '  bytes=$(stat -c %s -- "$path")',
+          "  (( bytes > 0 && bytes <= bound ))",
+          '  digest=$(sha256sum -- "$path")',
+          '  test "${digest%% *}" = "$hash"',
+          "}",
+          "prove_terminal_unit() {",
+          "  local unit=$1 invocation=$2 status=$3 group1=$4 group2=$5 props property group tasks",
+          '  props=$(systemctl show --all --no-pager -p Id -p LoadState -p InvocationID -p ActiveState -p SubState -p Result -p MainPID -p ControlPID -p ControlGroup -p TasksCurrent -p RemainAfterExit -- "$unit")',
+          '  for property in "Id=$unit" "InvocationID=$invocation" LoadState=loaded MainPID=0 ControlPID=0; do',
+          '    grep -Fxq -- "$property" <<< "$props"',
+          "  done",
+          '  if grep -Fxq ActiveState=active <<< "$props"; then',
+          '    for property in SubState=exited Result=success RemainAfterExit=yes; do grep -Fxq -- "$property" <<< "$props"; done',
+          "  else",
+          '    test "$status" = FAILED',
+          '    for property in ActiveState=failed SubState=failed; do grep -Fxq -- "$property" <<< "$props"; done',
+          "    grep -Exq 'Result=(exit-code|timeout|signal)' <<< \"$props\"",
+          "  fi",
+          "  group=$(sed -n 's/^ControlGroup=//p' <<< \"$props\")",
+          "  tasks=$(sed -n 's/^TasksCurrent=//p' <<< \"$props\")",
+          '  if [[ "$group" == "$group1" || "$group" == "$group2" ]]; then',
+          '    test "$tasks" = 0',
+          '    grep -qx "populated 0" "/sys/fs/cgroup$group/cgroup.events"',
+          "  else",
+          '    [[ -z "$group" && ( "$tasks" == "[not set]" || "$tasks" == 0 ) ]]',
+          '    grep -Fxq ControlGroup= <<< "$props"',
+          "  fi",
+          "}",
+          "prove_loaded_units() {",
+          "  local deleted loaded unit",
+          "  local -a unknown=()",
+          '  test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"',
+          // Descend from the stable procfs root. A PID or descriptor can
+          // disappear between directory enumeration and lookup.
+          `  deleted=$(timeout 10s find /proc -ignore_readdir_race -maxdepth 3 -regextype posix-extended \\( -path /proc -o -regex '/proc/[0-9]+(/fd)?' \\) -o \\( -regex '/proc/[0-9]+/fd/[0-9]+' -lname "$lock (deleted)" -printf x -quit \\) -o -prune)`,
+          '  test -z "$deleted"',
+          "  loaded=$(systemctl list-units --all --type=service --no-legend --plain --no-pager 'arch-vps-b2-*.service')",
+          "  while read -r unit _; do",
+          '    test -n "$unit" || continue',
+          '    case "$unit" in',
+          ...[...(legacy?.known ?? []), ...historical].flatMap((
+            { name, invocation, state, checks },
+          ) => [
+            "      " + shellQuote(name) + ")",
+            "        prove_terminal_unit " +
+            [name, invocation, state, ...backupUnitCgroupPaths(name)]
+              .map(shellQuote).join(" "),
+            ...checks.map((line) => "        " + line),
+            "        ;;",
+          ]),
+          ...(readLegacyCheckpoint && !historical.length
+            ? [
+              '      arch-vps-b2-worker-*.service|arch-vps-b2-verify-*.service) unknown+=("$unit") ;;',
+            ]
+            : []),
+          "      *) exit 1 ;;",
+          "    esac",
+          '  done <<< "$loaded"',
+          ...operatorAbsence,
+          '  test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"',
+          "  if (( ${#unknown[@]} )); then",
+          `    (( \${#unknown[@]} <= ${MAX_LEGACY_UNITS} ))`,
+          `    printf '${LEGACY_PROOF_REQUIRED}%s\\n' "\${unknown[@]}"`,
+          "    exit 75",
+          "  fi",
+          "}",
+          "boot=$(cat /proc/sys/kernel/random/boot_id)",
+          '[[ "$boot" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]',
+        ]
+        : []),
+      ...(recoverLock
+        ? [
+          "prove_bootstrap() {",
+          "  prove_loaded_units",
+          ...(legacy?.required ?? []).map((line) => "  " + line),
+          "}",
+          'if [[ ! -e "$lock" && ! -L "$lock" ]]; then',
+          "  base=${lock%/*}",
+          "  prove_settled",
+          "  prove_bootstrap",
+          '  if [[ ! -e "$base" && ! -L "$base" ]]; then',
+          "    parent=${base%/*}",
+          '    [[ $(realpath -e -- "$parent") == "$parent" && $(LC_ALL=C stat -c %u:%g:%a:%F -- "$parent") == 0:0:1777:directory ]]',
+          '    mkdir -m 0700 -- "$base"',
+          "  fi",
+          '  owned_source_dir "$base"',
+          // Publish the reserved inode only after the checks under its lock.
+          '  staged=$(mktemp -- "$base/.source-lock.XXXXXX")',
+          "  trap 'rm -f -- \"$staged\"' EXIT",
+          '  exec 9<"$staged"',
+          "  flock -n 9",
+          "  prove_settled",
+          "  prove_bootstrap",
+          '  ln -T -- "$staged" "$lock"',
+          '  rm -f -- "$staged"',
+          "  trap - EXIT",
+          "else",
+        ]
+        : []),
+      '  test -f "$lock"',
+      '  test ! -L "$lock"',
+      '  exec 9<"$lock"',
+      "  flock -n 9",
+      "  prove_settled",
+      ...(proveLoadedUnits ? ["  prove_loaded_units"] : []),
+      ...(recoverLock ? ["fi"] : []),
+      'test /proc/self/fd/9 -ef "$lock"',
+      "echo SOURCE_IDLE",
+    ].join("\n"));
+  let result = await probe();
+  if (result.code === 75 && readLegacyCheckpoint) {
+    if (result.stdout.length > BACKUP_V2_LIMITS.controlResponseBytes) {
+      throw new Error("Remote backup custody is unproved");
+    }
+    const matches = result.stdout.trimEnd().split("\n").map((line) =>
+      line.startsWith(LEGACY_PROOF_REQUIRED)
+        ? UNIT_NAME_PATTERN.exec(line.slice(LEGACY_PROOF_REQUIRED.length))
+        : null
+    );
+    if (
+      matches.length > MAX_LEGACY_UNITS ||
+      matches.some((match) => !match || match[1] === "prune")
+    ) throw new Error("Remote backup custody is unproved");
+    const jobIds = [...new Set(matches.map((match) => `job-${match![2]}`))];
+    const historical: LegacyTerminalUnit[] = [];
+    for (const jobId of jobIds) {
+      if (jobId === legacyJob?.envelope.request.jobId) {
+        throw new Error("Current legacy backup custody is unproved");
+      }
+      historical.push(...archivedLegacySourceEvidence(
+        await readLegacyCheckpoint(jobId),
+        jobId,
+        now,
+      ));
+    }
+    // Reacquire the live inode and repeat the complete census. A unit
+    // changed or introduced since the first observation still fails closed.
+    result = await probe(historical);
+  }
   if (result.code !== 0 || result.stdout.trim() !== "SOURCE_IDLE") {
     throw new Error("Remote backup custody is unproved");
   }
@@ -5923,7 +6258,36 @@ export async function runBackblazePiController(
   mode: BackblazeMaintenanceMode = "scheduled",
   deps: PiDeps = realPiDeps(),
   controllerDir = () => Deno.realPath("."),
+  invocationId?: string,
+  beforeScheduledReport?: (
+    report: Record<string, unknown>,
+    write: PrivateSeam["write"],
+  ) => Promise<void>,
 ): Promise<BackblazeRunReport> {
+  if (mode === "scheduled") {
+    const store = deps.private;
+    const provenance = backupReportProvenance(
+      "backblaze-scheduled",
+      invocationId,
+    );
+    // Bind health reports at their existing writes under the controller lock,
+    // including a failure recorded before the alerting entry point can notify.
+    deps = {
+      ...deps,
+      private: {
+        ...store,
+        async write(path, value) {
+          if (path === B2_REPORT_PATH && isRecord(value)) {
+            await beforeScheduledReport?.(
+              value,
+              (path, data) => store.write(path, data),
+            );
+            await store.write(path, { ...value, ...provenance });
+          } else await store.write(path, value);
+        },
+      },
+    };
+  }
   const reportError = async (
     reason: BackblazeReportReason,
     mayWrite: boolean,

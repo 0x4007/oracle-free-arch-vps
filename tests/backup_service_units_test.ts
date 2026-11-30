@@ -60,10 +60,18 @@ Deno.test("scheduled services route startup failures through the same scoped ale
   );
   const backblaze = await text("config/backblaze-file-backup.service");
   const oracle = await text("config/weekly-backup.service");
+  const watchdog = await text("config/weekly-backup-watchdog.service");
   assertEquals(
     backblaze.includes("scripts/scheduled-backblaze-file-backup.ts"),
     true,
   );
+  for (const unit of [oracle, backblaze, watchdog]) {
+    assertEquals(
+      unit.split("\n").find((line) => line.startsWith("ExecStart="))
+        ?.includes('"$$INVOCATION_ID" 2>&1'),
+      true,
+    );
+  }
   for (
     const [unit, stream] of [[oracle, "oracle-scheduled"], [
       backblaze,
@@ -74,7 +82,7 @@ Deno.test("scheduled services route startup failures through the same scoped ale
     assertEquals(unit.includes('"$$SERVICE_RESULT" == success'), true);
     assertEquals(
       unit.includes(
-        `--allow-net=ntfy.pavlovcik.com scripts/backup-mac-alert.ts ${stream}`,
+        `--allow-net=ntfy.pavlovcik.com scripts/backup-mac-alert.ts ${stream} "$$INVOCATION_ID"`,
       ),
       true,
     );

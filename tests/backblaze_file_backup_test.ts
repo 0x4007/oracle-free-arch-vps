@@ -60,6 +60,10 @@ import {
   DEFAULT_BACKUP_V2_RETENTION_POLICY,
 } from "../scripts/backup-v2-retention.ts";
 import { createHash } from "node:crypto";
+import {
+  saveBackblazeScheduledDiagnostic,
+  scheduledStopPostObservation,
+} from "../scripts/backup-mac-alert.ts";
 import type {
   WorkerRequest,
   WorkerStatus,
@@ -2707,6 +2711,75 @@ Deno.test({
   },
 });
 
+Deno.test("the scheduled Backblaze producer binds an early report before returning", async () => {
+  const h = harness({ now: new Date(WINDOW_START) });
+  const invocationId = "a".repeat(32);
+  h.deps.private.read = () => {
+    throw new Error("private controller state");
+  };
+  const writes: { path: string; value: unknown }[] = [];
+  h.deps.private.write = (path, value) => {
+    writes.push({ path, value });
+    return Promise.resolve();
+  };
+  const report = await runBackblazePiController(
+    "scheduled",
+    h.deps,
+    () => Promise.resolve(PI_CONTROLLER_CWD),
+    invocationId,
+  );
+  assert(report.reason === "B2_CONTROLLER_STATE_UNREADABLE");
+  assert(writes.length === 1 && writes[0].path === B2_REPORT_PATH);
+  const saved = writes[0].value as Record<string, unknown>;
+  assert(saved.producer === "backblaze-scheduled");
+  assert(saved.invocationId === invocationId);
+  assert(saved.reason === report.reason);
+  assert(!JSON.stringify(saved).includes("private controller state"));
+});
+
+Deno.test("a scheduled B2 failure survives interruption and watchdog replacement of shared health", async () => {
+  const h = harness({ now: new Date(WINDOW_START) });
+  const invocationId = "a".repeat(32);
+  const watchdogId = "b".repeat(32);
+  const diagnostic = ".private/reports/backblaze-scheduled-diagnostic.json";
+  h.deps.private.read = () => {
+    throw new Error("private controller state");
+  };
+  const files = new Map<string, unknown>();
+  const writes: string[] = [];
+  h.deps.private.write = (path, value) => {
+    writes.push(path);
+    if (path === B2_REPORT_PATH) {
+      files.set(path, {
+        producer: "backblaze-watchdog",
+        invocationId: watchdogId,
+        status: "B2_PERIOD_MISSED",
+        healthy: false,
+        reason: "B2_PERIOD_MISSED",
+      });
+      return Promise.reject(new Error("scheduled process interrupted"));
+    }
+    files.set(path, value);
+    return Promise.resolve();
+  };
+  const report = await runBackblazePiController(
+    "scheduled",
+    h.deps,
+    () => Promise.resolve(PI_CONTROLLER_CWD),
+    invocationId,
+    (report, write) => saveBackblazeScheduledDiagnostic(report, invocationId, write),
+  );
+  assert(report.reportWriteError === "B2_REPORT_WRITE_FAILED");
+  assert(writes.join() === [diagnostic, B2_REPORT_PATH].join());
+  const read = <T>(path: string) => Promise.resolve(files.get(path) as T);
+  const exact = await scheduledStopPostObservation("backblaze-scheduled", invocationId, read);
+  assert(exact.reportReason === "B2_CONTROLLER_STATE_UNREADABLE");
+  const watchdog = await scheduledStopPostObservation("backblaze-scheduled", watchdogId, read);
+  assert(watchdog.outcome === "SCHEDULED_BACKUP_FAILED");
+  assert(watchdog.reportReason === undefined);
+  assert(!JSON.stringify(files.get(diagnostic)).includes("private controller state"));
+});
+
 Deno.test("an unfinished legacy deletion intent cannot resume outside the new policy", async () => {
   const oldest = generationFixture(1, WINDOW_START),
     current = generationFixture(2, WINDOW_START + 1000);
@@ -5098,6 +5171,39 @@ Deno.test("cycle: a closed previous-week job must not cut the fresh next-Sunday 
   }
 });
 
+Deno.test("v2 scheduled admission reports the exact Oracle or source custody blocker", async () => {
+  for (const incompleteOracle of [true, false]) {
+    const oracle = structuredClone(ORACLE_STATE_FIXTURE);
+    if (incompleteOracle) oracle.cycle.phase = "failed";
+    const h = harness({
+      now: new Date(WINDOW_START + 1000),
+      seedPrivate(map) {
+        map.set(".private/backup-runtime.json", oracle);
+      },
+      rootResponder() {
+        return { code: 1, stdout: "", stderr: "private provider string" };
+      },
+    });
+    const report = await runBackupV2ControllerCycle(h.deps, {
+      ensure: () => Promise.reject(new Error("Unexpected bridge use")),
+      close: () => Promise.reject(new Error("Unexpected bridge use")),
+    });
+    assert(report.status === "B2_BACKUP_FAILED" && !report.healthy);
+    assert(
+      report.reason ===
+        (incompleteOracle
+          ? "B2_BACKUP_ORACLE_CYCLE_INCOMPLETE"
+          : "B2_BACKUP_SOURCE_CUSTODY_UNPROVED"),
+    );
+    assert(!JSON.stringify(report).includes("private provider string"));
+    assert(h.launches.length === 0 && h.installs.length === 0);
+    assert(
+      h.events.filter((event) => event.startsWith("root:")).length ===
+        (incompleteOracle ? 0 : 1),
+    );
+  }
+});
+
 Deno.test("cycle: a blocked next-period launch preserves the closed predecessor and the next run retries the same period", async () => {
   // Regression: job creation for the next due period can fail (Oracle
   // authority or scheduled claim blocked) while the durable state is still
@@ -6552,10 +6658,34 @@ Deno.test("managed retention publishes exact source PLAN before EXECUTE and trim
         WINDOW_START + index * 1000,
       )
     );
-    const old = {
+    const legacy = generationFixture(6, WINDOW_START);
+    const legacyInvocation = "9".repeat(32);
+    const { resultSha256: _pendingResult, ...pending } = workerPendingStatus(
+      legacy,
+      legacyInvocation,
+    );
+    const old = validateControllerState({
       schemaVersion: 1 as const,
       catalog: entries,
-    };
+      ...(planOnly
+        ? {
+          job: {
+            ...newJobState({
+              request: legacy.request,
+              requestSha256: legacy.requestSha256,
+            }, new Date(legacy.request.requestedAtUtc)),
+            phase: "FAILED",
+            workerInvocationId: legacyInvocation,
+            workerStatus: {
+              ...pending,
+              state: "FAILED",
+              errorCode: "UPLOAD_FAILED",
+            },
+            failure: { code: "UPLOAD_FAILED", atUtc: pending.updatedAtUtc },
+          },
+        }
+        : {}),
+    });
     const state: BackupV2ControllerState = {
       schemaVersion: 2,
       format: "backup-v2-controller",
@@ -6628,6 +6758,7 @@ Deno.test("managed retention publishes exact source PLAN before EXECUTE and trim
     const mutations: string[] = [];
     let sourcePlan: Uint8Array | undefined, piPlan: Uint8Array | undefined;
     let live: BackupV2Gate | null = null;
+    let sourceBootstraps = 0;
     let observed: BackupV2ControllerObservation | null = null;
     const cleared = new Set<string>();
     const historicalGates: BackupV2Gate[] = [];
@@ -6657,6 +6788,13 @@ Deno.test("managed retention publishes exact source PLAN before EXECUTE and trim
         });
       }
       if (script.includes("echo SOURCE_IDLE")) {
+        assert(script.includes('ln -T -- "$staged" "$lock"'));
+        if (planOnly) {
+          assert(script.includes(workerUnitName(legacy.generation)));
+          assert(script.includes(legacyInvocation));
+          assert(script.includes(legacy.jobId + "/status.json"));
+        }
+        sourceBootstraps++;
         return Promise.resolve({
           code: 0,
           stdout: "SOURCE_IDLE\n",
@@ -6888,6 +7026,7 @@ Deno.test("managed retention publishes exact source PLAN before EXECUTE and trim
       return result;
     };
     await cycle(); // Plan launch from a settled old-format catalog.
+    assert(sourceBootstraps === 1);
     await cycle(); // Bind and acknowledge.
     const source = await finishSource();
     assert(

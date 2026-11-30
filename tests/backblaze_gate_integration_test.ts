@@ -183,8 +183,6 @@ function runtimeConfigFixture(
       host: "codex@vps.pavlovcik.com",
       rootUuid: "aaaaaaaa-1111-1111-1111-111111111111",
       stagingUuid: "bbbbbbbb-2222-2222-2222-222222222222",
-      activityScriptPath:
-        "/home/codex/ops/weekly-backup-controller/backup-guest-activity.ts",
     },
   };
 }

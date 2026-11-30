@@ -6,6 +6,167 @@ At the start of the November 17 repair, the deployed Pi controller was under `/h
 
 Follow standard deployment for a settled installation with a clear gate. The supervisor completed the November 18 job after stopping its residual Pi key agent. Use the historical recovery only while the exact blocked verifier and live gate still match. [Standard deployment](#standard-deployment-and-rollback)
 
+## Recover the November 29 blocked weekly Oracle attempt
+
+The Pi saved the first failure at 05:11:49.737 UTC in the planned phase, before any recorded OCI create intent or group ID. The saved error identifies the then-required `codex-remote-daemon.service` as inactive or missing a bound invocation. Later Oracle invocations reported `BACKUP_RETRY_BLOCKED` and Backblaze admission stayed fenced. The owner decided “Drop the requirement”. The new release checks the six remaining services, boot files, containers and served Guacamole application. Use the checked candidate for source preflight. The old Pi release still enforces the retired requirement.
+
+1. **Stage the release and confirm the incident.** Apply [standard deployment step 1](#standard-deployment-and-rollback) with the approved archive, revision and SHA-256 on both hosts. As `pi` in the live controller directory, run the exact saved-error check below. Retain the real suffix and predecessor in the private stage. Stop if the record or reason differs.
+
+   ~~~bash
+   set -euo pipefail
+   test "$(id -un)" = pi
+   cd /home/pi/ops/weekly-backup-controller
+   jq -e --slurpfile claims .private/backup-scheduled-window.json '
+     .cycle as $c | $claims[0] as $w |
+     select($c.mode == "online" and $c.phase == "failed" and
+       $c.retry.disposition == "blocked" and $c.retry.resumePhase == "planned" and
+       $c.retry.firstFailureAtUtc == "2026-11-29T05:11:49.737Z" and
+       $c.failure == "Source service is not active with a bound invocation: user:codex-remote-daemon.service" and
+       $c.volumeGroupBackupIntent == null and $c.volumeGroupBackupId == null and
+       $c.captureIdentity == null and $c.bootId == null and $c.rootId == null and
+       ($c.suffix | test("^[0-9]{8}T[0-9]{6}Z$")) and
+       ($c.previousPair.suffix | test("^[0-9]{8}T[0-9]{6}Z$")) and
+       $w.status == "failed" and $w.windowId == "2026-11-29@America/New_York" and
+       $w.periodId == $w.windowId and $w.updatedAtUtc == "2026-11-29T05:11:49.840Z" and
+       $w.previousCycleSuffix == $c.previousPair.suffix and $w.owner.journalSuffix == $w.previousCycleSuffix) |
+     {suffix: $c.suffix, previousSuffix: $c.previousPair.suffix, period: $w.periodId}
+   ' .private/backup-runtime.json | tee "$stage/nov29-binding.json"
+   ~~~
+
+2. **Pause, prove custody and cut over.** Use [standard deployment step 2](#standard-deployment-and-rollback) to pause the three existing timers and settle their services and queued jobs. Require a clear gate, settled exact B2 worker, verifier, keeper and pruner artifacts, and both existing lock inodes. Run the [dry source and guest preflight](#dry-source-and-guest-preflight) from the live Pi controller directory against the checked stage. Then run the separate inventory command. It writes its private reports on the Pi and prints a bounded read-only provider summary.
+
+   ~~~bash
+   set -euo pipefail
+   cd "$controller"
+   /usr/local/bin/safepi deno run --no-prompt --cached-only \
+     --allow-read=.private,"$stage/tree" --allow-write=.private --allow-run \
+     "$stage/tree/scripts/oci-backup-inventory.ts" 2>/dev/null | jq -e '
+     select(.status == "INVENTORY_RECORDED" and .backupCreated == false and .sourceAttachmentsProved and .sourceVolumeGroupProved) |
+     {observedAtUtc, homeRegion, instances: .totals.instances, ocpus: .totals.ocpus, memoryGb: .totals.memoryGb, liveVolumeGb: .totals.liveVolumeGb, publicIps: .totals.publicIps, backups: .totals.backups, groups: .totals.volumeGroupBackups}'
+   ~~~
+
+   Use standard steps 3–4 to verify the source closure, install the immutable VPS runtime, perform the locked Pi cutover and verify all three live revision records and receipt hashes. Keep all schedules paused. Preserve the failed runtime and claim for the candidate's conditional reconciliation. Check the existing notification route in step 5. The candidate must freshly bind the claim, source and prior FULL pair and verify OCI inventory, quota and custody before creating anything.
+
+3. **Complete one Oracle capture.** Follow [standard step 6](#standard-deployment-and-rollback) to rearm Oracle only. Count a persistent catch-up as its single service start. If catch-up did not dispatch, start the service once. Require the same stored suffix in the completed Oracle runtime, a completed claim, and the exact fresh 50/150 GB FULL/AVAILABLE group with home-region inventory, source continuity and headroom. Compare the provider capture timestamp to the currently due weekly period. A refusal, ambiguous provider operation or changed approval stops this procedure. Keep the previous recovery pair until the controller validates the replacement.
+
+   Verify the accepted cycle against the binding saved in step 1 before admitting Backblaze.
+
+   ~~~bash
+   set -euo pipefail
+   cd "$controller"
+   jq -e --slurpfile saved "$stage/nov29-binding.json" --slurpfile claim .private/backup-scheduled-window.json '
+     .cycle as $c | $c.sourceContinuityBeforeCapture as $before | $c.sourceContinuityAfterCapture as $after |
+     $c.phase == "complete" and $c.suffix == $saved[0].suffix and $c.previousPair.suffix == $saved[0].previousSuffix and
+     $claim[0].status == "complete" and $c.captureIdentity.kind == "oci-volume-group" and
+     ($c.volumeGroupBackupId | type == "string" and length > 0) and $c.captureIdentity.volumeGroupBackupId == $c.volumeGroupBackupId and
+     ($before.bootId | type == "string" and length > 0) and $before.bootId == $after.bootId and
+     ($before.serviceInvocations | keys) == ["system:caddy.service","system:docker.service","system:shadowsocksr.service","system:tailscaled.service","user:tailscaled.service","user:vncserver.service"] and
+     $before.serviceInvocations == $after.serviceInvocations
+   ' .private/backup-runtime.json
+   ~~~
+
+4. **Complete one Backblaze capture, then rearm the watchdog.** Record the Pi epoch immediately before rearming B2 with `b2_rearmed_at=$(date -u +%s)`. Follow [standard step 7](#standard-deployment-and-rollback) for Backblaze first, counting persistent catch-up as its one start. Let ordinary timer reconciliation, verification and retention settle. Require a clear gate and source and keeper settlement. From the Pi controller directory, run the check below with the full deployed revision and rearm epoch before rearming the watchdog. The last capture finish determines the due period, including a capture started before the weekly boundary.
+
+   ~~~bash
+   set -euo pipefail
+   cd "$controller"
+   [[ ! -e .private/backup-controller-gate.json && ! -L .private/backup-controller-gate.json ]]
+   /usr/local/bin/safepi deno run --no-prompt --cached-only --allow-read=.private - "$revision" "$b2_rearmed_at" <<'DENO'
+   import { isDeepStrictEqual } from "node:util";
+   import { acceptedBackupRuntimeCapture, validateBackupV2ControllerState } from "./scripts/backup-v2-controller.ts";
+   import { B2_REPORT_PATH, CONTROLLER_STATE_PATH, type BackblazeRunReport } from "./scripts/backblaze-file-backup.ts";
+   import { readPrivateJson } from "./scripts/oci.ts";
+   try {
+     const [revision, rearmedAt] = Deno.args;
+     const state = validateBackupV2ControllerState(await readPrivateJson(CONTROLLER_STATE_PATH));
+     const report = await readPrivateJson<BackblazeRunReport>(B2_REPORT_PATH);
+     const accepted = acceptedBackupRuntimeCapture(state, new Date());
+     const current = accepted.current;
+     const entry = current?.entry, job = state.job, verified = job?.verified;
+     if (accepted.unknown || !current || entry?.schemaVersion !== 2 || job?.phase !== "COMPLETE" || !verified) throw new Error();
+     const { request, requestSha256 } = entry.envelope;
+     if (request.sourceRevision !== revision || entry.receipt.verifierRevision !== revision ||
+         requestSha256 !== verified.envelope.requestSha256 || job.workerStatus?.phase !== "CLOUD_COMPLETE" || job.verifierStatus?.phase !== "ACCEPTED" ||
+         !isDeepStrictEqual(entry.selectedRoot, verified.selectedRoot) || !isDeepStrictEqual(entry.receipt, verified.receipt) ||
+         !isDeepStrictEqual(entry.receiptReference, verified.receiptReference) || entry.receipt.archives.length !== 7 ||
+         !report.healthy || report.status !== "B2_BACKUP_CURRENT:" + request.jobId || report.jobId !== request.jobId || report.generation !== request.captureId ||
+         ![request.requestedAtUtc, current.captureFinishedAtUtc, entry.acceptedAtUtc, report.observedAtUtc].every((time) => Date.parse(time) >= Number(rearmedAt) * 1000)) throw new Error();
+     console.log("B2_CURRENT_SEVEN_ROLE_RECEIPT", request.captureId, current.captureFinishedAtUtc, entry.receipt.verifiedAtUtc);
+   } catch { console.error("B2_CURRENT_RECEIPT_UNPROVED"); Deno.exitCode = 1; }
+   DENO
+   ~~~
+
+   Finish standard step 7 with the watchdog once the gate and custody remain clear. Require the same settled watchdog invocation to report both streams current and healthy, and verify the three restored timer states. Report Oracle metadata proof and B2 archive verification with both receipt identities.
+
+### Dry source and guest preflight
+
+Run as `pi` from `/home/pi/ops/weekly-backup-controller` after verifying the staged archive in [standard deployment step 1](#standard-deployment-and-rollback). For this check alone the timers may stay armed. If the nonblocking lock refuses or a gate is present, retry after the existing invocation settles. Installation still requires pausing the three timers.
+
+~~~bash
+(
+  set -euo pipefail
+  test "$(id -un)" = pi
+  cd /home/pi/ops/weekly-backup-controller
+  [[ -f .private/backup-controller.lock && ! -L .private/backup-controller.lock ]]
+  exec 9<.private/backup-controller.lock
+  flock -n 9
+  [[ /proc/self/fd/9 -ef .private/backup-controller.lock ]]
+  [[ ! -e .private/backup-controller-gate.json && ! -L .private/backup-controller-gate.json ]]
+  /usr/local/bin/safepi deno run --no-prompt --cached-only --no-config --no-lock --no-code-cache \
+    --allow-run=ssh --allow-read=.private,"$stage/tree" \
+    "$stage/tree/config/backup-repair/preflight-guest.ts"
+)
+~~~
+
+Require exit zero and `SOURCE_IDLE_AND_GUEST_ACCEPTED`. The check takes transient flocks on existing Pi and VPS inodes and checks boot files in a private VPS mount namespace using a transient `ro,norecovery` staging mount. The ordinary safepi/SSH execution can produce access logs and runtime cache activity. The check has no Deno write grant and disables source lock initialization. Run inventory separately when its private report writes are authorized.
+
+### Evidence for an older loaded V1 unit
+
+If an older `arch-vps-b2-worker-<uuid>.service` or `arch-vps-b2-verify-<uuid>.service` remains loaded, use its exact retained Pi V1 controller checkpoint from after that job reached `COMPLETE`. The checkpoint must include both saved invocation IDs, terminal worker and verifier records, completed cleanup, and the accepted catalog entry. The candidate requires matching root-owned VPS request, worker result, verifier status and receipt bytes, then checks the actual loaded invocation, process count and cgroup. It leaves the unit, current controller and catalog records in place.
+
+Only use the block below when that checkpoint and its independently recorded SHA-256 are available. Run as `pi` with the three timers paused. Set `checkpoint` to the exact private archived V1 file, `checkpoint_sha256` to its independently retained digest, and `job_id` to the exact job associated with the loaded service. The command installs a byte-identical proof in the existing private job directory. A differing existing proof requires review.
+
+~~~bash
+(
+  set -euo pipefail
+  umask 077
+  test "$(id -un)" = pi
+  cd /home/pi/ops/weekly-backup-controller
+  [[ -f .private/backup-controller.lock && ! -L .private/backup-controller.lock ]]
+  exec 9<.private/backup-controller.lock
+  flock -n 9
+  [[ /proc/self/fd/9 -ef .private/backup-controller.lock ]]
+  [[ ! -e .private/backup-controller-gate.json && ! -L .private/backup-controller-gate.json ]]
+  [[ "$job_id" =~ ^job-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
+  [[ "$checkpoint_sha256" =~ ^[0-9a-f]{64}$ ]]
+  [[ -f "$checkpoint" && ! -L "$checkpoint" && $(stat -c '%u:%a:%h' -- "$checkpoint") == "$(id -u):600:1" ]]
+  digest=$(sha256sum -- "$checkpoint" | cut -d ' ' -f1)
+  [[ "$digest" = "$checkpoint_sha256" ]]
+  jq -e --arg job "$job_id" '
+    .schemaVersion == 1 and .job.envelope.request.jobId == $job and
+    .job.phase == "COMPLETE" and .job.cleanup.status == "DONE"
+  ' "$checkpoint" >/dev/null
+  directory=".private/file-backup/jobs/$job_id"
+  [[ $(realpath -e -- "$directory") == "$PWD/$directory" &&
+     $(LC_ALL=C stat -c '%u:%a:%F' -- "$directory") == "$(id -u):700:directory" ]]
+  evidence="$directory/settled-controller.json"
+  if [[ -e "$evidence" || -L "$evidence" ]]; then
+    [[ -f "$evidence" && ! -L "$evidence" &&
+       $(stat -c '%u:%a:%h' -- "$evidence") == "$(id -u):600:1" ]]
+    cmp -s -- "$checkpoint" "$evidence"
+  else
+    candidate=$(mktemp -- "$directory/.settled-controller.XXXXXX")
+    trap 'rm -f -- "$candidate"' EXIT
+    cp -- "$checkpoint" "$candidate"
+    digest=$(sha256sum -- "$candidate" | cut -d ' ' -f1)
+    [[ "$digest" = "$checkpoint_sha256" ]]
+    ln -T -- "$candidate" "$evidence"
+  fi
+)
+~~~
+
+Rerun the dry source and guest preflight. If the exact saved invocation or source artifacts are missing, keep that unit fenced and have the supervisor reconcile its exact historical custody from independent retained evidence. A catalog entry alone contains no historical worker invocation ID. Discovery of historical identities is capped at 256 previously unrecognized loaded V1 units, matching the source gate census bound. An over-limit census requires exact operator reconciliation.
+
 ## Recover the November 18 blocked verifier
 
 Use this sequence for `job-61d5c174-45ff-4d7d-baec-57d06da81e89`. The worker and verifier ran from immutable source `3e7966c1eb1ef690afe0ee89c6d83e1e7f32e1f2`. On the Pi their worker result lists all seven archive roles. The VPS verifier finished at 03:47:18 UTC with status and result files, and the Pi bridge recorded `CLOSED/TERMINAL` at 03:47:21.605 UTC. The deployed keeper requires a matching `ACCEPTED` status and result hash before recording that terminal reason. The Pi controller still had its last `VERIFYING` observation and lacked a catalog entry after the first blocked reconciliation. The previous settlement code could not read the non-dumpable key agent's `/proc/PID/exe` link as user `pi`. Recheck the exact live state before proceeding.
@@ -127,13 +288,13 @@ The November 17 watchdog mapped a completed retention transaction with an Octobe
 
 The old watchdog only queued a changed combined status and sent it to the Mac's `terminal-notifier` over SSH. The Pi ledger had 70 records with zero pending, most recently marked delivered on November 1, and subsequent unchanged failures produced no new sends. The SSH exit records establish the old publisher's result. Device notification receipt needs independent confirmation.
 
-1. **Build and verify the exact archive on both hosts.** On the build host, bind `revision` to the full accepted commit from the handback. Archive only tracked runtime input from that commit and retain the SHA-256 separately. If the release handoff already supplies these files, use that archive and its authenticated digest. Copy the two files to a separate `mktemp -d /tmp/backup-repair.XXXXXX` stage on the Pi and on the VPS using the existing authenticated, host-key-verified access profiles. Send the 64-character archive digest to the operator in the authenticated handback. The Pi Git checkout is irrelevant to this transfer.
+1. **Build and verify the exact archive on both hosts.** On the build host, bind `revision` to the full accepted commit from the handback. Archive only tracked runtime input from that commit and retain the SHA-256 separately. If the release handoff already supplies these files, use that archive and its authenticated digest. Use separate protected stages created with `stage=$(mktemp -d /var/tmp/backup-repair.XXXXXX)` on the Pi and VPS. Copy the two files using the existing authenticated, host-key-verified access profiles. Send the 64-character archive digest to the operator in the authenticated handback. The candidate runs from the Pi deployment and the immutable VPS runtime. Leave both Git checkouts, including the VPS main checkout and its private edits, in place.
 
    ```sh
    set -euo pipefail
    umask 077
    test "$(git rev-parse HEAD)" = "$revision"
-   build=$(mktemp -d /tmp/backup-repair-build.XXXXXX)
+   build=$(mktemp -d /var/tmp/backup-repair-build.XXXXXX)
    git archive --format=tar --output="$build/controller.tar" "$revision" -- \
      deno.json scripts config BACKBLAZE-DIRECT-BACKUP.md DECISIONS.md \
      ONLINE-BACKUP-CONTRACT.md RECOVERY-PROCEDURE.md BACKUP-REPAIR-RUNBOOK.md
@@ -166,12 +327,13 @@ The old watchdog only queued a changed combined status and sent it to the Mac's 
    umask 077
    controller=/home/pi/ops/weekly-backup-controller
    test "$(id -un)" = pi
+   cd "$controller"
    uname -nsmr
    test -x /usr/bin/gpgconf
    test -x /usr/bin/timeout
    /usr/bin/python3 -IS -c 'import socket; assert hasattr(socket, "SO_PASSCRED") and hasattr(socket, "SCM_CREDENTIALS")'
    systemctl --user show weekly-backup.timer backblaze-file-backup.timer weekly-backup-watchdog.timer \
-     -p Id -p UnitFileState -p ActiveState -p SubState
+     -p Id -p UnitFileState -p ActiveState -p SubState | tee "$stage/timers-before.txt"
    systemctl --user list-timers --all
    systemctl --user disable --now weekly-backup.timer backblaze-file-backup.timer weekly-backup-watchdog.timer
    systemctl --user show weekly-backup.service backblaze-file-backup.service weekly-backup-watchdog.service \
@@ -234,11 +396,13 @@ The old watchdog only queued a changed combined status and sent it to the Mac's 
      "$controller/.private/reports/pi-session-deployment.json"
    ```
 
-   A partial copy leaves the timers paused and the snapshot available. The B2 runner materializes the revision-specific Pi release under `.private/file-backup/runtime/releases/<revision>/` using its current installer. The source job installer verifies the already published VPS release before creating its own immutable job artifacts. Retain previous immutable paths, source job bindings, and the three old manifests.
+   A partial copy leaves the timers paused and the snapshot available. The B2 runner materializes the revision-specific Pi release under `.private/file-backup/runtime/releases/<revision>/` using its current installer. The source job installer verifies the published VPS release before creating its own immutable job artifacts. Keep previous immutable paths, source job bindings and the three old manifests. The guest configuration stays byte-for-byte intact. The candidate does not use `guest.activityScriptPath`, whether missing or still set to either historical path.
 
 5. **Check the Oracle claim and notification route.** If a legacy Oracle claim is still `started`, read the claim at `.private/backup-scheduled-window.json`, current schedule at `.private/backup-schedule.json`, runtime journal at `.private/backup-runtime.json`, and controller policy at `.private/backup-controller.json` on the Pi using its private permissions. Confirm the old claim is a weekly claim and its recorded `approvedSchedule` matches the current approved fields, including any acceptance window. Its `windowId` and `periodId` must be the same approved civil period at its `updatedAtUtc` and that period must be at least 13 hours past its start. Confirm `claim.previousCycleSuffix === runtime.cycle.suffix`, `cycle.mode === "online"`, `cycle.phase === "complete"`, and the cycle was updated before the claim. Confirm the same source, group, and standing approval in the journal and configuration. Read the exact home-region group backup inventory and prove the old group's recorded FULL pair remains AVAILABLE, the source is RUNNING, and there is no newer or ambiguous group operation since the old journal checkpoint. Recheck gate, workers and locks. The new scheduler reconciles and archives the exact legacy claim under the shared lock before a fresh attempt. Leave the live claim and journal in place for that proof. If the run reports `SCHEDULED_CLAIM_CUSTODY_UNDECIDABLE` or `SCHEDULED_CLAIM_CUSTODY_OVERDUE`, retain both records and inspect the `SCHEDULED_CLAIM_CHECK_FAILED` code in the originating service journal to identify the refused check. Use the separate documented procedure for an expired one-time acceptance claim. [Troubleshooting](06-TROUBLESHOOTING.md#scheduled-backup-requires-claim-reconciliation)
 
    The existing notification config stays at `.private/backup-notification.json`, mode 0600. Missing config and the valid legacy Mac config migrate to `https://ntfy.pavlovcik.com/alerts`. To override, set `{"destination":"https://ntfy.pavlovcik.com/alerts"}` with the intended HTTPS server/topic. The destination is one HTTPS topic URL without embedded credentials, query, or fragment. The existing ledger is `.private/backup-alerts.json`. A first refusal is queued immediately, repeated observations remain one incident per stream, and reminders are due every six hours while the streams remain unhealthy. Failed sends stay pending with a 15-minute retry interval through the existing timers. For an alert due during the watchdog invocation in step 7, inspect the report and ledger for its send receipt and confirm arrival on a device subscribed to that topic. An unhealthy watchdog can exit nonzero even when ntfy confirmed the alert.
+
+   Before enabling any timer, use [Verify and migrate invocation arguments](#verify-and-migrate-invocation-arguments) to check every effective scheduled command and stop-post handler. The cutover replaces the unit fragments and keeps existing drop-ins, including older custom notification overrides.
 
 6. **Rearm Oracle and verify the pair.** For the normal three-timer rollout, enable and start the Oracle timer first. With that timer active, start `weekly-backup.service` once to give `OnUnitInactiveSec=15min` a fresh anchor. If the persistent calendar catch-up already launched a fresh invocation, let that invocation finish and skip the manual start below. Restore any deliberately disabled timer to its recorded state. If a start reports failure, review the fresh service result and journal before continuing.
 
@@ -292,9 +456,11 @@ The old watchdog only queued a changed combined status and sent it to the Mac's 
      '
    ```
 
-   An idle-arm service start before the next weekly window may only recheck the already accepted period. Verify the repair during the next naturally admitted Backblaze job and preserve its exact revision and request evidence. Require a complete independent cloud reconstruction and decryption, all seven verified archives, the exact accepted receipt and root in the catalog, controller phase `COMPLETE`, settled worker, verifier and keeper, and a clear gate after normal retention. Record `runtimeAccepted` in the Pi installer receipt according to what the running revision actually proved. Archive verification supplies `decryptedRestoreProved`; an authorized boot drill supplies machine boot restoration evidence.
+   An idle-arm service start before the next weekly window may only recheck the already accepted period. Verify the repair during the next naturally admitted Backblaze job and preserve its exact revision and request evidence. Require a complete independent cloud reconstruction and decryption, all seven verified archives, the exact accepted receipt and root in the catalog, controller phase `COMPLETE`, settled worker, verifier and keeper, and a clear gate after normal retention. Preserve runtime acceptance and the installer receipt hash together in the operator's protected evidence. The managed receipt remains byte-bound to the rollback snapshot. Archive verification supplies `decryptedRestoreProved`. An authorized boot drill supplies machine boot restoration evidence.
 
 8. **Roll back from settled custody.** Pause the same three schedules and repeat the lock, gate, service and remote custody checks in steps 2 and 4. If an operation began on the candidate, reconcile its journal and immutable request on that revision first. Preserve accepted backups, journals, gates, catalog, notification ledger and private configuration.
+
+   Restore any migrated notification drop-ins using the guarded rollback in [Verify and migrate invocation arguments](#verify-and-migrate-invocation-arguments) before reloading the restored service fragments.
 
    ```bash
    bash "$stage/tree/config/backup-repair/cutover.sh" rollback "$stage" "$controller" "$unit_dir" "$rollback" "$revision"
@@ -302,7 +468,7 @@ The old watchdog only queued a changed combined status and sent it to the Mac's 
    systemctl --user cat weekly-backup.service backblaze-file-backup.service weekly-backup-watchdog.service
    ```
 
-   The rollback checks each managed file against the saved snapshots, restores the former bytes and modes, and preserves any candidate additions in the rollback directory. Verify the old receipt, selector, top-level manifest and effective unit paths. After confirming the previous revision can run, restore the timer states captured in step 2 and use the applicable rearm checks in steps 6 and 7. Preserve any new refusal evidence for exact-job diagnosis.
+   The rollback checks each managed file against the saved snapshots, restores the former bytes and modes, and preserves candidate additions in the rollback directory. Verify the old receipt, selector, top-level manifest and effective unit paths. The command can restore the files even while the retired daemon is unavailable. The historical `bedf34d` configuration used `/home/codex/ops/weekly-backup-controller/backup-guest-activity.ts`. The historical `a376e94` configuration used `/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/backup-guest-activity.ts`. Either private configuration remains valid for forward installation. If the restored release enforces that retired requirement, keep all three backup timers paused. To resume the schedules, install a checked release with the current six-service contract and apply steps 6 and 7. Preserve any new refusal evidence for exact-job diagnosis.
 
 ## Backblaze retention rollout
 
@@ -503,9 +669,9 @@ For `systemctl --user edit weekly-backup.service`:
 ```ini
 [Service]
 ExecStart=
-ExecStart=/bin/bash -c 'set -o pipefail; /usr/local/bin/safepi deno run --allow-read=.private --allow-write=.private --allow-run --allow-net=docs.oracle.com,alerts.example.net:443 scripts/alerting-backup-scheduled.ts 2>&1 | cat'
+ExecStart=/bin/bash -c 'set -o pipefail; /usr/local/bin/safepi deno run --allow-read=.private --allow-write=.private --allow-run --allow-net=docs.oracle.com,alerts.example.net:443 scripts/alerting-backup-scheduled.ts "$$INVOCATION_ID" 2>&1 | cat'
 ExecStopPost=
-ExecStopPost=-/bin/bash -c 'set -o pipefail; [[ "$$SERVICE_RESULT" == success ]] || /usr/local/bin/safepi deno run --allow-read=.private --allow-write=.private --allow-net=alerts.example.net:443 scripts/backup-mac-alert.ts oracle-scheduled 2>&1 | cat'
+ExecStopPost=-/bin/bash -c 'set -o pipefail; [[ "$$SERVICE_RESULT" == success ]] || /usr/local/bin/safepi deno run --allow-read=.private --allow-write=.private --allow-net=alerts.example.net:443 scripts/backup-mac-alert.ts oracle-scheduled "$$INVOCATION_ID" 2>&1 | cat'
 ```
 
 For `systemctl --user edit backblaze-file-backup.service`:
@@ -513,7 +679,7 @@ For `systemctl --user edit backblaze-file-backup.service`:
 ```ini
 [Service]
 ExecStopPost=
-ExecStopPost=-/bin/bash -c 'set -o pipefail; [[ "$$SERVICE_RESULT" == success ]] || /usr/local/bin/safepi deno run --allow-read=.private --allow-write=.private --allow-net=alerts.example.net:443 scripts/backup-mac-alert.ts backblaze-scheduled 2>&1 | cat'
+ExecStopPost=-/bin/bash -c 'set -o pipefail; [[ "$$SERVICE_RESULT" == success ]] || /usr/local/bin/safepi deno run --allow-read=.private --allow-write=.private --allow-net=alerts.example.net:443 scripts/backup-mac-alert.ts backblaze-scheduled "$$INVOCATION_ID" 2>&1 | cat'
 ```
 
 For `systemctl --user edit weekly-backup-watchdog.service`:
@@ -521,7 +687,113 @@ For `systemctl --user edit weekly-backup-watchdog.service`:
 ```ini
 [Service]
 ExecStart=
-ExecStart=/bin/bash -c 'set -o pipefail; /usr/local/bin/safepi deno run --allow-read=.private --allow-write=.private --allow-run=ssh --allow-net=alerts.example.net:443 scripts/backup-watchdog.ts 2>&1 | cat'
+ExecStart=/bin/bash -c 'set -o pipefail; /usr/local/bin/safepi deno run --allow-read=.private --allow-write=.private --allow-run=ssh --allow-net=alerts.example.net:443 scripts/backup-watchdog.ts "$$INVOCATION_ID" 2>&1 | cat'
 ```
 
-Run `systemctl --user daemon-reload`, verify all three effective units with `systemctl --user cat`, then set the matching private HTTPS destination. Backblaze's main process retains the existing dynamic B2 endpoint permission.
+Run `systemctl --user daemon-reload`, verify the effective invocation arguments below, then set the matching private HTTPS destination. Backblaze's main process retains the existing dynamic B2 endpoint permission.
+
+### Verify and migrate invocation arguments
+
+Run these checks as `pi` after the candidate daemon reload with the three timers paused. The default unit fragments already pass. If the effective check fails, use `cat` and `DropInPaths` to locate the existing directive that supplies each affected command. The `$$` in the unit passes a literal dollar sign through systemd so the Bash command can expand the service's invocation ID before starting safepi.
+
+~~~bash
+units=(weekly-backup.service backblaze-file-backup.service weekly-backup-watchdog.service)
+systemctl --user show "${units[@]}" -p Id -p FragmentPath -p DropInPaths -p ExecStart -p ExecStopPost
+
+check_backup_invocation() {
+  local unit=$1 property=$2 effective command entry matched=0
+  local argument='"$$INVOCATION_ID"'
+  shift 2
+  effective=$(systemctl --user show "$unit" -p "$property" --value) || return 1
+  while IFS= read -r command; do
+    for entry; do
+      [[ $command == *"$entry "* ]] || continue
+      if [[ $command != *"$entry $argument "* ]]; then
+        printf '%s %s is missing the invocation argument\n' "$unit" "$property" >&2
+        return 1
+      fi
+      matched=1
+    done
+  done < <(sed -E 's/\}[[:space:]]+\{/\}\n\{/g' <<< "$effective")
+  if (( ! matched )); then
+    printf '%s %s did not expose the backup command\n' "$unit" "$property" >&2
+    return 1
+  fi
+}
+verify_backup_invocations() {
+  check_backup_invocation weekly-backup.service ExecStart \
+    'deno task backup:scheduled' 'scripts/alerting-backup-scheduled.ts' &&
+  check_backup_invocation weekly-backup.service ExecStopPost \
+    'scripts/backup-mac-alert.ts oracle-scheduled' &&
+  check_backup_invocation backblaze-file-backup.service ExecStart \
+    'scripts/scheduled-backblaze-file-backup.ts' &&
+  check_backup_invocation backblaze-file-backup.service ExecStopPost \
+    'scripts/backup-mac-alert.ts backblaze-scheduled' &&
+  check_backup_invocation weekly-backup-watchdog.service ExecStart \
+    'deno task backup:watchdog' 'scripts/backup-watchdog.ts'
+}
+if verify_backup_invocations; then
+  printf '%s\n' 'Invocation arguments verified'
+else
+  printf '%s\n' 'Keep the timers paused and inspect the effective overrides' >&2
+  (exit 1)
+fi
+~~~
+
+If migration is necessary, set `drop_in` to one exact existing Pi user drop-in identified above and run this block for each affected file. It adds the missing argument to the historical backup commands and preserves their flags, custom notification hostname and port, and other directives. For a differently formatted override, make the same single argument insertion in its existing effective command and use the same before and after snapshots. Keep the diff with the cutover evidence.
+
+~~~bash
+(
+  set -euo pipefail
+  umask 077
+  : "${drop_in:?Set the existing drop-in path shown by systemctl}"
+  relative=${drop_in#"$unit_dir/"}
+  [[ "$relative" != "$drop_in" && "$relative" = *.conf &&
+     -f "$drop_in" && ! -L "$drop_in" && $(realpath -e -- "$drop_in") == "$drop_in" ]]
+  before=$rollback/ntfy-dropins-before/$relative
+  after=$rollback/ntfy-dropins-after/$relative
+  [[ ! -e "$before" && ! -L "$before" && ! -e "$after" && ! -L "$after" ]]
+  candidate=$(mktemp -- "$drop_in.XXXXXX")
+  trap 'rm -f -- "$candidate"' EXIT
+  sed -E '
+    /^ExecStart=/s@(deno task backup:(scheduled|watchdog)|scripts/(alerting-backup-scheduled|scheduled-backblaze-file-backup|backup-watchdog)\.ts)([[:space:]]+2>&1[[:space:]]*\|[[:space:]]*cat)@\1 "$$INVOCATION_ID"\4@
+    /^ExecStopPost=/s@(scripts/backup-mac-alert\.ts (oracle-scheduled|backblaze-scheduled))([[:space:]]+2>&1[[:space:]]*\|[[:space:]]*cat)@\1 "$$INVOCATION_ID"\3@
+  ' "$drop_in" > "$candidate"
+  if cmp -s -- "$drop_in" "$candidate"; then exit 0; fi
+  diff -u -- "$drop_in" "$candidate" || test "$?" -eq 1
+  mkdir -p -- "$(dirname -- "$before")" "$(dirname -- "$after")"
+  cp -p -- "$drop_in" "$before"
+  chmod --reference="$before" -- "$candidate"
+  cp -p -- "$candidate" "$after"
+  cmp -s -- "$drop_in" "$before"
+  mv -T -- "$candidate" "$drop_in"
+)
+~~~
+
+After migrating every affected file, reload systemd and verify the effective arguments before proceeding to step 6.
+
+~~~bash
+systemctl --user daemon-reload
+systemctl --user show "${units[@]}" -p Id -p DropInPaths -p ExecStart -p ExecStopPost
+verify_backup_invocations
+~~~
+
+Keep the timers paused until the effective check passes and the allowed endpoint matches `.private/backup-notification.json`. During rollback, restore each touched drop-in only if its current bytes still match the saved migrated version. A later edit requires reconciling that exact file before rolling back. Apply this block to the same `drop_in` paths and then reload and inspect the restored effective commands as directed in step 8.
+
+~~~bash
+(
+  set -euo pipefail
+  relative=${drop_in#"$unit_dir/"}
+  [[ "$relative" != "$drop_in" && "$relative" = *.conf &&
+     -f "$drop_in" && ! -L "$drop_in" && $(realpath -e -- "$drop_in") == "$drop_in" ]]
+  before=$rollback/ntfy-dropins-before/$relative
+  after=$rollback/ntfy-dropins-after/$relative
+  [[ -f "$before" && ! -L "$before" && -f "$after" && ! -L "$after" ]]
+  cmp -s -- "$drop_in" "$after"
+  candidate=$(mktemp -- "$drop_in.XXXXXX")
+  trap 'rm -f -- "$candidate"' EXIT
+  cp -p -- "$before" "$candidate"
+  cmp -s -- "$drop_in" "$after"
+  mv -T -- "$candidate" "$drop_in"
+)
+~~~
