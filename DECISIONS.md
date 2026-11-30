@@ -8,9 +8,15 @@ A required service with an inactive state or missing invocation ID prevents an o
 
 For a previously blocked weekly attempt, the scheduler may reopen the same suffix under the controller lock after it recognizes the saved service failure, proves the claim owner has exited, checks the standing approval and required services, and verifies the exact previous backup pair and idle source against fresh inventory. It archives the original claim and runtime before updating the journal. The normal capture path then checks authorization and capacity again. A one-time approval, possible create operation, mismatched source, unrecognized failure or unresolved custody keeps its existing fence. Scheduled and watchdog alerts publish recognized reasons using fixed text. [November 29 recovery procedure](BACKUP-REPAIR-RUNBOOK.md#recover-the-november-29-blocked-weekly-oracle-attempt)
 
-## Backup guest probe uses the VPS repository path — 2026-11-24
+## Remove the remote daemon from the backup contract — 2026-11-30
 
-Set `guest.activityScriptPath` in the Pi controller configuration to `/home/codex/repos/0x4007/oracle-free-arch-vps/scripts/backup-guest-activity.ts`. The guest controller requires this exact path before dispatching SSH so the activity probe runs from the canonical VPS checkout.
+The owner decided “Drop the requirement”. Oracle backup and acceptance check the system units Docker, Caddy, ShadowsocksR and Tailscale and the user units VNC and Tailscale. The retained boot, container and Guacamole checks still apply. The former Codex daemon and control-socket check is retired. The exact saved failure stays recognizable for guarded retry. For historical seven-service evidence, compare boot and the six currently required invocation IDs.
+
+This decision supersedes the November 24 choice to run the guest activity probe from the VPS checkout. The Pi leaves private `guest.activityScriptPath` values intact and ignores them. The candidate requires no VPS checkout edit. A settled rollback restores the previous Pi release and leaves private configuration intact. Keep schedules paused on revisions that still enforce the retired requirement. [Supervisor procedure](BACKUP-REPAIR-RUNBOOK.md#standard-deployment-and-rollback)
+
+Direct and scheduled retries share the saved claim and recheck its approval before OCI create. An interrupted reopen repeats the predecessor inventory and takes a fresh guest baseline before recording create intent. A change to the saved retention or slot policy blocks the retry. The resumed attempt has its own watchdog start time and keeps the original generation suffix. A fresh pre-capture retry can initialize a missing source lock only after proving the capture, retention and catalog controllers and the VPS source are settled.
+
+Scheduled stop-post alerts accept only fixed diagnostic reasons from the same producer and service invocation. Each service forwards its systemd invocation ID across the safepi scope. If the launcher fails before that invocation records a diagnostic, stop-post reports the launcher failure.
 
 ## Backblaze master credential and independent health reporting — 2026-11-18
 

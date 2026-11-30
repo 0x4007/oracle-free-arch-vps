@@ -51,6 +51,8 @@ and 150 GB Arch root volumes. Exact source, group and member identities establis
 the recovery unit; matching display names do not. Provider-native capture is
 crash-consistent, not proof of application transaction consistency.
 
+Current continuity covers system Docker, Caddy, ShadowsocksR and Tailscale, and user VNC and Tailscale. Source acceptance also checks the boot files, required containers and served Guacamole application. [November 30 owner decision](DECISIONS.md#remove-the-remote-daemon-from-the-backup-contract--2026-11-30)
+
 Creation intent and the returned group ID are saved before waiting. The waiter
 allows `COMMITTED` while continuing to require `AVAILABLE` for acceptance. An
 ambiguous create never authorizes a second request. Failed runs require explicit
