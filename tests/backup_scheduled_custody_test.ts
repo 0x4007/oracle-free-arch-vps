@@ -181,6 +181,10 @@ Deno.test("scheduled refusal exposes only the allowlisted durable retry cause", 
     const [failure, expected] of [
       [remoteDaemonFailure, "ORACLE_SOURCE_REMOTE_DAEMON_UNPROVED"],
       [
+        "Two free backup slots are unavailable at initial creation check",
+        "ORACLE_BACKUP_SLOTS_UNAVAILABLE",
+      ],
+      [
         "Backup allowance changed before group creation",
         "ORACLE_BACKUP_SLOTS_UNAVAILABLE",
       ],
@@ -666,11 +670,14 @@ Deno.test({
             "0:0:1777:directory",
             '"$(id -u):$(id -g):700:directory"',
           )
-          .replace("/proc/[0-9]*/fd", `/proc/${Deno.pid}/fd`)
+          .replaceAll("/proc/[0-9]+", `/proc/${Deno.pid}`)
           .replaceAll("/sys/fs/cgroup", cgroup),
       ]);
-    const run = (initializeMissingLock = false) =>
-      proveBackblazeSourceIdle({ root }, { initializeMissingLock });
+    const run = (initializeMissingLock = false, proveLoadedUnits = false) =>
+      proveBackblazeSourceIdle({ root }, {
+        initializeMissingLock,
+        proveLoadedUnits,
+      });
     try {
       await shellFile(systemctl, "exit 0");
       await shellFile(ps, `printf '%s' '${processList}'`);
@@ -743,6 +750,22 @@ Deno.test({
       }
       await run();
       assert((await Deno.lstat(lock)).ino === created.ino);
+      {
+        using deleted = await Deno.open(lock);
+        await deleted.lock();
+        await Deno.remove(lock);
+        await Deno.writeTextFile(lock, "", { mode: 0o600 });
+        await rejects(() => run(false, true));
+      }
+      const replacement = await Deno.lstat(lock);
+      await run(false, true);
+      const find = dir + "/find";
+      for (const exit of [1, 124]) {
+        await shellFile(find, "exit " + exit);
+        await rejects(() => run(false, true));
+      }
+      await Deno.remove(find);
+      assert((await Deno.lstat(lock)).ino === replacement.ino);
       await Deno.remove(lock);
       await Deno.remove(source);
       await rejects(run);

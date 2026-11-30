@@ -310,7 +310,10 @@ export interface BackblazeReportReasonFields {
 }
 
 const oracleFailures = new Map<string, BackblazeReportReason>([
-  ["ORACLE_RETIREMENT_APPROVAL_UNPROVED", "ORACLE_RETIREMENT_APPROVAL_UNPROVED"],
+  [
+    "ORACLE_RETIREMENT_APPROVAL_UNPROVED",
+    "ORACLE_RETIREMENT_APPROVAL_UNPROVED",
+  ],
   [
     "ORACLE_RETIREMENT_SUCCESSOR_UNPROVED",
     "ORACLE_RETIREMENT_SUCCESSOR_UNPROVED",
@@ -330,6 +333,10 @@ const oracleFailures = new Map<string, BackblazeReportReason>([
   ["OCI_PRECAPTURE_PAIR_UNPROVED", "ORACLE_RETRY_PAIR_UNPROVED"],
   ["OCI_PRECAPTURE_MEMBER_UNPROVED", "ORACLE_RETRY_MEMBER_UNPROVED"],
   ["B2_SOURCE_IDLE", "ORACLE_RETRY_B2_SOURCE_UNPROVED"],
+  [
+    "Two free backup slots are unavailable at initial creation check",
+    "ORACLE_BACKUP_SLOTS_UNAVAILABLE",
+  ],
   [
     "Backup allowance changed before group creation",
     "ORACLE_BACKUP_SLOTS_UNAVAILABLE",
@@ -353,6 +360,15 @@ const oracleFailures = new Map<string, BackblazeReportReason>([
   [
     "Source, group, eligibility or writer preflight failed",
     "ORACLE_SOURCE_PREFLIGHT_UNPROVED",
+  ],
+  [
+    "Current free backup allowance is not proved",
+    "ORACLE_SOURCE_PREFLIGHT_UNPROVED",
+  ],
+  ["Current backup count is not proved", "ORACLE_SOURCE_PREFLIGHT_UNPROVED"],
+  [
+    "Source must remain RUNNING for an online capture",
+    "ORACLE_RETRY_OCI_SOURCE_UNPROVED",
   ],
   [
     "Source volume group does not bind exactly both source volumes",

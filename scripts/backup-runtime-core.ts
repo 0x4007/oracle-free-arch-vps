@@ -3,10 +3,7 @@ import {
   assertOracleMutationAllowed,
   readGate,
 } from "./backblaze-controller-gate.ts";
-import type {
-  ControllerState,
-  RemoteSeam,
-} from "./backblaze-file-backup.ts";
+import type { ControllerState, RemoteSeam } from "./backblaze-file-backup.ts";
 import type { BackupV2ControllerState } from "./backup-v2-controller.ts";
 import { backupControllerEvidence } from "./backup-controller-evidence.ts";
 import {
@@ -167,7 +164,9 @@ export async function proveBackupRetrySourceIdle(
   let state: BackupV2ControllerState | undefined;
   let mayInitialize = initializeMissingLock;
   try {
-    const saved = await privateIO.read<ControllerState | BackupV2ControllerState>(
+    const saved = await privateIO.read<
+      ControllerState | BackupV2ControllerState
+    >(
       source.CONTROLLER_STATE_PATH,
     );
     if (saved !== undefined) state = v2.normalizeBackupV2ControllerState(saved);
@@ -418,6 +417,7 @@ export async function main(
             volumeGroupBackupId: state.cycle.captureIdentity
               ?.volumeGroupBackupId,
           },
+          retainPreviousPair: config.policy.retainPreviousPair,
           allowFifthSlot: config.policy.allowFifthSlot,
           volumeGroupId: config.policy.volumeGroupId,
         };

@@ -154,6 +154,35 @@ export function ociBackupOperations(
     ...config,
     volumeGroupId: policy.volumeGroupId,
   });
+  const verifyEligibility = async (resumePhase?: ResumableBackupPhase) => {
+    let proof;
+    try {
+      proof = await evidence.verify();
+    } catch (error) {
+      if (
+        error instanceof RetryableObservationError ||
+        error instanceof OciCommandError
+      ) {
+        throw new OnlineBackupRetryableError(
+          "Controller evidence transport failed",
+          resumePhase,
+          "external-read",
+        );
+      }
+      throw error;
+    }
+    if (
+      !Number.isInteger(proof.backupLimit) ||
+      proof.backupLimit < 2 || proof.backupLimit > 5
+    ) throw new Error("Current free backup allowance is not proved");
+    return {
+      accountAndLimitsProved: proof.accountAndLimitsProved &&
+        proof.objectStorageComplete && proof.objectStorageWithinLimit,
+      backupLimit: proof.backupLimit,
+      groupAccountingProved: proof.groupAccountingProved,
+      writersAbsent: true,
+    };
+  };
   const transportRunner: CommandRunner = async (command, args) => {
     try {
       return await runner(command, args);
@@ -331,7 +360,7 @@ export function ociBackupOperations(
   const deleteRetiredBackup = async (
     args: string[],
     inventory: BackupInventory,
-    { successor, authorize }: BackupRetirement,
+    { acceptedCycle, authorize }: BackupRetirement,
   ) => {
     if (policy.retainPreviousPair !== false || !authorize) {
       throw new OnlineBackupBlockedError(
@@ -339,8 +368,8 @@ export function ociBackupOperations(
         "retiring",
       );
     }
-    validateRetirementSuccessor(inventory, successor, policy);
     await authorize();
+    validateRetirementSuccessor(inventory, acceptedCycle, policy, time.now());
     await call(args, "retiring", "recorded-operation");
   };
   return {
@@ -348,26 +377,7 @@ export function ociBackupOperations(
     save,
     snapshot: async () => {
       authorize();
-      let proof;
-      try {
-        proof = await evidence.verify();
-      } catch (error) {
-        if (
-          error instanceof RetryableObservationError ||
-          error instanceof OciCommandError
-        ) {
-          throw new OnlineBackupRetryableError(
-            "Controller evidence transport failed",
-            undefined,
-            "external-read",
-          );
-        }
-        throw error;
-      }
-      if (
-        !Number.isInteger(proof.backupLimit) ||
-        proof.backupLimit < 2 || proof.backupLimit > 5
-      ) throw new Error("Current free backup allowance is not proved");
+      const proof = await verifyEligibility();
       await evidence.assertNoOtherController();
       let inventory;
       try {
@@ -388,13 +398,7 @@ export function ociBackupOperations(
         }
         throw error;
       }
-      return backupSnapshot(inventory, {
-        accountAndLimitsProved: proof.accountAndLimitsProved &&
-          proof.objectStorageComplete && proof.objectStorageWithinLimit,
-        backupLimit: proof.backupLimit,
-        groupAccountingProved: proof.groupAccountingProved,
-        writersAbsent: true,
-      });
+      return backupSnapshot(inventory, proof);
     },
     observeSource: async () => {
       try {
@@ -430,9 +434,21 @@ export function ociBackupOperations(
         throw new Error("Invalid backup suffix");
       }
       const displayName = `arch-online-golden-${suffix}`;
+      const proof = await verifyEligibility("backing-up");
+      // Apply the same limits and account evidence to each fresh inventory.
       const creationInventory = async () => {
         const inventory = await sourceInventory("backing-up");
-        if (inventory.totals.backups + 2 > (policy.allowFifthSlot ? 5 : 4)) {
+        const current = backupSnapshot(inventory, proof);
+        if (!current.freeEligibilityProved) {
+          throw new OnlineBackupBlockedError(
+            "Source, group, eligibility or writer preflight failed",
+            "backing-up",
+          );
+        }
+        if (
+          current.allBackupCount + 2 >
+            Math.min(current.freeBackupLimit, policy.allowFifthSlot ? 5 : 4)
+        ) {
           throw new OnlineBackupBlockedError(
             "Two free backup slots are unavailable at final creation check",
             "backing-up",

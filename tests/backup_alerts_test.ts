@@ -407,6 +407,7 @@ Deno.test("saved final Oracle retry checks are classified by exact code", () => 
 Deno.test("an originating Oracle capacity refusal publishes only its fixed reason", async () => {
   for (
     const failure of [
+      "Two free backup slots are unavailable at initial creation check",
       "Backup allowance changed before group creation",
       "Two free backup slots are unavailable at final creation check",
     ]
@@ -488,10 +489,12 @@ Deno.test("a healthy or deferred scheduled diagnostic supersedes an older failur
     reports[path] = value;
     return Promise.resolve();
   };
-  for (const latest of [
-    { status: "REQUESTED", healthy: false, reason: "B2_BACKUP_PENDING" },
-    { status: "B2_BACKUP_CURRENT", healthy: true },
-  ]) {
+  for (
+    const latest of [
+      { status: "REQUESTED", healthy: false, reason: "B2_BACKUP_PENDING" },
+      { status: "B2_BACKUP_CURRENT", healthy: true },
+    ]
+  ) {
     await saveBackblazeScheduledDiagnostic(failure, currentInvocation, write);
     await saveBackblazeScheduledDiagnostic(latest, currentInvocation, write);
     const observed = await scheduledStopPostObservation(

@@ -2265,7 +2265,15 @@ async function legacySourceIdleOptions(
     ? await (await import("./backblaze-operator-continuation.ts"))
       .readOperatorSourceIdleEvidence(legacy, privateIO, now)
     : undefined;
-  return { legacyJob: legacy?.job, operator, now };
+  return {
+    legacyJob: legacy?.job,
+    operator,
+    now,
+    readLegacyCheckpoint: (jobId) =>
+      privateIO.read(
+        `${PIP_JOB_EVIDENCE_PATH}/${jobId}/settled-controller.json`,
+      ),
+  };
 }
 
 async function backupV2MaintenanceSettled(

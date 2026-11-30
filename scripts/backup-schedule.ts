@@ -158,6 +158,7 @@ export interface BackupWatchdogState {
   sourceAcceptedAtUtc?: string;
   createdAtUtc: string;
   updatedAtUtc: string;
+  attemptStartedAtUtc?: string;
   reopenedAttempt?: { startedAtUtc: string };
   recoveryStatus?: string;
 }
@@ -194,12 +195,16 @@ export function assessBackupWatchdog(
   }
   if (state.phase !== "complete") {
     const createdAge = age(state.createdAtUtc);
-    const startedAge = state.reopenedAttempt === undefined
-      ? createdAge
-      : age(state.reopenedAttempt?.startedAtUtc);
+    const hasAttemptStart = state.attemptStartedAtUtc !== undefined ||
+      state.reopenedAttempt !== undefined;
+    const startedAge = !hasAttemptStart ? createdAge : age(
+      state.attemptStartedAtUtc !== undefined
+        ? state.attemptStartedAtUtc
+        : state.reopenedAttempt?.startedAtUtc,
+    );
     return Number.isFinite(startedAge) && startedAge >= 0 &&
         startedAge <= 4 * 3_600_000 &&
-        (state.reopenedAttempt === undefined ||
+        (!hasAttemptStart ||
           (startedAge <= createdAge && startedAge >= age(state.updatedAtUtc)))
       ? { status: "BACKUP_IN_PROGRESS", healthy: true }
       : { status: "BACKUP_STALLED", healthy: false };

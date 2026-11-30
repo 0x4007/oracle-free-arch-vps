@@ -15,11 +15,13 @@ import {
   buildRequestEnvelope,
   CONTROLLER_STATE_PATH,
   type ControllerState,
-  deriveVerifierGate,
   DEPLOYMENT_PATH,
+  deriveVerifierGate,
   type PiDeps,
+  PIP_JOB_EVIDENCE_PATH,
   SOURCE_LOCK_PATH,
   validateControllerState,
+  validateVerifierStatus,
 } from "../scripts/backblaze-file-backup.ts";
 import {
   buildRecoveryIndex,
@@ -81,9 +83,11 @@ async function rejectsAsync(call: () => Promise<unknown>): Promise<void> {
   }
   assert(failed);
 }
-function fixture() {
+function fixture(jobUuid = uuid) {
+  const jobId = "job-" + jobUuid;
+  const generation = "generation-" + jobUuid;
   const envelope = buildRequestEnvelope({
-    jobUuid: uuid,
+    jobUuid,
     periodKey: "2026-09-27",
     requestedAtUtc: "2026-10-03T04:21:00.000Z",
     recipientSha256: sha,
@@ -610,7 +614,8 @@ const shellAccess = (await Promise.all([
 ])).every((permission) => permission.state === "granted");
 
 Deno.test({
-  name: "operator evidence admits Oracle and Backblaze through exact native source custody",
+  name:
+    "operator evidence admits Oracle and Backblaze through exact native source custody",
   ignore: !shellAccess,
   async fn() {
     const { f, accepted, failed, files, read, now } = recoveryFixture();
@@ -647,7 +652,7 @@ Deno.test({
           .replaceAll(BACKUP_BASE, source)
           .replaceAll("0:700:directory", '"$(id -u):700:directory"')
           .replace("0:600:1", '"$(id -u):600:1"')
-          .replace("/proc/[0-9]*/fd", `/proc/${Deno.pid}/fd`)
+          .replaceAll("/proc/[0-9]+", `/proc/${Deno.pid}`)
           .replaceAll("/sys/fs/cgroup", `${dir}/cgroup`),
       ]);
     const proveRetry = (state = accepted, initializeMissingLock = true) =>
@@ -734,22 +739,29 @@ Deno.test({
       try {
         await runBackupV2RetentionCycle(state, pi, {
           ...caps,
-          create: () => Promise.reject(new Error("stop after source admission")),
+          create: () =>
+            Promise.reject(new Error("stop after source admission")),
         }, "plan");
       } catch (error) {
         assert(error instanceof BackblazeReportError);
         reason = error.reason;
       }
-      assert(reason === (settled
-        ? "B2_RETENTION_SOURCE_PREFLIGHT_FAILED"
-        : "B2_RETENTION_CUSTODY_UNPROVED"));
+      assert(
+        reason === (settled
+          ? "B2_RETENTION_SOURCE_PREFLIGHT_FAILED"
+          : "B2_RETENTION_CUSTODY_UNPROVED"),
+      );
     };
     try {
       await Deno.mkdir(jobDirectory, { recursive: true, mode: 0o700 });
       await Deno.mkdir(slice, { recursive: true });
       await write(`${dir}/cgroup/cgroup.controllers`, "cpu io memory\n");
       await write(`${slice}/cgroup.events`, "populated 0\n");
-      await write(`${dir}/ps`, "#!/bin/sh\nprintf '1 systemd systemd\\n'\n", 0o700);
+      await write(
+        `${dir}/ps`,
+        "#!/bin/sh\nprintf '1 systemd systemd\\n'\n",
+        0o700,
+      );
       await write(
         `${dir}/systemctl`,
         `#!/bin/sh
@@ -777,19 +789,24 @@ fi
       await write(propsPath, props.replace("[not set]", "0"));
       await caps.admit(accepted);
       assert((await Deno.stat(lock)).ino === inode);
-      for (const changed of [
-        props.replace(invocationId, oldInvocation),
-        props.replace("MainPID=0", "MainPID=10"),
-        props.replace("ControlGroup=", "ControlGroup=/wrong"),
-        props.replace("TasksCurrent=[not set]", "TasksCurrent=1"),
-      ]) {
+      for (
+        const changed of [
+          props.replace(invocationId, oldInvocation),
+          props.replace("MainPID=0", "MainPID=10"),
+          props.replace("ControlGroup=", "ControlGroup=/wrong"),
+          props.replace("TasksCurrent=[not set]", "TasksCurrent=1"),
+        ]
+      ) {
         await write(propsPath, changed);
         await rejectsAsync(() => caps.admit(accepted));
         await rejectsAsync(proveRetry);
         await checkFreshRetention(false);
       }
       await write(propsPath, props);
-      await write(`${dir}/units`, "arch-vps-b2-unknown.service loaded active exited\n");
+      await write(
+        `${dir}/units`,
+        "arch-vps-b2-unknown.service loaded active exited\n",
+      );
       await rejectsAsync(() => caps.admit(accepted));
       await rejectsAsync(proveRetry);
       await checkFreshRetention(false);
@@ -827,12 +844,259 @@ fi
       files.set("operator-status.json", failed);
       await writeArtifact("operator-status.json", failed);
       await write(`${dir}/units`, unit + " loaded failed failed\n");
-      await write(propsPath, props.replace("ActiveState=active", "ActiveState=failed")
-        .replace("SubState=exited", "SubState=failed")
-        .replace("Result=success", "Result=exit-code"));
+      await write(
+        propsPath,
+        props.replace("ActiveState=active", "ActiveState=failed")
+          .replace("SubState=exited", "SubState=failed")
+          .replace("Result=success", "Result=exit-code"),
+      );
       await proveRetry(f.state);
       await caps.admit(f.state);
       assert(f.state.catalog.length === 0 && accepted.catalog.length === 1);
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  },
+});
+
+function completedLegacyFixture(jobUuid: string) {
+  const f = fixture(jobUuid);
+  const { envelope } = f.intent;
+  const { request, requestSha256 } = envelope;
+  const acceptedAtUtc = "2026-10-03T10:01:00.000Z";
+  const catalog = [{ ...f.result, acceptedAtUtc }];
+  const receipt = validateControllerState({ schemaVersion: 1, catalog })
+    .catalog[0].receipt;
+  const result = {
+    envelope,
+    capture: f.capture,
+    upload: f.upload,
+    publishedIndex: f.publishedIndex,
+  };
+  const resultSha256 = operatorHash(bytes(result));
+  const { errorCode: _errorCode, ...predecessor } = f.intent.predecessorStatus;
+  const workerFinished = f.upload.finishedAtUtc;
+  const workerStatus = validateStatus({
+    ...predecessor,
+    invocationId: operatorHash(bytes(["worker", jobUuid])).slice(0, 32),
+    state: "PENDING_VERIFIER",
+    resultSha256,
+    updatedAtUtc: workerFinished,
+    heartbeatAtUtc: workerFinished,
+    finishedAtUtc: workerFinished,
+  });
+  const verifierStatus = validateVerifierStatus({
+    schemaVersion: 1,
+    jobId: request.jobId,
+    periodKey: request.periodKey,
+    generation: request.generation,
+    requestSha256,
+    requestedAtUtc: request.requestedAtUtc,
+    deadlineAtUtc: request.deadlineAtUtc,
+    invocationId: operatorHash(bytes(["verify", jobUuid])).slice(0, 32),
+    state: "ACCEPTED",
+    startedAtUtc: workerFinished,
+    updatedAtUtc: receipt.verifiedAtUtc,
+    heartbeatAtUtc: receipt.verifiedAtUtc,
+    finishedAtUtc: receipt.verifiedAtUtc,
+    receiptSha256: operatorHash(bytes(receipt)),
+  });
+  const checkpoint = validateControllerState({
+    schemaVersion: 1,
+    catalog,
+    job: {
+      envelope,
+      phase: "COMPLETE",
+      updatedAtUtc: acceptedAtUtc,
+      heartbeatAtUtc: acceptedAtUtc,
+      workerInvocationId: workerStatus.invocationId,
+      verifierInvocationId: verifierStatus.invocationId,
+      workerStatus,
+      verifierStatus,
+      resultSha256,
+      cleanup: { status: "DONE", atUtc: acceptedAtUtc },
+    },
+  });
+  return { checkpoint, envelope, receipt, result, verifierStatus };
+}
+
+Deno.test({
+  name:
+    "older loaded legacy units require their own retained accepted checkpoints and exact source proof",
+  ignore: !shellAccess,
+  async fn() {
+    const dir = await Deno.makeTempDir({ prefix: "legacy-source-idle-" });
+    const source = dir + "/source", lock = source + "/source.lock";
+    const slice = dir + "/cgroup/weekly.slice/weekly-backup.slice";
+    const history = Array.from(
+      { length: 9 },
+      (_, index) =>
+        completedLegacyFixture(
+          "58885a03-6dec-4c4d-b097-" +
+            index.toString(16).padStart(12, "0"),
+        ),
+    );
+    const current = normalizeBackupV2ControllerState(
+      completedLegacyFixture(uuid).checkpoint,
+    );
+    const before = JSON.stringify(current);
+    const records = new Map<string, unknown>([[
+      CONTROLLER_STATE_PATH,
+      current,
+    ]]);
+    const write = (path: string, value: string, mode = 0o600) =>
+      Deno.writeTextFile(path, value, { mode });
+    const root = (script: string) =>
+      defaultRunner("/bin/bash", [
+        "-c",
+        `export PATH='${dir}:/usr/bin:/bin';\n` + script
+          .replaceAll(SOURCE_LOCK_PATH, lock)
+          .replaceAll(BACKUP_BASE, source)
+          .replaceAll("0:700:directory", '"$(id -u):700:directory"')
+          .replaceAll("0:600:1", '"$(id -u):600:1"')
+          .replaceAll("/proc/[0-9]+", `/proc/${Deno.pid}`)
+          .replaceAll("/sys/fs/cgroup", dir + "/cgroup"),
+      ]);
+    let sourceProofs = 0;
+    const prove = () =>
+      proveBackupRetrySourceIdle({ initializeMissingLock: false }, {
+        read: <T>(path: string) =>
+          records.has(path)
+            ? Promise.resolve(records.get(path) as T)
+            : Promise.reject(new Deno.errors.NotFound(path)),
+        readGate: () => Promise.reject(new Error("Unexpected gate read")),
+        remote: {
+          root: (script) => {
+            sourceProofs++;
+            return root(script);
+          },
+        },
+      });
+    try {
+      await Deno.mkdir(slice, { recursive: true });
+      await write(dir + "/cgroup/cgroup.controllers", "cpu io memory\n");
+      await write(slice + "/cgroup.events", "populated 0\n");
+      await write(
+        dir + "/ps",
+        "#!/bin/sh\nprintf '1 systemd systemd\\n'\n",
+        0o700,
+      );
+      await write(
+        dir + "/systemctl",
+        `#!/bin/bash
+if [[ "$1" = show ]]; then
+  for unit; do :; done
+  cat '${dir}/'"$unit".properties
+elif [[ "$1" = list-units && "$2" = --all ]]; then cat '${dir}/units'
+fi
+`,
+        0o700,
+      );
+      const loaded: string[] = [];
+      const propPaths: string[] = [];
+      const evidencePaths: string[] = [];
+      for (
+        const { checkpoint, envelope, receipt, result, verifierStatus }
+          of history
+      ) {
+        const { request, requestSha256 } = envelope;
+        const jobDir = source + "/jobs/" + request.jobId;
+        await Deno.mkdir(jobDir, { recursive: true, mode: 0o700 });
+        await write(jobDir + "/request.json", canonicalRequestString(request));
+        await Deno.writeFile(jobDir + "/result.json", bytes(result), {
+          mode: 0o600,
+        });
+        await Deno.writeFile(jobDir + "/status.json", bytes(verifierStatus), {
+          mode: 0o600,
+        });
+        await Deno.writeFile(jobDir + "/receipt.json", bytes(receipt), {
+          mode: 0o600,
+        });
+        const path =
+          `${PIP_JOB_EVIDENCE_PATH}/${request.jobId}/settled-controller.json`;
+        records.set(path, checkpoint);
+        evidencePaths.push(path);
+        for (
+          const [unit, invocation] of [
+            [
+              deriveWorkerGate(request, requestSha256).unitName,
+              checkpoint.job!.workerInvocationId,
+            ],
+            [
+              deriveVerifierGate(request, requestSha256).unitName,
+              checkpoint.job!.verifierInvocationId,
+            ],
+          ]
+        ) {
+          const path = `${dir}/${unit}.properties`;
+          loaded.push(`${unit} loaded active exited`);
+          propPaths.push(path);
+          await write(
+            path,
+            [
+              `Id=${unit}`,
+              "LoadState=loaded",
+              `InvocationID=${invocation}`,
+              "ActiveState=active",
+              "SubState=exited",
+              "RemainAfterExit=yes",
+              "Result=success",
+              "MainPID=0",
+              "ControlPID=0",
+              "ControlGroup=",
+              "TasksCurrent=[not set]",
+            ].join("\n"),
+          );
+        }
+      }
+      await write(dir + "/units", loaded.join("\n"));
+      await rejectsAsync(prove);
+      await rejectsAsync(() => Deno.stat(lock));
+      await write(lock, "");
+      const inode = (await Deno.stat(lock)).ino;
+      sourceProofs = 0;
+      await prove();
+      assert(sourceProofs === 2);
+      await write(dir + "/units", "");
+      sourceProofs = 0;
+      await prove();
+      assert(sourceProofs === 1);
+      await write(dir + "/units", loaded.join("\n"));
+
+      const prior = history[1].checkpoint;
+      records.delete(evidencePaths[1]);
+      await rejectsAsync(prove);
+      records.set(evidencePaths[1], history[0].checkpoint);
+      await rejectsAsync(prove);
+      const forged = structuredClone(prior);
+      forged.catalog[0].receipt.metadataSha256 = "e".repeat(64);
+      records.set(evidencePaths[1], forged);
+      await rejectsAsync(prove);
+      records.set(evidencePaths[1], prior);
+
+      const props = await Deno.readTextFile(propPaths[2]);
+      for (
+        const changed of [
+          props.replace(prior.job!.workerInvocationId!, "e".repeat(32)),
+          props.replace("MainPID=0", "MainPID=12"),
+          props.replace("SubState=exited", "SubState=running"),
+        ]
+      ) {
+        await write(propPaths[2], changed);
+        await rejectsAsync(prove);
+      }
+      await write(propPaths[2], props);
+      const receiptPath = source + "/jobs/" +
+        history[1].envelope.request.jobId +
+        "/receipt.json";
+      await Deno.remove(receiptPath);
+      await rejectsAsync(prove);
+      await Deno.writeFile(receiptPath, bytes(history[1].receipt), {
+        mode: 0o600,
+      });
+      await prove();
+      assert((await Deno.stat(lock)).ino === inode);
+      assert(JSON.stringify(current) === before);
     } finally {
       await Deno.remove(dir, { recursive: true });
     }

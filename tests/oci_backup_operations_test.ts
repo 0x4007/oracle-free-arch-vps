@@ -18,7 +18,11 @@ import type {
   JsonRecord,
 } from "../scripts/oci.ts";
 import type { BackupGuestControl } from "../scripts/oci-backup-operations.ts";
-import type { BackupPair, BackupPolicy } from "../scripts/weekly-backup.ts";
+import type {
+  BackupPair,
+  BackupPolicy,
+  BackupRetirement,
+} from "../scripts/weekly-backup.ts";
 import { oracleFailureReportReason } from "../scripts/backup-v2-report-reasons.ts";
 
 function assert(value: unknown, message = "Assertion failed"): asserts value {
@@ -36,15 +40,35 @@ const suffix = "20260906T080000Z";
 const sourceBootId = "boot-1";
 const sourceRootId = "root-1";
 const sourceGroupBackupId = "group-1";
-const successor: BackupPair = {
+const successor = {
   suffix,
   bootId: "new-boot",
   rootId: "new-root",
   volumeGroupBackupId: "new-group",
+} satisfies BackupPair;
+const acceptedCycle: BackupRetirement["acceptedCycle"] = {
+  ...successor,
+  sourceAcceptedAtUtc: "2026-09-06T08:00:00.000Z",
+  captureIdentity: {
+    kind: "oci-volume-group",
+    consistency: "crash-consistent",
+    volumeGroupId: "volume-group",
+    volumeGroupBackupId: successor.volumeGroupBackupId,
+    bootBackupId: successor.bootId,
+    rootBackupId: successor.rootId,
+    captureTimeUtc: "2026-09-06T08:00:00.000Z",
+  },
 };
 const createIntent = {
   authorize: () => Promise.resolve(),
   withdrawUnsent: () => {},
+};
+const continuation = {
+  bootId: "11111111-1111-1111-1111-111111111111",
+  serviceInvocations: Object.fromEntries(BACKUP_SOURCE_SERVICES.map(
+    ({ scope, unit }) => [`${scope}:${unit}`, "a".repeat(32)],
+  )),
+  observedAtUtc: "2026-09-06T08:00:00.000Z",
 };
 
 function instance(): JsonRecord {
@@ -119,6 +143,7 @@ interface MockState {
   successor?: JsonRecord;
   groupGetStates?: string[];
   groupGetIndex: number;
+  extraLiveVolume?: JsonRecord;
   deleted: boolean;
 }
 
@@ -263,7 +288,11 @@ function runnerFor(state: MockState) {
     if (
       args.includes("bv") && args.includes("volume") &&
       args.includes("list")
-    ) return json([volume(source.rootVolumeId, 150)]);
+    ) {
+      const volumes = [volume(source.rootVolumeId, 150)];
+      if (state.extraLiveVolume) volumes.push(state.extraLiveVolume);
+      return json(volumes);
+    }
     if (
       args.includes("bv") && args.includes("boot-volume-backup") &&
       args.includes("list")
@@ -292,8 +321,8 @@ function runnerFor(state: MockState) {
     ) {
       const id = "created-group";
       state.group = groupBackup(id, "created-boot", "created-root");
-      state.bootBackups = [member("boot", "created-boot", id)];
-      state.rootBackups = [member("root", "created-root", id)];
+      state.bootBackups.push(member("boot", "created-boot", id));
+      state.rootBackups.push(member("root", "created-root", id));
       state.groupGetStates = ["CREATING", "AVAILABLE"];
       state.groupGetIndex = 0;
       return json({ id });
@@ -342,12 +371,7 @@ function operations(
 ) {
   const guest: BackupGuestControl = {
     acceptSource: () => Promise.resolve(),
-    observeSource: () =>
-      Promise.resolve({
-        bootId: "boot-identity",
-        serviceInvocations: { "system:caddy.service": "invocation" },
-        observedAtUtc: "2026-09-06T08:00:00.000Z",
-      }),
+    observeSource: () => Promise.resolve(continuation),
   };
   const evidence = {
     assertNoOtherController: () => Promise.resolve(),
@@ -445,6 +469,22 @@ Deno.test("final capture authorization can refuse after OCI reads without dispat
   );
 });
 
+Deno.test("a first online cycle with the OCI adapter accepts and retains the predecessor", async () => {
+  const selected = { ...policy(), retainPreviousPair: true };
+  const state = createState();
+  state.bootBackups = [member("boot", selected.acceptedPair.bootId, null)];
+  state.rootBackups = [member("root", selected.acceptedPair.rootId, null)];
+  const ops = operations(state, selected);
+  const journal = newBackupJournal(selected, ops.now());
+  await runBackupCycle(selected, journal, ops);
+  assert(journal.phase === "complete");
+  assert(journal.captureIdentity?.volumeGroupBackupId === "created-group");
+  assert(state.calls.filter((args) => args.includes("create")).length === 1);
+  assert(!state.calls.some((args) => args.includes("delete")));
+  assert(state.bootBackups[0].id === selected.acceptedPair.bootId);
+  assert(state.rootBackups[0].id === selected.acceptedPair.rootId);
+});
+
 Deno.test("create transport loss is typed as recorded-operation retry", async () => {
   const state = createState();
   const base = runnerFor(state);
@@ -491,14 +531,17 @@ Deno.test("source volume-group drift refuses creation before the provider mutati
 });
 
 Deno.test("recorded group identity drift refuses cascading deletion", async () => {
-  const state = createState({ grouped: true, groupVolumeId: "different-group" });
+  const state = createState({
+    grouped: true,
+    groupVolumeId: "different-group",
+  });
   const ops = operations(state, retirementPolicy(true));
   await rejects(
     () =>
       ops.deleteBackupGroup(sourceGroupBackupId, {
         bootId: sourceBootId,
         rootId: sourceRootId,
-      }, { successor }),
+      }, { acceptedCycle }),
     "Recorded group drift must fail closed",
   );
   assert(
@@ -532,7 +575,7 @@ Deno.test("grouped retention deletes one wrapper and proves member cascade", asy
   await ops.deleteBackupGroup(sourceGroupBackupId, {
     bootId: sourceBootId,
     rootId: sourceRootId,
-  }, { successor, authorize: () => Promise.resolve() });
+  }, { acceptedCycle, authorize: () => Promise.resolve() });
   assert(state.deleted, "Group termination was not observed");
   assert(state.bootBackups.map((item) => item.id).join() === successor.bootId);
   assert(state.rootBackups.map((item) => item.id).join() === successor.rootId);
@@ -569,7 +612,7 @@ Deno.test("group deletion resumes with a missing member and never repeats DELETE
   await operations(state, selected).deleteBackupGroup(sourceGroupBackupId, {
     bootId: sourceBootId,
     rootId: sourceRootId,
-  }, { successor });
+  }, { acceptedCycle });
   assert(!state.calls.some((args) => args.includes("delete")));
   assert(state.deleted);
 });
@@ -627,22 +670,90 @@ function retirementPolicy(grouped: boolean): BackupPolicy {
 }
 
 function addSuccessor(state: MockState): void {
-  const id = successor.volumeGroupBackupId!;
+  const id = successor.volumeGroupBackupId;
   state.successor = groupBackup(id, successor.bootId, successor.rootId);
   state.bootBackups.push(member("boot", successor.bootId, id));
   state.rootBackups.push(member("root", successor.rootId, id));
 }
+
+Deno.test("alternate Oracle DELETE callers must supply the exact saved acceptance", async () => {
+  for (const grouped of [false, true]) {
+    for (
+      const evidence of [
+        "missing",
+        "group",
+        "source-group",
+        "boot",
+        "root",
+        "capture-time",
+        "acceptance-time",
+      ]
+    ) {
+      const pending = retirementPolicy(grouped);
+      const state = createState({ grouped });
+      if (!grouped) {
+        state.bootBackups = [member("boot", pending.acceptedPair.bootId, null)];
+        state.rootBackups = [member("root", pending.acceptedPair.rootId, null)];
+      }
+      addSuccessor(state);
+      const saved = structuredClone(acceptedCycle);
+      if (evidence === "missing") saved.captureIdentity = undefined;
+      if (evidence === "group") {
+        saved.captureIdentity!.volumeGroupBackupId = "other-backup";
+      }
+      if (evidence === "source-group") {
+        saved.captureIdentity!.volumeGroupId = "other-group";
+      }
+      if (evidence === "boot") {
+        saved.captureIdentity!.bootBackupId = "other-boot";
+      }
+      if (evidence === "root") {
+        saved.captureIdentity!.rootBackupId = "other-root";
+      }
+      if (evidence === "capture-time") {
+        saved.captureIdentity!.captureTimeUtc = "2026-09-06T07:59:59.000Z";
+      }
+      if (evidence === "acceptance-time") {
+        saved.sourceAcceptedAtUtc = "2026-09-06T07:59:59.000Z";
+      }
+      const ops = operations(state, pending);
+      const retirement = {
+        acceptedCycle: saved,
+        authorize: () => Promise.resolve(),
+      };
+      await rejects(
+        () =>
+          grouped
+            ? ops.deleteBackupGroup(
+              sourceGroupBackupId,
+              pending.acceptedPair,
+              retirement,
+            )
+            : ops.deleteBackup("boot", pending.acceptedPair.bootId, retirement),
+        evidence,
+      );
+      assert(!state.calls.some((args) => args.includes("delete")), evidence);
+    }
+  }
+});
 
 Deno.test("actual Oracle DELETE revalidates the accepted successor and current standing authority", async () => {
   const cases = [
     ["grouped rotation", true, "none", 1],
     ["vanished successor", true, "successor-missing", 0],
     ["invalid successor member", true, "successor-wrong", 0],
+    ["successor time changed at DELETE", true, "successor-time", 0],
+    ["saved acceptance refers to another member", true, "saved-identity", 0],
     ["retention enabled before group DELETE", true, "retain", 0],
     ["standing approval revoked before group DELETE", true, "approval", 0],
     ["standalone rotation", false, "none", 2],
     ["retention enabled between standalone DELETEs", false, "retain", 1],
-    ["vanished successor between standalone DELETEs", false, "successor-missing", 1],
+    [
+      "vanished successor between standalone DELETEs",
+      false,
+      "successor-missing",
+      1,
+    ],
   ] as const;
   const configPath = ".private/backup-controller.json";
   const runtimePath = ".private/backup-runtime.json";
@@ -667,7 +778,11 @@ Deno.test("actual Oracle DELETE revalidates the accepted successor and current s
       policy: {
         ...structuredClone(pending),
         // The configuration still names the seed, not the rotated pair.
-        acceptedPair: { suffix: "20260901T080000Z", bootId: "seed-b", rootId: "seed-r" },
+        acceptedPair: {
+          suffix: "20260901T080000Z",
+          bootId: "seed-b",
+          rootId: "seed-r",
+        },
       },
     };
     const records = new Map<string, unknown>([
@@ -676,11 +791,11 @@ Deno.test("actual Oracle DELETE revalidates the accepted successor and current s
         policy: pending,
         cycle: {
           ...newBackupJournal(pending, now()),
+          ...acceptedCycle,
           phase: "retiring",
-          bootId: successor.bootId,
-          rootId: successor.rootId,
-          volumeGroupBackupId: successor.volumeGroupBackupId,
-          sourceAcceptedAtUtc: now().toISOString(),
+          captureIdentity: drift === "saved-identity"
+            ? { ...acceptedCycle.captureIdentity, rootBackupId: "other-root" }
+            : acceptedCycle.captureIdentity,
         },
       }],
     ]);
@@ -695,6 +810,9 @@ Deno.test("actual Oracle DELETE revalidates the accepted successor and current s
       if (inventory === finalInventory) {
         if (args.includes("volume-group-backup") && args.includes("list")) {
           if (drift === "successor-missing") state.successor = undefined;
+          if (drift === "successor-time") {
+            state.successor!["time-created"] = "2026-09-06T07:59:59.000Z";
+          }
         }
         if (args.includes("backup") && args.includes("list")) {
           if (drift === "successor-wrong") {
@@ -705,7 +823,8 @@ Deno.test("actual Oracle DELETE revalidates the accepted successor and current s
         if (args.includes("volume-attachment")) {
           if (drift === "retain") controller.policy.retainPreviousPair = true;
           if (drift === "approval") {
-            controller.policy.standingApproval.approvedAtUtc = "2026-09-06T09:00:00Z";
+            controller.policy.standingApproval.approvedAtUtc =
+              "2026-09-06T09:00:00Z";
           }
         }
       }
@@ -738,7 +857,10 @@ Deno.test("actual Oracle DELETE revalidates the accepted successor and current s
     const saved = records.get(runtimePath) as RuntimeState;
     const deletes = state.calls.filter((args) => args.includes("delete"));
     assert(deletes.length === expectedDeletes, name);
-    assert(inventory >= finalInventory, name);
+    assert(
+      inventory >= (drift === "saved-identity" ? 1 : finalInventory),
+      name,
+    );
     if (drift === "none") {
       assert(!failure && saved.cycle.phase === "complete", name);
       assert(configReads === 1 + expectedDeletes, name);
@@ -749,9 +871,12 @@ Deno.test("actual Oracle DELETE revalidates the accepted successor and current s
         : "ORACLE_RETIREMENT_SUCCESSOR_UNPROVED";
       assert(saved.cycle.failure === reason, name);
       assert(oracleFailureReportReason(saved.cycle.failure) === reason, name);
-      assert(state.rootBackups.some((item) =>
-        item.id === pending.acceptedPair.rootId
-      ), name);
+      assert(
+        state.rootBackups.some((item) =>
+          item.id === pending.acceptedPair.rootId
+        ),
+        name,
+      );
       if (expectedDeletes === 1) {
         assert(deletes[0].includes(pending.acceptedPair.bootId), name);
       }
@@ -760,7 +885,20 @@ Deno.test("actual Oracle DELETE revalidates the accepted successor and current s
 });
 
 Deno.test("final OCI creation inventory follows retry custody and the six guest service reads", async () => {
-  for (const drift of ["slots", "group"] as const) {
+  for (
+    const [drift, expected] of [
+      [
+        "slots",
+        "Two free backup slots are unavailable at final creation check",
+      ],
+      [
+        "group",
+        "Source volume group does not bind exactly both source volumes",
+      ],
+      ["extra-volume", "Source, group, eligibility or writer preflight failed"],
+      ["predecessor", "OCI_PRECAPTURE_PAIR_UNPROVED"],
+    ] as const
+  ) {
     const state = createState();
     state.bootBackups = [member("boot", "old-boot", null)];
     state.rootBackups = [member("root", "old-root", null)];
@@ -785,6 +923,12 @@ Deno.test("final OCI creation inventory follows retry custody and the six guest 
         guestProbes.push(probe);
         if (drift === "group" && guestProbes.length === 7) {
           state.sourceVolumeIds[1] = "changed-root";
+        }
+        if (drift === "extra-volume" && guestProbes.length === 7) {
+          state.extraLiveVolume = volume("other-volume", 50);
+        }
+        if (drift === "predecessor" && guestProbes.length === 7) {
+          state.rootBackups[0]["lifecycle-state"] = "TERMINATING";
         }
         const stdout = probe.includes("boot_id")
           ? "11111111-1111-1111-1111-111111111111"
@@ -813,13 +957,7 @@ Deno.test("final OCI creation inventory follows retry custody and the six guest 
       caught = error;
     }
     assert(caught instanceof Error, drift);
-    assert(
-      caught.message ===
-        (drift === "slots"
-          ? "Two free backup slots are unavailable at final creation check"
-          : "Source volume group does not bind exactly both source volumes"),
-      caught.message,
-    );
+    assert(caught.message === expected, caught.message);
     assert(
       trace.join(",") === [
         "OCI inventory",
@@ -850,7 +988,15 @@ Deno.test("final OCI creation inventory follows retry custody and the six guest 
 
 Deno.test("the OCI adapter refreshes final inventory after intent and preserves sent intents", async () => {
   for (
-    const drift of ["slots", "group", "candidate", "read-failure", "send-loss"] as const
+    const drift of [
+      "slots",
+      "group",
+      "candidate",
+      "extra-volume",
+      "predecessor",
+      "read-failure",
+      "send-loss",
+    ] as const
   ) {
     const state = createState();
     const selected = policy();
@@ -880,14 +1026,6 @@ Deno.test("the OCI adapter refreshes final inventory after intent and preserves 
       ...await snapshot(),
       freeBackupLimit: 4,
     });
-    ops.observeSource = () =>
-      Promise.resolve({
-        bootId: "11111111-1111-1111-1111-111111111111",
-        serviceInvocations: Object.fromEntries(BACKUP_SOURCE_SERVICES.map(
-          ({ scope, unit }) => [`${scope}:${unit}`, "a".repeat(32)],
-        )),
-        observedAtUtc: ops.now().toISOString(),
-      });
     ops.save = (saved) => {
       if (!intentSaved && saved.volumeGroupBackupIntent) {
         intentSaved = true;
@@ -896,6 +1034,12 @@ Deno.test("the OCI adapter refreshes final inventory after intent and preserves 
         }
         if (drift === "group") state.sourceVolumeIds[1] = "other-root";
         if (drift === "candidate") state.successor = groupBackup("candidate");
+        if (drift === "extra-volume") {
+          state.extraLiveVolume = volume("other-volume", 50);
+        }
+        if (drift === "predecessor") {
+          state.rootBackups[0]["lifecycle-state"] = "TERMINATING";
+        }
       }
       return Promise.resolve();
     };
@@ -907,6 +1051,15 @@ Deno.test("the OCI adapter refreshes final inventory after intent and preserves 
     assert(intentSaved && readAfterIntent, drift);
     assert(sends === (drift === "send-loss" ? 1 : 0), drift);
     assert(journal.volumeGroupBackupIntent === (drift === "send-loss"), drift);
+    if (drift === "extra-volume") {
+      assert(
+        journal.failure ===
+          "Source, group, eligibility or writer preflight failed",
+      );
+    }
+    if (drift === "predecessor") {
+      assert(journal.failure === "OCI_PRECAPTURE_PAIR_UNPROVED");
+    }
     assert(
       journal.retry?.disposition ===
         (drift === "read-failure" || drift === "send-loss"

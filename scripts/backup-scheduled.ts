@@ -21,6 +21,7 @@ import {
   failedBackupSourceService,
   ONLINE_RETRY_POLICY,
   type OnlineBackupRetry,
+  type OnlineCaptureIdentity,
 } from "./online-backup-contract.ts";
 import {
   type BackupInventory,
@@ -35,9 +36,11 @@ import {
 import {
   type BackupJournal,
   type BackupPair,
+  type BackupPolicy,
   equalBackupPair,
   equalBackupSource,
   equalStandingBackupApproval,
+  hasAcceptedBackupCapture,
   hasNoBackupCaptureEffects,
   hasNoBackupEffects,
   validateBackupPairForPolicy,
@@ -125,7 +128,9 @@ export interface ScheduledCycleState {
   createdAtUtc?: string;
   updatedAtUtc?: string;
   sourceAcceptedAtUtc?: string;
-  captureIdentity?: { captureTimeUtc?: string };
+  bootId?: string;
+  rootId?: string;
+  captureIdentity?: Partial<OnlineCaptureIdentity>;
   /** Durable group create intent and returned ID from the runtime journal. */
   volumeGroupBackupIntent?: boolean;
   volumeGroupBackupId?: string;
@@ -134,6 +139,7 @@ export interface ScheduledCycleState {
 
 export interface ScheduledRuntimeState {
   cycle?: ScheduledCycleState;
+  policy?: Pick<BackupPolicy, "volumeGroupId">;
   lastSuccessfulCaptureAtUtc?: string;
 }
 
@@ -531,11 +537,8 @@ export function planScheduledClaim(
     const phase = cycle?.phase === "failed"
       ? cycle.retry?.resumePhase
       : cycle?.phase;
-    const acceptedAt = parseTimestamp(cycle?.sourceAcceptedAtUtc);
     const accepted = (phase === "source-accepted" || phase === "retiring") &&
-      typeof cycle?.volumeGroupBackupId === "string" &&
-      cycle.volumeGroupBackupId !== "" && acceptedAt !== undefined &&
-      acceptedAt <= now.getTime();
+      hasAcceptedBackupCapture(cycle, state?.policy?.volumeGroupId, now);
     // The one-time window gates new creation. A capture with a saved source
     // acceptance can finish reconciliation under current standing authority.
     if (!accepted && currentWindow(schedule, now) !== existing.windowId) {
@@ -1251,6 +1254,7 @@ async function reopenSettledServiceFailure(
       ...cycle,
       phase: "planned",
       updatedAtUtc: reopenedAtUtc,
+      attemptStartedAtUtc: reopenedAtUtc,
       scheduledClaim: captureClaimBinding(claim),
       reopenedAttempt: {
         startedAtUtc: reopenedAtUtc,

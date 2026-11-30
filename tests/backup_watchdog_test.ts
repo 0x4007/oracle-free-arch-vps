@@ -94,6 +94,7 @@ Deno.test("Oracle retry watchdog exposes its durable cause through fixed text", 
   ) throw new Error("Expected the allowlisted source service reason");
   for (
     const failure of [
+      "Two free backup slots are unavailable at initial creation check",
       "Backup allowance changed before group creation",
       "Two free backup slots are unavailable at final creation check",
     ]
