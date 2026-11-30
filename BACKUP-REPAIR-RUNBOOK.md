@@ -284,6 +284,101 @@ Use this sequence for `job-61d5c174-45ff-4d7d-baec-57d06da81e89`. The worker and
 
 The November 17 watchdog mapped a completed retention transaction with an October 25 recovery point outside the current period to `B2_RETENTION_BLOCKED`. A current accepted recovery point addresses that observation.
 
+## Recover the November 30 failed Backblaze worker
+
+Use this procedure for `job-410e8074-6064-44d7-8d5c-73351a012076`, its worker gate `06b0749c-c1ec-4e3e-9413-1bb166090d48` and VPS invocation `0ead44f72aea4cbba6bf405597265805`. The job ran from `892a524d1c2a1a40cba7973579b967e8a734fc7a`. Its last source status recorded failure at 19:03:51.529 UTC. The Pi first reported `SOURCE_STATUS_CANCELLATION_BLOCKED` at 19:04:19.178 UTC. Systemd reached the last renewable lease at 19:04:21 UTC and recorded `Result=timeout`. The old controller's next invocation saved an exact cancellation stop proof and reported `FAILED` at 19:20:09.663 UTC. That cleared the Pi gate but left the same failed unit loaded. The root upload reached ciphertext EOF and all 264 chunks passed readback. GNU tar had reported two SQLite sidecars removed during the live walk. The old classifier refused that warning at role finalization, before it could publish a seven-role result. On the old release the Pi still reported `FAILED` on the 19:35 recheck. [Size and exclusion measurements](#november-30-capture-size-and-exclusion-candidates)
+
+1. **Verify the archive and check the failed binding.** Apply [standard step 1](#standard-deployment-and-rollback) on both hosts with the handback's candidate revision and SHA-256. Preserve the original source release. Use the following Pi supervisor commands from the live controller directory. The check reads Pi controller and gate metadata and compares the exact loaded failed manager invocation and artifact hashes on the VPS. It takes neither lock and writes no backup or controller state. The checks produce only a fixed result. SSH access logging can still occur.
+
+   ~~~bash
+   set -euo pipefail
+   controller=/home/pi/ops/weekly-backup-controller
+   test "$(id -un)" = pi
+   cd "$controller"
+   old_revision=892a524d1c2a1a40cba7973579b967e8a734fc7a
+   job_id=job-410e8074-6064-44d7-8d5c-73351a012076
+   gate_id=06b0749c-c1ec-4e3e-9413-1bb166090d48
+   invocation_id=0ead44f72aea4cbba6bf405597265805
+   request_sha256=491eebc7e22ca86f8d84f495114b1a91ac16e686e32479a174586f6791e35adb
+   binding=("$job_id" "$gate_id" "$request_sha256" worker "$old_revision" "$invocation_id")
+   jq -se --arg revision "$old_revision" 'length == 3 and all(.[]; .sourceRevision == $revision)' \
+     release.json .private/backblaze-deployment.json .private/reports/pi-session-deployment.json
+   DENO_DIR=/proc/self /usr/local/bin/safepi deno run --no-prompt --cached-only --no-config --no-lock --no-code-cache \
+     --allow-read=.,"$stage/tree" --allow-run=ssh \
+     "$stage/tree/config/backup-repair/reconcile-failed.ts" check "${binding[@]}"
+   ~~~
+
+   Require `B2_FAILURE_BINDING_PROVED`. With the unit still loaded, the preview verifies the failed manager and artifacts against the original gate or the exact retained cancellation receipt. Full settlement then runs in step 2. After the unit has been retired, the same preview also requires the strengthened exact receipt and a fresh pinned read-only census of unit absence, source processes, namespaces and lock custody. It reads kernel lock state without taking a flock. If an invocation is actively changing the observation, pause dispatch as in step 2 and repeat the check once settled. If the job, pin, invocation, terminal state or artifact bytes differ, retain the evidence and stop.
+
+2. **Pause dispatch and settle the old source before changing releases.** Apply [standard step 2](#standard-deployment-and-rollback). Record the three timer states and wait for all three services and queued jobs to settle. The existing Pi and VPS lock inodes must still be present. Run the staged command as `pi`. It rechecks the binding under the real controller lock and uses the original pinned VPS kernel observer. It records the exact terminal proof before release. If the old controller already saved `FAILED`, it validates and preserves that cancellation proof before adding terminal evidence. The source gate and recorded status keep their original identities and phases. The staged command does not start a capture.
+
+   ~~~bash
+   set -euo pipefail
+   cd "$controller"
+   [[ -f .private/backup-controller.lock && ! -L .private/backup-controller.lock ]]
+   before_catalog=$(jq -cS '.catalog' .private/file-backup/controller.json | sha256sum)
+   /usr/local/bin/safepi deno run --no-prompt --cached-only --no-config --no-lock --no-code-cache \
+     --allow-read=.,"$stage/tree" --allow-write=.private --allow-run=ssh,/usr/bin/id,/usr/bin/env \
+     "$stage/tree/config/backup-repair/reconcile-failed.ts" settle "${binding[@]}"
+   [[ ! -e .private/backup-controller-gate.json && ! -L .private/backup-controller-gate.json ]]
+   test "$(jq -cS '.catalog' .private/file-backup/controller.json | sha256sum)" = "$before_catalog"
+   proof=.private/file-backup/jobs/$job_id/v2-$gate_id-$invocation_id-cleared.json
+   jq -e --arg i "$invocation_id" --arg g "$gate_id" --arg r "$request_sha256" '
+     .gate.gateId == $g and .gate.envelope.requestSha256 == $r and
+     .exactStop.invocationId == $i and .exactStop.completed == true and
+     .exactStop.code == 0 and .failure.result == "timeout" and
+     (.failure.statusSha256 | test("^[0-9a-f]{64}$")) and
+     (.failure.nativeCustodySha256 | test("^[0-9a-f]{64}$"))
+   ' "$proof" >/dev/null
+   jq -e --arg job "$job_id" '
+     .job.settings.envelope.request.jobId == $job and
+     .job.phase == "FAILED" and .job.workerResult == null and .job.verified == null
+   ' .private/file-backup/controller.json >/dev/null
+   ~~~
+
+   Require exit zero and `FAILED` from the staged command. It stops only the bound failed unit if an exact stop receipt is still needed. A manager entry still marked failed is cleared only after fresh evidence proves an empty cgroup, no escaped process, namespace reference, pipeline handle or pending operation, unchanged source artifacts and a free source lock. If the unit or proof differs, the command refuses. Keep the timers paused and inspect the exact refusal. The historical [blocked verifier command](#recover-the-november-18-blocked-verifier) requires a successful verifier result and is for a different recovery.
+
+   From the normal VPS account, verify that the exact transient unit is unloaded and the original source artifacts still exist. Leave the job's generation directory, native journal, upload journal, status, and the job's immutable runtime in place. The new request uses a separate directory and its own unit IDs. Retention needs the old source gate and journal to attribute that generation and protect unresolved uploads. No manual scratch cleanup is needed for this cutover.
+
+   ~~~bash
+   unit=arch-vps-b2-v2-worker-410e8074-6064-44d7-8d5c-73351a012076-06b0749c-c1ec-4e3e-9413-1bb166090d48.service
+   old_generation=/var/tmp/arch-vps-file-backup/generation-410e8074-6064-44d7-8d5c-73351a012076/v2-06b0749c-c1ec-4e3e-9413-1bb166090d48/0ead44f72aea4cbba6bf405597265805
+   test -z "$(sudo -n systemctl list-units --all --type=service --plain --no-legend --no-pager -- "$unit")"
+   for artifact in gate.json status.json failure.json native-custody.ndjson journal/upload-journal.ndjson; do
+     sudo -n test -s "$old_generation/$artifact"
+   done
+   sudo -n test ! -e "$old_generation/result.json"
+   ~~~
+
+3. **Install the new immutable runtime and Pi selector.** With the three timers still paused, run the [dry source and guest preflight](#dry-source-and-guest-preflight), followed by [standard steps 3–5](#standard-deployment-and-rollback). The installer requires a clear gate and settled source custody. Verify the three installed revision records, checked VPS source closure and effective service invocations before dispatch. Keep the previous catalog and failure evidence available.
+
+4. **Admit one fresh Backblaze capture.** Restore the previously armed Oracle timer as in [standard step 6](#standard-deployment-and-rollback) and confirm that the November 29 Oracle pair remains accepted in the current period. An already-satisfied-period recheck is sufficient. Record `b2_rearmed_at=$(date -u +%s)`, then use the Backblaze portion of [standard step 7](#standard-deployment-and-rollback). Count a persistent catch-up as the one start. Confirm the first eligible Backblaze invocation creates a new job, capture and worker/verifier gate IDs, pins `$revision` and records the old job as predecessor. The next scheduled invocation must reconcile that same new job. Require source progress and allow the normal timer to finish verification and retention.
+
+   ~~~bash
+   cd "$controller"
+   jq -e --arg old "$job_id" --arg gate "$gate_id" --arg rev "$revision" '
+     .job | .settings.envelope.request as $r |
+     select($r.jobId != $old and $r.captureId == ($r.jobId | sub("^job-"; "generation-")) and .workerGate.gateId != $gate and
+       .verifierGate.gateId != $gate and .predecessor.jobId == $old and
+       $r.sourceRevision == $rev) |
+     {jobId: $r.jobId, captureId: $r.captureId, period: $r.periodKey, phase, workerGateId: .workerGate.gateId, verifierGateId: .verifierGate.gateId}
+   ' .private/file-backup/controller.json
+   ~~~
+
+5. **Verify acceptance and rearm the watchdog.** Use the current seven-role acceptance command in [November 29 recovery step 4](#recover-the-november-29-blocked-weekly-oracle-attempt) with `$revision` and `$b2_rearmed_at`. Require the new job's independent verifier receipt and current-period catalog entry, a clear gate, and source and keeper settlement. Review the normal retention result and its protected recovery IDs. The failed generation follows the existing orphan grace, execution setting and unresolved-upload protection. The retained journal has 306 unique PUT intent names, of which 264 were selected, verified and reclaimed. The other 42 names remain protected as unresolved by the existing scanner; the journal does not prove that a cloud version exists for them. Keep the journal intact. The old job remains unaccepted. Complete the watchdog portion of [standard step 7](#standard-deployment-and-rollback) only after both backup streams are current and the Backblaze capture finished.
+
+   Read the completed capture size from the same verified receipt on the Pi.
+
+   ~~~bash
+   jq -e --arg revision "$revision" --arg failed "$job_id" '
+     .job as $j | $j.settings.envelope.request as $r | $j.verified.receipt as $receipt |
+     select($j.phase == "COMPLETE" and $r.jobId != $failed and $r.sourceRevision == $revision and
+       $receipt.captureId == $r.captureId and $receipt.verifierRevision == $revision and ($receipt.archives | length) == 7) |
+     {captureId: $r.captureId, ciphertextBytes: ($receipt.archives | map(.ciphertextBytes) | add),
+      archives: ($receipt.archives | map({role, ciphertextBytes}))}
+   ' .private/file-backup/controller.json
+   ~~~
+
 ## Standard deployment and rollback
 
 The old watchdog only queued a changed combined status and sent it to the Mac's `terminal-notifier` over SSH. The Pi ledger had 70 records with zero pending, most recently marked delivered on November 1, and subsequent unchanged failures produced no new sends. The SSH exit records establish the old publisher's result. Device notification receipt needs independent confirmation.
@@ -659,6 +754,20 @@ No exclusions change in this release. The following VPS numbers are allocated di
 | `~/.cargo/registry/src` and `~/.npm/_npx` | Cargo source timed out in the bounded pass; npm 8,192 | Registry source may contain local modifications. Review ownership before excluding. npm temporary packages can be reinstalled, with negligible observed saving. |
 | Docker image/build layers and containerd overlay data | Unmeasured with ordinary user access | Keep writable layers, volumes and stateful container data. Exclude only confirmed reproducible image/build-cache subtrees after an operator measures them and proves image redeploy or pull by digest. A whole Docker/containerd exclusion would lose local container state. |
 
+
+### November 30 capture size and exclusion candidates
+
+The accepted November 17 verifier receipt totals 23,760,542,311 ciphertext bytes across seven archives. The main contributors were the live root (19,447,022,524 bytes), Oracle root (3,813,378,118 bytes) and staging boot (494,424,903 bytes). The November 30 worker recorded 54,410,567,680 source bytes and sealed EOF at 17,688,393,153 ciphertext bytes, all in the root role. That root was 1,758,629,371 bytes smaller (9.04%). The job stopped before the other six roles and produced no complete capture total. Both requests carried the same source configuration hash.
+
+Metadata-only spot measurements on November 30 found 3,454,857,216 allocated bytes in Codex sessions and 266,706,944 in archived sessions. Keep both, the databases, and their WAL/SHM files in scope. A shallow count of Rust toolchain binaries and compiled libraries found 1,079,504,896 bytes, and two installed Claude executables occupied 625,541,120 bytes. Restore requires the installed tools or a working equivalent. The bounded search of `/home/codex/Documents/Codex` saw at least 547,086,336 bytes. The named `backup-r9/scratch` held about 20 MB of previous-round evidence and releases, excluding this investigation. Directory allocation and encrypted upload size measure different things. These figures cover the measured paths only.
+
+| Proposed literal exclusion for supervisor approval | Measured allocated bytes | Restore consequence |
+|---|---:|---|
+| `/home/codex/.bun/install/cache` | At least 940,580,864 | Bun must redownload packages. Preserve any irreplaceable package version first. |
+| `/home/codex/.cargo/registry/cache` | 89,653,248 | Cargo must redownload crate archives. Keep source trees and locally modified crates. |
+| `/home/codex/.codex/plugins/cache` | 59,097,088 | Consider only after proving the pinned plugins can be reinstalled. Preserve private and retired plugin sources. |
+
+The release makes no exclusion change. Keep handbacks and release archives that have no other recovery copy. The approved minimum already omits `/home/codex/repos` and `/var/tmp`, including the generation scratch. Leave the failed generation’s durable control and upload records available for reconciliation and ordinary retention.
 
 ## Use another ntfy hostname
 

@@ -2,6 +2,16 @@
 
 Recorded 2026-09-22 for the online Backblaze backup path in this repository. These are implementation decisions made under the owner-controlled [PROJECT-VISION.md](PROJECT-VISION.md) charter. They do not amend, replace, or claim the authority of that charter, which wins on any conflict, and they stay inside the resource-budget and request-transport scope described here.
 
+## Live-root drift and terminal Backblaze retries — 2026-11-30
+
+The owner directed that “a healthy job that is still making progress must not be killed by a wall-clock cap.” The V2 source worker and verifier renew their systemd runtime lease from observed progress. There is no maximum total job age. Both start with a 30-second manager lease and a five-minute startup/useful-progress window. Bounded retry and sealed-transfer episodes cover specific operations. A heartbeat alone cannot keep a stalled workload running. Keep the rolling fail-stop and the existing resource controls.
+
+The November 30 worker verified and reclaimed 264 root chunks and recorded ciphertext EOF. GNU tar exited 1 after reporting five changed files, two removed files, 22 ignored sockets and three filesystem boundaries. The two removals were SQLite WAL/SHM sidecars disappearing during the live walk. The deployed classifier rejected the removal warning, the source recorded a generic failure at 19:03:51.510 UTC, and renewals ceased. Systemd sent SIGTERM at 19:04:21.470 UTC. The worker had run for more than two hours and had recorded useful progress 47 ms before the failure observation. The Pi’s next reconciliation cleared the gate and left a failed job with no automatic successor.
+
+For the live root, count the exact GNU tar warnings for a file changing or disappearing during the walk and bind their digest into the role proof. Files present during the walk remain in scope, including SQLite sidecars. Reject unexpected diagnostics, read errors, truncated files and unsupported tar exits. Cold-role validation, required boot samples and independent verification of all seven archives remain in force.
+
+The controller retains custody while a source can still be running. After a native timeout or failure, it verifies the gate, boot, invocation, source status, native journal, empty process tree and free source lock. A verifier failure also requires decrypt-bridge settlement. The controller records the exact failure proof before releasing custody. An eligible scheduled run can then archive the failed state and start one new job with fresh capture and gate IDs. The incomplete generation and its journals remain available to ordinary retention. A current accepted capture still satisfies the period. [November 30 recovery procedure](BACKUP-REPAIR-RUNBOOK.md#recover-the-november-30-failed-backblaze-worker)
+
 ## Scheduled retry after a required source service becomes unavailable — 2026-11-30
 
 A required service with an inactive state or missing invocation ID prevents an online Oracle capture. Before the controller records any capture effect, it rechecks this condition using the existing retry policy. These retries keep a durable requirement to prove the VPS backup source idle at admission and immediately before a new create intent. A failed service check after capture stays blocked so a changed source cannot be accepted.
