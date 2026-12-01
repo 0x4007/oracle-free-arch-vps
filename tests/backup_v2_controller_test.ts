@@ -2593,15 +2593,23 @@ Deno.test("scheduled dispatch proves and retires the old pinned PLAN failure bef
       "staged",
       "changed-journal",
       "unproved-absent",
+      "generic-idle",
+      "generic-loaded",
+      "contradictory-receipt",
     ] as const
   ) {
     const f = await acceptedRetentionFixture();
     const { initial, files, pi, caps, out } = f;
     const gate = bound(initial.gate);
-    const observed = completeObservation(gate, {}, "CLEANED");
-    observed.unit = "FAILED";
-    observed.status = status(gate, "CANCELLATION_BLOCKED");
-    observed.resultBytes = null;
+    const generic = method === "generic-idle" || method === "generic-loaded";
+    const observed = generic
+      ? observation(gate)
+      : completeObservation(gate, {}, "CLEANED");
+    if (!generic) {
+      observed.unit = "FAILED";
+      observed.status = status(gate, "CANCELLATION_BLOCKED");
+      observed.resultBytes = null;
+    }
     const proof =
       `${PIP_JOB_EVIDENCE_PATH}/${gate.envelope.request.jobId}/v2-${gate.gateId}-${
         gate.custody!.invocationId
@@ -2610,7 +2618,9 @@ Deno.test("scheduled dispatch proves and retires the old pinned PLAN failure bef
       ...initial,
       gate,
       phase: "PLAN_BLOCKED",
-      cancellationBlockedReason: "SOURCE_STATUS_CANCELLATION_BLOCKED",
+      cancellationBlockedReason: generic
+        ? "SOURCE_TERMINAL_RESULT_MISSING"
+        : "SOURCE_STATUS_CANCELLATION_BLOCKED",
     };
     files.set(B2_RETENTION_CONTROL_PATH, old);
     files.set(proof, {
@@ -2620,13 +2630,16 @@ Deno.test("scheduled dispatch proves and retires the old pinned PLAN failure bef
       recordedAtUtc: END,
       exactStop: {
         unitName: gate.unitName,
-        invocationId: gate.custody!.invocationId,
+        invocationId: method === "contradictory-receipt"
+          ? "3".repeat(32)
+          : gate.custody!.invocationId,
         sourceBootId: gate.sourceBootId,
         code: 0,
         completed: true,
       },
     });
-    let loaded = method !== "unproved-absent";
+    let loaded = !["unproved-absent", "generic-idle", "contradictory-receipt"]
+      .includes(method);
     const original = pi.remote.root;
     const events: string[] = [];
     const previews: boolean[] = [];
@@ -2676,10 +2689,10 @@ Deno.test("scheduled dispatch proves and retires the old pinned PLAN failure bef
       await rejects(() =>
         proveBackblazeSourceIdle(pi.remote, { proveLoadedUnits: true })
       );
-    } else {await proveBackblazeSourceIdle(pi.remote, {
-        proveLoadedUnits: true,
-      });}
-    if (method === "staged") {
+    } else {
+      await proveBackblazeSourceIdle(pi.remote, { proveLoadedUnits: true });
+    }
+    if (method === "staged" || generic) {
       const binding = {
         jobId: gate.envelope.request.jobId,
         gateId: gate.gateId,
@@ -2690,29 +2703,33 @@ Deno.test("scheduled dispatch proves and retires the old pinned PLAN failure bef
       };
       const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
       new AsyncFunction(backupV2ObservationProgram(gate, {}, "failed-prune"));
-      await rejects(() =>
-        reconcileBackupV2PrunePlan(
-          { ...binding, transactionId: uuid(19) },
-          pi,
-          caps,
-        )
-      );
-      equal(
-        await reconcileBackupV2PrunePlan(binding, pi),
-        "B2_FAILED_PRUNE_BINDING_PROVED",
-      );
-      assert(loaded && !events.length);
-      equal(
-        await reconcileBackupV2PrunePlan(binding, pi, caps),
-        "B2_FAILED_PRUNE_RETIRED",
-      );
-      assert(!loaded);
-      equal(
-        await reconcileBackupV2PrunePlan(binding, pi),
-        "B2_FAILED_PRUNE_BINDING_PROVED",
-      );
-      equal(previews, [true, true, false]);
-      await proveBackblazeSourceIdle(pi.remote, { proveLoadedUnits: true });
+      if (generic) {
+        await rejects(() => reconcileBackupV2PrunePlan(binding, pi));
+      } else {
+        await rejects(() =>
+          reconcileBackupV2PrunePlan(
+            { ...binding, transactionId: uuid(19) },
+            pi,
+            caps,
+          )
+        );
+        equal(
+          await reconcileBackupV2PrunePlan(binding, pi),
+          "B2_FAILED_PRUNE_BINDING_PROVED",
+        );
+        assert(loaded && !events.length);
+        equal(
+          await reconcileBackupV2PrunePlan(binding, pi, caps),
+          "B2_FAILED_PRUNE_RETIRED",
+        );
+        assert(!loaded);
+        equal(
+          await reconcileBackupV2PrunePlan(binding, pi),
+          "B2_FAILED_PRUNE_BINDING_PROVED",
+        );
+        equal(previews, [true, true, false]);
+        await proveBackblazeSourceIdle(pi.remote, { proveLoadedUnits: true });
+      }
     }
     const report = await runBackupV2ControllerCycle(
       pi,
@@ -2721,16 +2738,26 @@ Deno.test("scheduled dispatch proves and retires the old pinned PLAN failure bef
       caps,
     );
     assert(report.healthy && report.status.startsWith("B2_BACKUP_CURRENT:"));
-    if (method === "changed-journal" || method === "unproved-absent") {
+    if (
+      [
+        "changed-journal",
+        "unproved-absent",
+        "generic-loaded",
+        "contradictory-receipt",
+      ].includes(method)
+    ) {
       equal(
         report.maintenance?.retention?.reason,
         "B2_RETENTION_CUSTODY_UNPROVED",
       );
-      assert(loaded === (method === "changed-journal") && f.launches === 0);
+      assert(
+        loaded === (method === "changed-journal" || method === "generic-loaded") &&
+          f.launches === 0,
+      );
       equal(events, []);
       equal(files.get(B2_RETENTION_CONTROL_PATH), old);
     } else {
-      equal(events, ["retired", "launched"]);
+      equal(events, generic ? ["launched"] : ["retired", "launched"]);
       const next = files.get(
         B2_RETENTION_CONTROL_PATH,
       ) as BackupV2RetentionControl;
@@ -2743,8 +2770,9 @@ Deno.test("scheduled dispatch proves and retires the old pinned PLAN failure bef
           next.gate.gateId !== gate.gateId,
       );
       equal(next.input.snapshot.catalog, f.accepted.catalog);
-      assert(
+      equal(
         [...files.keys()].some((path) => path.startsWith(proof + ".prior-")),
+        !generic,
       );
       assert(!loaded && f.launches === 1);
     }

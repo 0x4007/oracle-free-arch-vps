@@ -749,20 +749,28 @@ function checkFailureBinding(
   return { gate, status };
 }
 
-function exactFailureStop(gate: BackupV2Gate, saved?: BackupV2StopProof) {
+function exactCancellationStop(gate: BackupV2Gate, saved?: BackupV2StopProof) {
   const stop = saved?.exactStop;
+  const proof = saved?.proof, tree = proof?.tree;
   return Boolean(
-    gate.custody && saved?.cancellation && stop?.completed === true &&
+    gate.custody && saved?.cancellation === true && stop?.completed === true &&
       stop.code === 0 && stop.invocationId === gate.custody.invocationId &&
       stop.unitName === gate.unitName &&
       stop.sourceBootId === gate.sourceBootId &&
-      isDeepStrictEqual(saved.gate, gate) &&
-      saved.proof.sourceBootId === gate.sourceBootId &&
-      saved.proof.unit === "FAILED" &&
-      isDeepStrictEqual(saved.proof.identity, gate.custody) &&
-      saved.proof.tree?.mainPid === 0 && saved.proof.tree.controlPid === 0 &&
-      isDeepStrictEqual(saved.proof.tree.identity, gate.custody),
+      isDeepStrictEqual(saved.gate, gate) && proof && tree &&
+      proof.sourceBootId === gate.sourceBootId &&
+      ["RUNNING", "STARTING", "EXITED", "FAILED"].includes(proof.unit) &&
+      isDeepStrictEqual(proof.identity, gate.custody) &&
+      isDeepStrictEqual(tree.identity, gate.custody) &&
+      [0, gate.custody.mainPid].includes(tree.mainPid) &&
+      (!["RUNNING", "STARTING"].includes(proof.unit) ||
+        tree.mainPid === gate.custody.mainPid),
   );
+}
+
+function exactFailureStop(gate: BackupV2Gate, saved?: BackupV2StopProof) {
+  return exactCancellationStop(gate, saved) && saved?.proof.unit === "FAILED" &&
+    saved.proof.tree?.mainPid === 0 && saved.proof.tree.controlPid === 0;
 }
 
 function logCancellationBlocked(
@@ -3220,10 +3228,23 @@ async function blockedPruneFailure(
   const gate = control.gate;
   if (!gate.custody) fail();
   const saved = await privateIO.read<BackupV2StopProof>(proofPath(gate));
-  if (!saved || !exactFailureStop(gate, saved)) fail();
+  // Historical controls without a receipt use ordinary source-idle admission.
+  if (saved === undefined) return null;
+  if (!exactCancellationStop(gate, saved) || saved.artifacts !== undefined) {
+    fail();
+  }
   const status = failedPruneStatus(saved.proof.status, gate);
-  if (!status) fail();
-  return { gate, saved, status };
+  if (saved.proof.unit === "FAILED" && status) {
+    if (
+      !exactFailureStop(gate, saved) ||
+      saved.failure !== undefined && !saved.failure
+    ) fail();
+    return { gate, saved, status };
+  }
+  // A generic exact stop still needs independent idle admission. A claimed
+  // terminal failure requires its corresponding failed manager and status.
+  if (saved.failure !== undefined) fail();
+  return null;
 }
 
 async function retireBlockedPrune(
