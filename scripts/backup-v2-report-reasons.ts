@@ -241,6 +241,8 @@ const messages = {
     "The source result and native custody receipt disagree. Keep the exact gate and inspect both.",
   SOURCE_TERMINAL_RESULT_INVALID:
     "The source terminal receipt failed validation. Compare the exact request, result and native custody proof.",
+  SOURCE_ARTIFACT_CHANGED:
+    "A private source artifact changed while it was read. Reconcile the exact unit again.",
   SOURCE_OBSERVATION_UNPROVED:
     "The bound source invocation could not be observed. Check host reachability and the exact unit.",
   SOURCE_CLEAR_PROOF_MISSING:

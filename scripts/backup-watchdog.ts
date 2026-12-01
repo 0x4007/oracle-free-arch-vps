@@ -424,6 +424,24 @@ export function assessBackupV2Retention(
   };
 }
 
+const WATCHDOG_MAINTENANCE_FRESH_MS = 10 * 60_000;
+
+/** A watchdog source read can fail while the scheduled controller still holds
+ * fresh healthy evidence. Keep that report until the evidence ages out. */
+export function retainFreshHealthyMaintenance(
+  previous: BackblazeMaintenanceResult | undefined,
+  assessed: BackblazeMaintenanceResult,
+  sourceObserved: boolean,
+  now: Date,
+): boolean {
+  const observed = Date.parse(previous?.observedAtUtc ?? "");
+  return !sourceObserved && previous?.healthy === true &&
+    previous.retentionTransactionId !== undefined &&
+    previous.retentionTransactionId === assessed.retentionTransactionId &&
+    Number.isFinite(observed) && now.getTime() >= observed &&
+    now.getTime() - observed <= WATCHDOG_MAINTENANCE_FRESH_MS;
+}
+
 /** Only fresh alarms for the currently observed source invocation affect alerts. */
 export function assessHourlyProgress(
   value: unknown,
@@ -769,8 +787,14 @@ export async function main(invocationId?: string): Promise<void> {
           ...assessed,
           observedAtUtc: observedNow.toISOString(),
         };
+        const previous = maintenance[key];
         if (
-          assessed.healthy || !maintenance[key] || maintenance[key]?.healthy
+          !retainFreshHealthyMaintenance(
+            previous,
+            live,
+            source !== undefined,
+            observedNow,
+          ) && (assessed.healthy || !previous || previous.healthy)
         ) maintenance[key] = live;
       }
       const accepted = acceptedBackupRuntimeCapture(

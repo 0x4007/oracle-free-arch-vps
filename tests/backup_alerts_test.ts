@@ -794,3 +794,66 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "a delivered retention alert publishes one recovery report and no stale reminder",
+  ignore: !canUseBackupTestFixtures,
+  fn: () =>
+    withLedgerFixture(async (notify, ledgerPath) => {
+      const transactionId = "61d5c174-45ff-4d7d-baec-57d06da81e89";
+      const categories = Object.fromEntries(
+        B2_RETENTION_CATEGORIES.map((name) => [
+          name,
+          { objects: 0, bytes: 0, plannedObjects: 0, plannedBytes: 0 },
+        ]),
+      ) as BackupV2RetentionSummary["categories"];
+      const summary: BackupV2RetentionSummary = {
+        keptGenerations: 2,
+        bucketBytes: 100,
+        categories,
+        blockReason: null,
+        damagedCaptureIds: [],
+        deletedObjects: 0,
+        deletedBytes: 0,
+        reconciledAbsentObjects: 0,
+        reconciledAbsentBytes: 0,
+      };
+      const blocked = backupRetentionAlert({
+        status: "B2_RETENTION_EXECUTE_PARTIAL",
+        healthy: false,
+        retentionTransactionId: transactionId,
+        retention: summary,
+      });
+      const available = backupRetentionAlert({
+        status: "B2_RETENTION_EXECUTE_COMPLETE",
+        healthy: true,
+        retentionTransactionId: transactionId,
+        retention: summary,
+      });
+      assert(blocked?.outcome === "B2_RETENTION_BLOCKED");
+      assert(available?.outcome === "B2_RETENTION_REPORT_AVAILABLE");
+      const messages: string[] = [];
+      const request: typeof fetch = (input, init) => {
+        messages.push(String(init?.body));
+        return Promise.resolve(receipt(input, init));
+      };
+      await notify([blocked], { now: at(), request });
+      await notify([available], { now: at(1000), request });
+      assert(messages.length === 2);
+      await notify([available], {
+        now: at(1000 + ALERT_REMINDER_MS),
+        request,
+      });
+      assert(messages.length === 2);
+      assert(
+        messages[1].startsWith(
+          "backblaze-retention B2_RETENTION_REPORT_AVAILABLE",
+        ),
+      );
+      const ledger = await readPrivateJson<{
+        records: { deliveredAtUtc?: string }[];
+      }>(ledgerPath);
+      assert(ledger.records.every((record) => !!record.deliveredAtUtc));
+    }),
+});

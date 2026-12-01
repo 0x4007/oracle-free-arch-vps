@@ -5,6 +5,7 @@ import {
   assessHourlyProgress,
   assessOracleBootDrillEvidence,
   assessOracleRetry,
+  retainFreshHealthyMaintenance,
 } from "../scripts/backup-watchdog.ts";
 import { backupRetentionAlert } from "../scripts/backup-mac-alert.ts";
 import {
@@ -995,4 +996,57 @@ Deno.test("accepted backup retains prune stage reporting until controller cleanu
         gate: { ...gate, gateId: V2_VERIFY },
       }).status !== "B2_RETENTION_UNKNOWN"
   ) throw Error("Unknown or mismatched retention was accepted");
+});
+
+function assert(value: unknown, message = "Assertion failed"): asserts value {
+  if (!value) throw new Error(message);
+}
+
+Deno.test("a watchdog observation gap retains fresh scheduled retention health", () => {
+  const transaction = "61d5c174-45ff-4d7d-baec-57d06da81e89";
+  const previous = {
+    status: "B2_RETENTION_EXECUTE_RUNNING",
+    healthy: true,
+    observedAtUtc: new Date(now.getTime() - 60_000).toISOString(),
+    retentionTransactionId: transaction,
+  };
+  const assessed = {
+    status: "B2_RETENTION_EXECUTE_RUNNING",
+    healthy: false,
+    observedAtUtc: now.toISOString(),
+    retentionTransactionId: transaction,
+    reason: "B2_RETENTION_STATUS_UNPROVED",
+  } as const;
+  assert(retainFreshHealthyMaintenance(previous, assessed, false, now));
+  assert(!retainFreshHealthyMaintenance(previous, assessed, true, now));
+  assert(
+    !retainFreshHealthyMaintenance(
+      { ...previous, healthy: false },
+      assessed,
+      false,
+      now,
+    ),
+  );
+  assert(
+    !retainFreshHealthyMaintenance(
+      {
+        ...previous,
+        observedAtUtc: new Date(now.getTime() - 11 * 60_000).toISOString(),
+      },
+      assessed,
+      false,
+      now,
+    ),
+  );
+  assert(
+    !retainFreshHealthyMaintenance(
+      previous,
+      {
+        ...assessed,
+        retentionTransactionId: "71d5c174-45ff-4d7d-baec-57d06da81e89",
+      },
+      false,
+      now,
+    ),
+  );
 });

@@ -74,8 +74,10 @@ import {
   type BackupV2RetentionControl,
   backupV2RetentionPolicy,
   backupV2RuntimeLeaseCleanupProgram,
+  BackupV2SourceObservationError,
   collectBackupV2Release,
   copyBackupV2Protection,
+  observeBackupV2Source,
   realBackupV2ControllerCapabilities,
   reconcileBackupV2Failure,
   reconcileBackupV2PrunePlan,
@@ -86,8 +88,12 @@ import {
   validateBackupV2ControllerState,
 } from "../scripts/backup-v2-controller.ts";
 import { ONLINE_RETRY_POLICY } from "../scripts/online-backup-contract.ts";
+import { BackblazeReportError } from "../scripts/backup-v2-report-reasons.ts";
 import { runScheduledBackblaze } from "../scripts/scheduled-backblaze-file-backup.ts";
-import { notifyBackupAlerts } from "../scripts/backup-mac-alert.ts";
+import {
+  backupRetentionAlert,
+  notifyBackupAlerts,
+} from "../scripts/backup-mac-alert.ts";
 import { proveBackupRetrySourceIdle } from "../scripts/backup-runtime.ts";
 import { createBackupV2InventorySummary } from "../scripts/backup-v2-inventory.ts";
 import {
@@ -1085,6 +1091,7 @@ Deno.test("actual generated source launch is finite notify custody with pinned s
   const program = backupV2ObservationProgram(active);
   new AsyncFunction(program);
   assert(program.includes("observeBackupV2Kernel(gate,undefined,options)"));
+  assert(program.includes('e.message==="Changed artifact"'));
   assert(
     program.includes(
       `${s.envelope.request.sourceRevision}/scripts/backup-v2-kernel.ts`,
@@ -3307,5 +3314,177 @@ Deno.test("initial persistence samples time after asynchronous request creation"
   equal(
     state.job!.settings.envelope.request.requestedAtUtc,
     state.job!.updatedAtUtc,
+  );
+});
+
+function runningRetentionControl() {
+  const control = retentionControl();
+  control.phase = "RUNNING";
+  control.gate = bound(control.gate);
+  control.dispatch = {
+    gateId: control.gate.gateId,
+    dispatchedAtUtc: END,
+  };
+  return control;
+}
+
+function retentionCycleFixture(control: BackupV2RetentionControl) {
+  const state: BackupV2ControllerState = {
+    schemaVersion: 2,
+    format: "backup-v2-controller",
+    legacy: { schemaVersion: 1, catalog: [] },
+    job: null,
+    catalog: [],
+  };
+  let now = new Date(END);
+  const pi = {
+    now: () => now,
+    private: {
+      read: async (path: string) =>
+        path === B2_RETENTION_CONTROL_PATH
+          ? structuredClone(control)
+          : undefined,
+      write: async (path: string, value: unknown) => {
+        if (path === B2_RETENTION_CONTROL_PATH) {
+          control = structuredClone(value) as BackupV2RetentionControl;
+        }
+      },
+    },
+    remote: {
+      root: async () => ({ code: 0, stdout: "", stderr: "" }),
+    },
+    sleep: async () => {},
+  } as unknown as PiDeps;
+  return {
+    state,
+    pi,
+    setNow: (value: Date) => {
+      now = value;
+    },
+    get control() {
+      return control;
+    },
+  };
+}
+
+Deno.test("retention startup status without useful progress is pending inside dispatch grace", async () => {
+  const control = runningRetentionControl();
+  const cycle = retentionCycleFixture(control);
+  const observed = observation(control.gate);
+  observed.status = {
+    ...status(control.gate, "PREFLIGHT"),
+    lease: {
+      observedMonotonicMs: 10,
+      usefulProgressAtMs: 0,
+      usefulProgressExpiresAtMs: 0,
+      retryEpisode: null,
+    },
+  };
+  const f = fixture();
+  f.live = control.gate;
+  const caps = {
+    ...f.deps,
+    observe: async () => structuredClone(observed),
+    acknowledge: async () => {},
+  } as BackupV2ControllerCapabilities;
+  const pending = await runBackupV2RetentionCycle(
+    cycle.state,
+    cycle.pi,
+    caps,
+    "scheduled",
+    {
+      proveIdle: async () => {},
+      installRuntime: async () => {},
+      readPlan: async () => {},
+    },
+  );
+  assert(pending?.healthy);
+  equal(pending?.status, "B2_RETENTION_PLAN_RUNNING");
+  equal(pending?.reason, "B2_RETENTION_RECONCILIATION_PENDING");
+  assert(!backupRetentionAlert(pending));
+  cycle.setNow(new Date(Date.parse(END) + 300_001));
+  const expired = await runBackupV2RetentionCycle(
+    cycle.state,
+    cycle.pi,
+    caps,
+    "scheduled",
+    {
+      proveIdle: async () => {},
+      installRuntime: async () => {},
+      readPlan: async () => {},
+    },
+  );
+  assert(expired && !expired.healthy);
+  equal(expired.reason, "B2_RETENTION_STATUS_UNPROVED");
+  assert(backupRetentionAlert(expired));
+});
+
+Deno.test("one unproved retention observation is pending and a second alerts", async () => {
+  const control = runningRetentionControl();
+  const cycle = retentionCycleFixture(control);
+  let fail = true;
+  const success = observation(control.gate);
+  const f = fixture();
+  f.live = control.gate;
+  const caps = {
+    ...f.deps,
+    observe: async () => {
+      if (fail) {
+        throw new BackupV2SourceObservationError("SOURCE_ARTIFACT_CHANGED");
+      }
+      return structuredClone(success);
+    },
+    acknowledge: async () => {},
+  } as BackupV2ControllerCapabilities;
+  const run = () =>
+    runBackupV2RetentionCycle(cycle.state, cycle.pi, caps, "scheduled", {
+      proveIdle: async () => {},
+      installRuntime: async () => {},
+      readPlan: async () => {},
+    });
+  const pending = await run();
+  assert(pending?.healthy);
+  equal(pending?.reason, "SOURCE_ARTIFACT_CHANGED");
+  assert(!backupRetentionAlert(pending));
+  equal(cycle.control.observationFailure?.failures, 1);
+  let refused: unknown;
+  try {
+    await run();
+  } catch (error) {
+    refused = error;
+  }
+  assert(refused instanceof BackblazeReportError);
+  equal(refused.reason, "SOURCE_ARTIFACT_CHANGED");
+  equal(cycle.control.observationFailure?.failures, 2);
+  fail = false;
+  const recovered = await run();
+  assert(recovered?.healthy);
+  equal(recovered?.reason, "B2_RETENTION_RECONCILIATION_PENDING");
+  equal(cycle.control.observationFailure, undefined);
+});
+
+Deno.test("source observation failures carry a fixed retryable reason", async () => {
+  const gate = bound(settings().workerGate);
+  const failed = async (code: number, stderr: string) => {
+    const remote = {
+      root: () => Promise.resolve({ code, stdout: "", stderr }),
+    };
+    let error: unknown;
+    try {
+      await observeBackupV2Source(gate, remote, {}, true);
+    } catch (caught) {
+      error = caught;
+    }
+    assert(error instanceof BackupV2SourceObservationError);
+    return error.reason;
+  };
+  equal(
+    await failed(1, "error: Uncaught Error: Changed artifact\n"),
+    "SOURCE_ARTIFACT_CHANGED",
+  );
+  equal(await failed(255, "Connection timed out\n"), "B2_SOURCE_UNREACHABLE");
+  equal(
+    await failed(1, "error: Uncaught Error: Backup kernel evidence absent\n"),
+    "SOURCE_OBSERVATION_UNPROVED",
   );
 });
