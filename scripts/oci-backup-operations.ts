@@ -434,9 +434,10 @@ export function ociBackupOperations(
         throw new Error("Invalid backup suffix");
       }
       const displayName = `arch-online-golden-${suffix}`;
-      const proof = await verifyEligibility("backing-up");
-      // Apply the same limits and account evidence to each fresh inventory.
+      // Refresh dynamic eligibility with each fresh inventory. Object Storage
+      // usage and subscription proof can change after the intent is saved.
       const creationInventory = async () => {
+        const proof = await verifyEligibility("backing-up");
         const inventory = await sourceInventory("backing-up");
         const current = backupSnapshot(inventory, proof);
         if (!current.freeEligibilityProved) {
