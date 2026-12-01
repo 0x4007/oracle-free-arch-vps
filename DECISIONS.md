@@ -2,6 +2,10 @@
 
 Recorded 2026-09-22 for the online Backblaze backup path in this repository. These are implementation decisions made under the owner-controlled [PROJECT-VISION.md](PROJECT-VISION.md) charter. They do not amend, replace, or claim the authority of that charter, which wins on any conflict, and they stay inside the resource-budget and request-transport scope described here.
 
+## Bridge keeper closure settlement — 2026-12-01
+
+A bridge keeper that persisted `CLOSED` after proving its SSH children, stdin handles and custom socket were gone can be retired after a failed verifier when its reason is `TUNNEL_LOST` or `LEASE_EXPIRED`, not only `CANCELLED`. Settlement still requires the exact failed unit, an empty cgroup, an absent custom socket, the unchanged default socket, zero pending operations, the exact-unit stop and a fresh manager check. Any unproved closure keeps the gate.
+
 ## Retention startup and transient observation alerts — 2026-12-01
 
 On 2026-12-01 the healthy retention transaction `e5e142c5-53fb-4f9e-b4fe-b87473eddcc4` produced two false `B2_RETENTION_BLOCKED` alerts. At 08:41:20 UTC the report was `B2_RETENTION_PLAN_RUNNING` with `B2_RETENTION_STATUS_UNPROVED` seconds after the plan was dispatched. A fresh source status with no useful-progress lease is ordinary startup when the gate is bound, the observed invocation matches, and the recorded dispatch is inside its five-minute window. The controller now reports that state as healthy `B2_RETENTION_RECONCILIATION_PENDING`; it does not claim useful progress. Startup without a matching dispatch record or after the window remains unproved.
