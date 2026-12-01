@@ -126,6 +126,7 @@ import {
   backblazeReportExplanation,
   type BackblazeReportReason,
   type BackblazeRetryReport,
+  knownBackupReportReason,
   reasonForBackblazeError,
   withBackblazeReportReason,
 } from "./backup-v2-report-reasons.ts";
@@ -2367,7 +2368,7 @@ ${
       ? 'if (!await isSettledManager()) throw Error("Source unit changed");'
       : ""
   }
-const read=async(path,limit)=>{try{const info=await Deno.lstat(path);if(!info.isFile||info.isSymlink||info.uid!==0||info.nlink!==1||(info.mode&511)!==384||info.size>limit)throw Error("Unsafe artifact");const bytes=await Deno.readFile(path),after=await Deno.lstat(path);if(bytes.length!==info.size||info.dev!==after.dev||info.ino!==after.ino||info.size!==after.size)throw Error("Changed artifact");return bytes;}catch(e){if(e instanceof Deno.errors.NotFound)return null;throw e;}};
+const read=async(path,limit)=>{for(let attempt=0;;attempt++){try{const info=await Deno.lstat(path);if(!info.isFile||info.isSymlink||info.uid!==0||info.nlink!==1||(info.mode&511)!==384||info.size>limit)throw Error("Unsafe artifact");const bytes=await Deno.readFile(path),after=await Deno.lstat(path);if(bytes.length!==info.size||info.dev!==after.dev||info.ino!==after.ino||info.size!==after.size)throw Error("Changed artifact");return bytes;}catch(e){if(e instanceof Deno.errors.NotFound)return null;if(attempt<2&&e instanceof Error&&e.message==="Changed artifact"){await new Promise(r=>setTimeout(r,50));continue;}throw e;}}};
 const directory=observed.identity?${
     JSON.stringify(BACKUP_BASE)
   }+"/"+gate.envelope.request.captureId+"/v2-"+gate.gateId+"/"+observed.identity.invocationId:null;
@@ -2377,26 +2378,67 @@ console.log(JSON.stringify({...observed,status:statusBytes?JSON.parse(new TextDe
 `;
 }
 
+export type BackupV2SourceObservationFailure =
+  | "B2_SOURCE_UNREACHABLE"
+  | "SOURCE_ARTIFACT_CHANGED"
+  | "SOURCE_INVOCATION_UNPROVED"
+  | "SOURCE_OBSERVATION_UNPROVED";
+
+/** Read-only observation failure. Its fixed reason is safe for private state
+ * and shared reports; no SSH stderr, path or command line is retained. */
+export class BackupV2SourceObservationError extends Error {
+  constructor(readonly reason: BackupV2SourceObservationFailure) {
+    super("Backup v2 independent source observation failed");
+  }
+}
+
+function backupV2SourceObservationFailure(
+  result: { code: number; stderr: string },
+): BackupV2SourceObservationFailure {
+  if (result.code === 255) return "B2_SOURCE_UNREACHABLE";
+  if (result.stderr.includes("Changed artifact")) {
+    return "SOURCE_ARTIFACT_CHANGED";
+  }
+  if (result.stderr.includes("Source unit changed")) {
+    return "SOURCE_INVOCATION_UNPROVED";
+  }
+  return "SOURCE_OBSERVATION_UNPROVED";
+}
+
 export async function observeBackupV2Source(
   gate: BackupV2Gate,
   remote: Pick<RemoteSeam, "root"> = realRemoteSeam(realRemoteRunner),
   options: BackupV2KernelObservationOptions = {},
   readOnly: boolean | "failed-prune" = false,
 ): Promise<BackupV2ControllerObservation> {
-  const result = await remote.root(
-    backupV2RemoteProgram(
-      gate.envelope.request.jobId,
-      backupV2ObservationProgram(gate, options, readOnly),
-      Boolean(readOnly),
-    ),
-  );
+  let result: Awaited<ReturnType<typeof remote.root>>;
+  try {
+    result = await remote.root(
+      backupV2RemoteProgram(
+        gate.envelope.request.jobId,
+        backupV2ObservationProgram(gate, options, readOnly),
+        Boolean(readOnly),
+      ),
+    );
+  } catch {
+    throw new BackupV2SourceObservationError("B2_SOURCE_UNREACHABLE");
+  }
   if (
     result.code !== 0 ||
     result.stdout.length > 12 * BACKUP_V2_LIMITS.controlResponseBytes
-  ) throw new Error("Backup v2 independent source observation failed");
-  const value = JSON.parse(result.stdout) as BackupV2ControllerObservation & {
-    resultBytes: number[] | null;
-  };
+  ) {
+    throw new BackupV2SourceObservationError(
+      backupV2SourceObservationFailure(result),
+    );
+  }
+  let value: BackupV2ControllerObservation & { resultBytes: number[] | null };
+  try {
+    value = JSON.parse(result.stdout) as BackupV2ControllerObservation & {
+      resultBytes: number[] | null;
+    };
+  } catch {
+    throw new BackupV2SourceObservationError("SOURCE_OBSERVATION_UNPROVED");
+  }
   if (value.tree) value.tree.observedMonotonicMs = performance.now();
   return {
     ...value,
@@ -3092,6 +3134,13 @@ export interface BackupV2RetentionControl {
   plannedResult?: BackupV2PruneWorkerResult;
   cancellationBlockedReason?: BackupV2CancellationBlockedReason;
   dispatch?: BackupV2PruneDispatch;
+  /** One proved read-only observation failure is pending; a second alerts. */
+  observationFailure?: {
+    gateId: string;
+    observedAtUtc: string;
+    reason: BackblazeReportReason;
+    failures: number;
+  };
 }
 
 type RetiredRestic = NonNullable<
@@ -3205,6 +3254,38 @@ export function backupV2PruneStarting(
         isDeepStrictEqual(observed.identity, gate.custody));
 }
 
+/** One acceptance rule for scheduled control and the independent watchdog.
+ * A fresh startup status may be pending without a useful-progress lease only
+ * when the recorded dispatch names this gate and remains inside its window. */
+export function backupV2RetentionProgress(
+  status: BackupV2Status,
+  gate: BackupV2Gate,
+  now: Date,
+  observed: BackupV2ControllerObservation,
+  dispatch?: BackupV2PruneDispatch,
+): { fresh: boolean; leased: boolean; starting: boolean; pending: boolean } {
+  const updated = Date.parse(status.updatedAtUtc);
+  const fresh = Number.isFinite(updated) && Math.abs(now.getTime() - updated) <=
+      60_000;
+  const leased = Math.max(
+    status.lease.usefulProgressExpiresAtMs,
+    status.lease.retryEpisode?.expiresAtMs ?? 0,
+    status.lease.transferEpisode?.expiresAtMs ?? 0,
+  ) > status.lease.observedMonotonicMs;
+  const starting = (status.phase === "PREFLIGHT" ||
+    status.phase === "PRUNING") &&
+    dispatch?.gateId === gate.gateId &&
+    backupV2PruneStarting(gate, now, observed, dispatch);
+  return {
+    fresh,
+    leased,
+    starting,
+    pending: fresh && (status.phase === "PREFLIGHT" ||
+      status.phase === "PRUNING") &&
+      (leased || starting),
+  };
+}
+
 export async function readBackupV2RetentionControl(
   privateIO: Pick<PrivateSeam, "read">,
   verifyCatalogOnly = false,
@@ -3251,6 +3332,24 @@ export async function readBackupV2RetentionControl(
       typeof dispatch.dispatchedAtUtc !== "string" ||
       new Date(dispatch.dispatchedAtUtc).toISOString() !==
         dispatch.dispatchedAtUtc
+    ) fail();
+  }
+  if (control.observationFailure !== undefined) {
+    const failure = record(control.observationFailure, [
+      "gateId",
+      "observedAtUtc",
+      "reason",
+      "failures",
+    ]);
+    if (
+      failure.gateId !== gate.gateId ||
+      typeof failure.observedAtUtc !== "string" ||
+      new Date(failure.observedAtUtc).toISOString() !==
+        failure.observedAtUtc ||
+      !knownBackupReportReason(failure.reason) ||
+      typeof failure.failures !== "number" ||
+      !Number.isSafeInteger(failure.failures) || failure.failures < 1 ||
+      failure.failures > 2
     ) fail();
   }
   retentionTransactionPath(control.input.transactionId, "plan");
@@ -4016,6 +4115,7 @@ async function retentionReport(
   deps: PiDeps,
   healthy: boolean,
   publish = false,
+  pendingReason?: BackblazeReportReason,
 ): Promise<BackblazeMaintenanceResult> {
   const result = control.result ?? control.plannedResult;
   const status = result
@@ -4033,7 +4133,9 @@ async function retentionReport(
     ));
   const summary = result ? validateRetentionSummary(result.summary) : undefined;
   const reason = healthy
-    ? terminal ? undefined : "B2_RETENTION_RECONCILIATION_PENDING"
+    ? terminal
+      ? undefined
+      : pendingReason ?? "B2_RETENTION_RECONCILIATION_PENDING"
     : summary?.blockReason ?? control.cancellationBlockedReason ??
       "B2_RETENTION_STATUS_UNPROVED";
   const checkedCaptureIds = control.input.snapshot.verifyCatalogOnly && result
@@ -4416,7 +4518,11 @@ export async function runBackupV2RetentionCycle(
       "B2_RETENTION_CONTROL_WRITE_FAILED",
       () => deps.private.write(path, current),
     );
-  const report = (healthy = false) => retentionReport(current, deps, healthy);
+  const report = (
+    healthy = false,
+    publish = false,
+    reason?: BackblazeReportReason,
+  ) => retentionReport(current, deps, healthy, publish, reason);
   if (input.stage === "EXECUTE" && planOnly) return report(false);
   if (input.stage === "EXECUTE") {
     if (current.anchor !== anchor) {
@@ -4455,6 +4561,7 @@ export async function runBackupV2RetentionCycle(
     delete current.cancellationBlockedReason;
     delete current.retryInterrupted;
     delete current.dispatch;
+    delete current.observationFailure;
     current.phase = "REQUESTED";
     current.input = {
       ...input,
@@ -4613,7 +4720,33 @@ export async function runBackupV2RetentionCycle(
       current.gate = liveGate;
       await save();
     } else same(liveGate, current.gate);
-    const observed = await caps.observe(current.gate);
+    let observed: BackupV2ControllerObservation;
+    try {
+      observed = await caps.observe(current.gate);
+      if (current.observationFailure !== undefined) {
+        delete current.observationFailure;
+        await save();
+      }
+    } catch (error) {
+      if (!(error instanceof BackupV2SourceObservationError)) throw error;
+      // A bound running transaction can survive one unproved read-only poll.
+      // The next scheduled run retries; two consecutive failures alert.
+      if (!current.gate.custody) throw error;
+      const now = deps.now(), prior = current.observationFailure;
+      const priorAt = Date.parse(prior?.observedAtUtc ?? "");
+      const repeated = prior?.gateId === current.gate.gateId &&
+        Number.isFinite(priorAt) && now.getTime() >= priorAt &&
+        now.getTime() - priorAt <= 30 * 60_000;
+      current.observationFailure = {
+        gateId: current.gate.gateId,
+        observedAtUtc: now.toISOString(),
+        reason: error.reason,
+        failures: repeated ? 2 : 1,
+      };
+      await save();
+      if (!repeated) return await report(true, false, error.reason);
+      throw new BackblazeReportError(error.reason);
+    }
     if (observed.sourceBootId !== current.gate.sourceBootId) {
       return block("SOURCE_BOOT_CHANGED");
     }
@@ -4669,16 +4802,15 @@ export async function runBackupV2RetentionCycle(
       return block("SOURCE_STATUS_CANCELLATION_BLOCKED");
     }
     if (status.finishedAtUtc === null) {
-      const fresh =
-        Math.abs(deps.now().getTime() - Date.parse(status.updatedAtUtc)) <=
-          60_000;
-      const leased = Math.max(
-        status.lease.usefulProgressExpiresAtMs,
-        status.lease.retryEpisode?.expiresAtMs ?? 0,
-        status.lease.transferEpisode?.expiresAtMs ?? 0,
-      ) >
-        status.lease.observedMonotonicMs;
-      return report(fresh && leased);
+      return report(
+        backupV2RetentionProgress(
+          status,
+          current.gate,
+          deps.now(),
+          observed,
+          current.dispatch,
+        ).pending,
+      );
     }
     if (["RUNNING", "STARTING"].includes(observed.unit)) return report(true);
     if (!observed.resultBytes || !observed.nativeCustodySha256) {
@@ -4915,7 +5047,9 @@ export async function runBackupV2ControllerCycle(
         await deps.sleep(1000);
       } while (performance.now() < deadline);
     } catch (error) {
-      const reason = reasonForBackblazeError(error, "B2_RETENTION_STEP_FAILED");
+      const reason = error instanceof BackupV2SourceObservationError
+        ? error.reason
+        : reasonForBackblazeError(error, "B2_RETENTION_STEP_FAILED");
       // Fresh admission can fail before it writes its own transaction.
       let transactionId = control?.input.transactionId;
       if (!control || !backupV2RetentionNeedsReconcile(control)) {

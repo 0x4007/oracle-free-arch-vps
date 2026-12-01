@@ -1,23 +1,41 @@
 import {
   acceptedBackupRuntimeCapture,
+  assessBackblazeMaintenanceUpdate,
   assessBackupV2Retention,
   assessBackupV2Watchdog,
   assessHourlyProgress,
   assessOracleBootDrillEvidence,
   assessOracleRetry,
+  retainFreshHealthyMaintenance,
 } from "../scripts/backup-watchdog.ts";
-import { backupRetentionAlert } from "../scripts/backup-mac-alert.ts";
 import {
+  type BackupAlertObservation,
+  backupRetentionAlert,
+  notifyBackupAlerts,
+} from "../scripts/backup-mac-alert.ts";
+import {
+  type BackupV2Gate,
   type BackupV2Request,
   backupV2RequestSha256,
   validateBackupV2Gate,
   validateBackupV2Status,
 } from "../scripts/backup-v2-runtime-contract.ts";
 import {
+  type BackupV2ControllerCapabilities,
   type BackupV2ControllerObservation,
+  type BackupV2ControllerState,
+  type BackupV2RetentionControl,
+  backupV2RetentionPolicy,
+  BackupV2SourceObservationError,
+  runBackupV2RetentionCycle,
   validateBackupV2ControllerState,
 } from "../scripts/backup-v2-controller.ts";
-import { validateBackupV2WorkerSettings } from "../scripts/backup-v2-worker.ts";
+import {
+  backupV2ArtifactBytes,
+  backupV2ArtifactSha256,
+  type BackupV2PruneWorkerResult,
+  validateBackupV2WorkerSettings,
+} from "../scripts/backup-v2-worker.ts";
 import { BACKUP_V2_PROFILE_ID } from "../scripts/backup-v2-profile.ts";
 import {
   BACKUP_V2_BOOT_SAMPLES,
@@ -34,8 +52,14 @@ import {
   requestSha256Of,
   sourceConfigSha256,
 } from "../scripts/backblaze-source-worker.ts";
-import { newJobState } from "../scripts/backblaze-file-backup.ts";
 import {
+  type BackblazeRunReport,
+  CONTROLLER_STATE_PATH,
+  newJobState,
+  type PiDeps,
+} from "../scripts/backblaze-file-backup.ts";
+import {
+  GATE_BACKUP_CGROUP_ROOT,
   GATE_OWNER,
   GATE_REMOTE_HOST,
   GATE_SOURCE_LOCK_PATH,
@@ -46,6 +70,22 @@ import {
 } from "../scripts/oci-group-restore-drill.ts";
 import type { GroupRestoreAcceptanceReceipt } from "../scripts/oci-group-restore-executor.ts";
 import type { OnlineBackupRetry } from "../scripts/online-backup-contract.ts";
+import {
+  type BackupV2RetentionSummary,
+  DEFAULT_BACKUP_V2_RETENTION_POLICY,
+} from "../scripts/backup-v2-retention.ts";
+import {
+  B2_RETENTION_CATEGORIES,
+  B2_RETENTION_CONTROL_PATH,
+  B2_RETENTION_POLICY_PATH,
+  readBackblazeMaintenance,
+} from "../scripts/backup-v2-retention-report.ts";
+import { runScheduledBackblaze } from "../scripts/scheduled-backblaze-file-backup.ts";
+import { readPrivateJson } from "../scripts/oci.ts";
+import {
+  canUseBackupTestFixtures,
+  withBackupTestFixture,
+} from "./backup-test-fixtures.ts";
 
 const now = new Date("2026-09-06T23:00:00Z");
 const retry: OnlineBackupRetry = {
@@ -809,6 +849,12 @@ Deno.test("accepted backup retains prune stage reporting until controller cleanu
     phase: "PREFLIGHT",
     progress: { ...status.progress, phase: "PREFLIGHT" },
     finishedAtUtc: null,
+    lease: {
+      observedMonotonicMs: 10,
+      usefulProgressAtMs: 0,
+      usefulProgressExpiresAtMs: 0,
+      retryEpisode: null,
+    },
     resultSha256: null,
   }, gate);
   const startupSource = {
@@ -995,4 +1041,514 @@ Deno.test("accepted backup retains prune stage reporting until controller cleanu
         gate: { ...gate, gateId: V2_VERIFY },
       }).status !== "B2_RETENTION_UNKNOWN"
   ) throw Error("Unknown or mismatched retention was accepted");
+});
+
+function assert(value: unknown, message = "Assertion failed"): asserts value {
+  if (!value) throw new Error(message);
+}
+
+function retentionWatchFixture() {
+  const f = v2Fixture();
+  const unitName = f.workerGate.unitName.replace("-worker-", "-prune-");
+  const pending = validateBackupV2Gate({
+    ...f.workerGate,
+    kind: "prune",
+    unitName,
+    custody: null,
+    state: "PENDING",
+    createdAtUtc: V2_NOW.toISOString(),
+    updatedAtUtc: V2_NOW.toISOString(),
+  });
+  const custody = {
+    ...f.workerGate.custody!,
+    unitName,
+    cgroup: `${GATE_BACKUP_CGROUP_ROOT}/${unitName}`,
+  };
+  const gate = validateBackupV2Gate({
+    ...pending,
+    state: "ACTIVE",
+    custody,
+  });
+  const control = {
+    schemaVersion: 3 as const,
+    format: "backup-v2-retention-controller" as const,
+    anchor: "a".repeat(64),
+    settings: f.state.job!.settings,
+    phase: "RUNNING" as const,
+    gate,
+    result: null,
+    dispatch: {
+      gateId: gate.gateId,
+      dispatchedAtUtc: V2_NOW.toISOString(),
+    },
+    input: {
+      schemaVersion: 2 as const,
+      format: "backup-v2-prune" as const,
+      gate: pending,
+      transactionId: V2_GATE,
+      stage: "PLAN" as const,
+      plan: null,
+      scratchCleanupRequestSha256: null,
+      graphs: [],
+      snapshot: {
+        catalog: [],
+        jobs: [],
+        plannedAtUtc: V2_NOW.toISOString(),
+        policy: DEFAULT_BACKUP_V2_RETENTION_POLICY,
+        custody: {
+          lockId: GATE_SOURCE_LOCK_PATH,
+          sourceBootId: pending.sourceBootId,
+          sourceSettled: true,
+        },
+        receipts: [],
+        protection: {
+          acceptedRoots: [],
+          activeObjects: [],
+          sealedRoleManifests: [],
+          unresolvedPuts: [],
+        },
+      },
+    },
+  };
+  const source = (
+    phase: "PREFLIGHT" | "PRUNING",
+    lease: "startup" | "progress",
+  ) => {
+    const status = validateBackupV2Status({
+      schemaVersion: 2,
+      format: "backup-v2",
+      envelope: pending.envelope,
+      gateId: gate.gateId,
+      sourceBootId: gate.sourceBootId,
+      custody,
+      kind: "prune",
+      phase,
+      activeRoleAttempt: null,
+      startedAtUtc: V2_NOW.toISOString(),
+      updatedAtUtc: V2_NOW.toISOString(),
+      finishedAtUtc: null,
+      progress: {
+        phase,
+        observedMonotonicMs: 10,
+        sourceBytes: 0,
+        compressionInputBytes: 0,
+        verifiedChunks: 0,
+        decryptedBytes: 0,
+        inventoryMembers: 0,
+      },
+      lease: lease === "startup"
+        ? {
+          observedMonotonicMs: 10,
+          usefulProgressAtMs: 0,
+          usefulProgressExpiresAtMs: 0,
+          retryEpisode: null,
+        }
+        : {
+          observedMonotonicMs: 10,
+          usefulProgressAtMs: 9,
+          usefulProgressExpiresAtMs: 120_009,
+          retryEpisode: null,
+        },
+      resultSha256: null,
+    }, gate);
+    return {
+      sourceBootId: gate.sourceBootId,
+      unit: "RUNNING" as const,
+      identity: custody,
+      status,
+      resultBytes: null,
+      tree: null,
+    };
+  };
+  return { f, pending, gate, control, source };
+}
+
+Deno.test("retention maintenance keeps the scheduled transaction across a watchdog source gap", () => {
+  const f = retentionWatchFixture();
+  const source = f.source("PRUNING", "progress");
+  const previous = {
+    ...assessBackupV2Retention(
+      f.f.envelope,
+      f.gate,
+      V2_NOW,
+      f.control,
+      source,
+    ),
+    observedAtUtc: new Date(V2_NOW.getTime() - 60_000).toISOString(),
+  };
+  assert(previous.healthy);
+  assert(previous.retentionTransactionId === f.control.input.transactionId);
+  assert(
+    assessBackblazeMaintenanceUpdate(
+      f.f.envelope,
+      f.gate,
+      new Date(V2_NOW.getTime() + 60_000),
+      f.control,
+      undefined,
+      previous,
+    ) === undefined,
+  );
+});
+
+Deno.test("watchdog accepts fresh preflight and pruning startup without a progress lease", () => {
+  const f = retentionWatchFixture();
+  for (const phase of ["PREFLIGHT", "PRUNING"] as const) {
+    const source = f.source(phase, "startup");
+    const update = assessBackblazeMaintenanceUpdate(
+      f.f.envelope,
+      f.gate,
+      V2_NOW,
+      f.control,
+      source,
+      undefined,
+    );
+    assert(update);
+    assert(update.healthy === true);
+    assert(update.reason === "B2_RETENTION_RECONCILIATION_PENDING");
+    assert(backupRetentionAlert(update) === undefined);
+  }
+});
+
+function retentionAlertSequenceFixture() {
+  const base = retentionWatchFixture();
+  const accepted = acceptedV2Entry();
+  const captureId = accepted.envelope.request.captureId;
+  const policy = {
+    ...DEFAULT_BACKUP_V2_RETENTION_POLICY,
+    execute: true,
+  };
+  const summary: BackupV2RetentionSummary = {
+    keptGenerations: 1,
+    damagedCaptureIds: [],
+    bucketBytes: 100,
+    categories: Object.fromEntries(
+      B2_RETENTION_CATEGORIES.map((category) => [category, {
+        objects: 0,
+        bytes: 0,
+        plannedObjects: 0,
+        plannedBytes: 0,
+      }]),
+    ) as BackupV2RetentionSummary["categories"],
+    blockReason: null,
+    deletedObjects: 0,
+    deletedBytes: 0,
+    reconciledAbsentObjects: 0,
+    reconciledAbsentBytes: 0,
+  };
+  const plan = { sha256: V2_HASH, digest: V2_HASH, bytes: 51 };
+  const state: BackupV2ControllerState = {
+    schemaVersion: 2,
+    format: "backup-v2-controller",
+    legacy: { schemaVersion: 1, catalog: [] },
+    job: null,
+    catalog: [
+      accepted as unknown as BackupV2ControllerState["catalog"][number],
+    ],
+  };
+  const options = backupV2RetentionPolicy(policy);
+  const anchor = backupV2ArtifactSha256(backupV2ArtifactBytes({
+    accepted: [captureId, accepted.acceptedAtUtc],
+    job: null,
+    ...options,
+  }));
+  const planned: BackupV2PruneWorkerResult = {
+    schemaVersion: 2,
+    format: "backup-v2-prune-result",
+    gate: base.gate,
+    transactionId: V2_GATE,
+    stage: "PLAN",
+    state: "PLAN_PROVED",
+    plan,
+    retainedCaptureIds: [captureId],
+    retiredCaptureIds: [],
+    obsoleteLegacyCaptureIds: [],
+    summary,
+    finishedAtUtc: V2_NOW.toISOString(),
+    nativeCustodySha256: V2_HASH,
+  };
+  const control = {
+    ...base.control,
+    anchor,
+    phase: "RUNNING",
+    gate: base.gate,
+    result: null,
+    input: {
+      ...base.control.input,
+      stage: "PLAN",
+      plan: null,
+      snapshot: {
+        ...base.control.input.snapshot,
+        catalog: [accepted],
+        policy,
+      },
+    },
+  } as unknown as BackupV2RetentionControl;
+  return {
+    envelope: base.f.envelope,
+    pending: base.pending,
+    gate: base.gate,
+    state,
+    policy,
+    plan,
+    planned,
+    control,
+  };
+}
+
+Deno.test({
+  name:
+    "2026-12-01 healthy retention sequence alerts no blocked state and one completion",
+  ignore: !canUseBackupTestFixtures,
+  async fn() {
+    await withBackupTestFixture(
+      "retention-alert-sequence",
+      async (stateDir) => {
+        const f = retentionAlertSequenceFixture();
+        let now = new Date(V2_NOW);
+        let live: BackupV2Gate | null = f.gate;
+        let failures = 0;
+        let observed: BackupV2ControllerObservation = {
+          ...retentionWatchFixture().source("PREFLIGHT", "startup"),
+          unit: "STARTING",
+          status: null,
+        };
+        const files = new Map<string, unknown>([
+          [B2_RETENTION_CONTROL_PATH, structuredClone(f.control)],
+          [B2_RETENTION_POLICY_PATH, structuredClone(f.policy)],
+          [CONTROLLER_STATE_PATH, structuredClone(f.state)],
+        ]);
+        function read<T>(path: string): Promise<T | undefined> {
+          return Promise.resolve(
+            structuredClone(files.get(path)) as T | undefined,
+          );
+        }
+        function write(path: string, value: unknown): Promise<void> {
+          files.set(path, structuredClone(value));
+          return Promise.resolve();
+        }
+        const privateIO = { read, write };
+        const deps = {
+          now: () => now,
+          private: privateIO,
+          remote: {
+            root: () => Promise.resolve({ code: 0, stdout: "", stderr: "" }),
+          },
+          sleep: async () => {},
+        } as unknown as PiDeps;
+        const caps = {
+          gate: {
+            read: () => Promise.resolve(live),
+            replace: (_expected: unknown, next: BackupV2Gate | null) => {
+              live = next;
+              return Promise.resolve();
+            },
+            cleared: () => Promise.resolve(true),
+          },
+          observe: () => {
+            if (failures) {
+              failures--;
+              return Promise.reject(
+                new BackupV2SourceObservationError("SOURCE_ARTIFACT_CHANGED"),
+              );
+            }
+            return Promise.resolve(structuredClone(observed));
+          },
+          acknowledge: async () => {},
+        } as unknown as BackupV2ControllerCapabilities;
+        const control = () =>
+          files.get(B2_RETENTION_CONTROL_PATH) as BackupV2RetentionControl;
+        const advance = (seconds: number) => {
+          now = new Date(now.getTime() + seconds * 1000);
+        };
+        const request: typeof fetch = (input, init) => {
+          const url = new URL(String(input));
+          return Promise.resolve(Response.json({
+            id: crypto.randomUUID(),
+            event: "message",
+            topic: url.pathname.slice(1),
+            message: init?.body,
+          }));
+        };
+        const notify = (observations: readonly BackupAlertObservation[]) =>
+          notifyBackupAlerts(observations, {
+            now,
+            request,
+            stateDirectory: stateDir,
+          });
+        const scheduled = async () => {
+          const report = await runBackupV2RetentionCycle(
+            f.state,
+            deps,
+            caps,
+            "scheduled",
+            {
+              proveIdle: async () => {},
+              installRuntime: async () => {},
+              readPlan: async () => {},
+            },
+          );
+          assert(report);
+          const run: BackblazeRunReport = {
+            status: "B2_BACKUP_CURRENT:job-fixture",
+            healthy: true,
+            observedAtUtc: now.toISOString(),
+            maintenance: { retention: structuredClone(report) },
+          };
+          await runScheduledBackblaze(() => Promise.resolve(run), notify);
+          return report;
+        };
+        const watchdog = async (source?: BackupV2ControllerObservation) => {
+          const { reports } = await readBackblazeMaintenance(privateIO, now);
+          const update = assessBackblazeMaintenanceUpdate(
+            f.envelope,
+            f.gate,
+            now,
+            control(),
+            source,
+            reports.retention,
+          );
+          if (update) reports.retention = update;
+          const alert = reports.retention
+            ? backupRetentionAlert(reports.retention)
+            : undefined;
+          await notify(alert ? [alert] : []);
+        };
+
+        advance(10);
+        const dispatched = await scheduled();
+        assert(dispatched.status === "B2_RETENTION_PLAN_RUNNING");
+        assert(dispatched.healthy);
+        await watchdog();
+
+        advance(10);
+        observed = retentionWatchFixture().source("PREFLIGHT", "startup");
+        const preflight = await scheduled();
+        assert(preflight.status === "B2_RETENTION_PLAN_RUNNING");
+        assert(preflight.healthy);
+        await watchdog(observed);
+
+        advance(10);
+        observed = retentionWatchFixture().source("PRUNING", "startup");
+        const pruning = await scheduled();
+        assert(pruning.status === "B2_RETENTION_PLAN_RUNNING");
+        assert(pruning.healthy);
+        await watchdog(observed);
+
+        advance(10);
+        const executing = control();
+        executing.input = {
+          ...executing.input,
+          stage: "EXECUTE",
+          plan: f.planned.plan,
+        };
+        executing.plannedResult = f.planned;
+        files.set(B2_RETENTION_CONTROL_PATH, structuredClone(executing));
+        observed = retentionWatchFixture().source("PRUNING", "progress");
+        (observed.status as unknown as { updatedAtUtc: string }).updatedAtUtc =
+          now.toISOString();
+        failures = 1;
+        const failedRead = await scheduled();
+        assert(failedRead.status === "B2_RETENTION_EXECUTE_RUNNING");
+        assert(failedRead.healthy);
+        assert(failedRead.reason === "SOURCE_ARTIFACT_CHANGED");
+        await watchdog(observed);
+
+        advance(10);
+        observed = retentionWatchFixture().source("PRUNING", "progress");
+        (observed.status as unknown as { updatedAtUtc: string }).updatedAtUtc =
+          now.toISOString();
+        const retried = await scheduled();
+        assert(retried.status === "B2_RETENTION_EXECUTE_RUNNING");
+        assert(retried.healthy);
+        await watchdog(observed);
+
+        advance(10);
+        const completed = control();
+        completed.phase = "COMPLETE";
+        completed.result = {
+          ...f.planned,
+          schemaVersion: 2,
+          format: "backup-v2-prune-result",
+          stage: "EXECUTE",
+          state: "COMPLETE",
+          finishedAtUtc: now.toISOString(),
+        } as never;
+        files.set(B2_RETENTION_CONTROL_PATH, structuredClone(completed));
+        live = null;
+        const completion = await scheduled();
+        assert(completion.status === "B2_RETENTION_EXECUTE_COMPLETE");
+        assert(completion.healthy);
+
+        const ledger = await readPrivateJson<{
+          records: {
+            stream?: string;
+            status: string;
+            healthy: boolean;
+            deliveredAtUtc?: string;
+          }[];
+        }>(`${stateDir}/backup-alerts.json`);
+        assert(
+          ledger.records.every((record) =>
+            record.status !== "B2_RETENTION_BLOCKED"
+          ),
+        );
+        const reports = ledger.records.filter((record) =>
+          record.stream === "backblaze-retention"
+        );
+        assert(reports.length === 1);
+        assert(reports[0].status === "B2_RETENTION_REPORT_AVAILABLE");
+        assert(reports[0].healthy);
+        assert(reports[0].deliveredAtUtc);
+      },
+    );
+  },
+});
+
+Deno.test("a watchdog observation gap retains fresh scheduled retention health", () => {
+  const transaction = "61d5c174-45ff-4d7d-baec-57d06da81e89";
+  const previous = {
+    status: "B2_RETENTION_EXECUTE_RUNNING",
+    healthy: true,
+    observedAtUtc: new Date(now.getTime() - 60_000).toISOString(),
+    retentionTransactionId: transaction,
+  };
+  const assessed = {
+    status: "B2_RETENTION_EXECUTE_RUNNING",
+    healthy: false,
+    observedAtUtc: now.toISOString(),
+    retentionTransactionId: transaction,
+    reason: "B2_RETENTION_STATUS_UNPROVED",
+  } as const;
+  assert(retainFreshHealthyMaintenance(previous, assessed, false, now));
+  assert(!retainFreshHealthyMaintenance(previous, assessed, true, now));
+  assert(
+    !retainFreshHealthyMaintenance(
+      { ...previous, healthy: false },
+      assessed,
+      false,
+      now,
+    ),
+  );
+  assert(
+    !retainFreshHealthyMaintenance(
+      {
+        ...previous,
+        observedAtUtc: new Date(now.getTime() - 11 * 60_000).toISOString(),
+      },
+      assessed,
+      false,
+      now,
+    ),
+  );
+  assert(
+    !retainFreshHealthyMaintenance(
+      previous,
+      {
+        ...assessed,
+        retentionTransactionId: "71d5c174-45ff-4d7d-baec-57d06da81e89",
+      },
+      false,
+      now,
+    ),
+  );
 });
