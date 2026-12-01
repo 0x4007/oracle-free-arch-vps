@@ -469,7 +469,155 @@ Deno.test("kernel deleted accounting restarts the complete census after a disapp
   equal(metadata, 4); // Earlier successful rows are sampled again, never reused.
 });
 
-Deno.test("vanished cgroup child with ESRCH, access error or partial FD output requires a complete replacement census", async () => {
+for (
+  const timing of ["initial-stat", "final-stat", "final-membership"] as const
+) {
+  Deno.test(`managed prune accounts for a new holder during repeated unrelated PID exits at ${timing}`, async () => {
+    const pruneUnit = unitName.replace("-worker-", "-prune-");
+    const identity = {
+      ...gate.custody!,
+      unitName: pruneUnit,
+      cgroup: `${GATE_BACKUP_CGROUP_ROOT}/${pruneUnit}`,
+    };
+    let samples = 0, now = 0;
+    const disappeared = new Set<number>(),
+      statReads = new Map<number, number>();
+    // deno-lint-ignore require-await
+    const run: BackupV2KernelCommand = async (command, args) => {
+      const path = args.at(-1)!;
+      if (path.endsWith("/cgroup.procs")) {
+        const first = 1000 + ++samples * 10;
+        const transient = Array.from(
+          { length: 10 },
+          (_, index) => first + index,
+        );
+        return ok(
+          [123, ...(samples >= 2 ? [222] : []), ...transient].join("\n") + "\n",
+        );
+      }
+      if (path === "/proc/123/stat") return ok(stat(123));
+      if (path === "/proc/222/stat") return ok(stat(222, "789"));
+      const captured = /^\/proc\/(1[0-9]{3})\/stat$/.exec(path);
+      if (captured) {
+        const current = Number(captured[1]);
+        const batch = Math.floor((current - 1000) / 10);
+        const reads = (statReads.get(current) ?? 0) + 1;
+        statReads.set(current, reads);
+        if (
+          timing === "initial-stat" || batch !== samples || batch % 2 === 0 ||
+          timing === "final-stat" && reads > 1
+        ) {
+          disappeared.add(current);
+          return missing();
+        }
+        return ok(stat(current));
+      }
+      if (/^\/proc\/(123|222|1[0-9]{3})\/cgroup$/.test(path)) {
+        return ok(`0::${identity.cgroup}\n`);
+      }
+      if (command === "/usr/bin/find" && args[0] === "-L") {
+        return ok(
+          args[1] === "/proc/222/fd"
+            ? "7\0"
+            : /^\/proc\/1[0-9]{3}\/fd$/.test(args[1])
+            ? "8\0"
+            : "",
+        );
+      }
+      if (path === "/proc/222/fd/7") {
+        return command === "/usr/bin/stat"
+          ? ok("1:5:8:0:regular file\0")
+          : ok(`${directory}/spool/holder (deleted)\0`);
+      }
+      if (/^\/proc\/1[0-9]{3}\/fd\/8$/.test(path)) {
+        return command === "/usr/bin/stat"
+          ? ok("1:6:32:0:regular file\0")
+          : ok(`${directory}/spool/vanishing (deleted)\0`);
+      }
+      if (command === "/usr/bin/find" && args[0].endsWith(identity.cgroup)) {
+        return ok("\0");
+      }
+      throw Error("Unexpected kernel argument");
+    };
+    equal(
+      await backupV2DeletedHandleBytes(directory, identity.cgroup, run, {
+        now: () => now,
+        sleep: (ms) => {
+          now += ms;
+          return Promise.resolve();
+        },
+      }, identity),
+      { workspaceHeldDeletedBytes: 4096, sourceHeldDeletedBytes: 0 },
+    );
+    equal(samples, 4);
+    assert(disappeared.size >= 20);
+  });
+}
+
+Deno.test("managed deletion accounting fences an unresolved PID and lost main custody", async () => {
+  for (
+    const fault of [
+      "listed-absent",
+      "unreadable-live",
+      "missing-main",
+      "reused-main",
+      "foreign",
+      "escaped-after-row",
+    ] as const
+  ) {
+    const f = fixture();
+    let memberships = 0;
+    const run: BackupV2KernelCommand = (command, args) => {
+      const path = args.at(-1)!;
+      if (path.endsWith("/cgroup.procs")) {
+        memberships++;
+        return Promise.resolve(
+          ok(
+            fault === "missing-main"
+              ? "124\n"
+              : fault === "escaped-after-row" && memberships > 1
+              ? "123\n"
+              : "123\n124\n",
+          ),
+        );
+      }
+      if (path === "/proc/123/stat" && fault === "reused-main") {
+        return Promise.resolve(ok(stat(123, "999")));
+      }
+      if (path === "/proc/124/stat") {
+        return Promise.resolve(
+          fault === "listed-absent"
+            ? missing()
+            : fault === "unreadable-live"
+            ? { code: 1, stdout: "", stderr: "Permission denied" }
+            : ok(stat(124, "789")),
+        );
+      }
+      if (path === "/proc/124/cgroup") {
+        return Promise.resolve(ok(
+          fault === "escaped-after-row" && memberships === 1
+            ? `0::${cgroup}\n`
+            : "0::/somewhere-else\n",
+        ));
+      }
+      return f.run(command, args);
+    };
+    await rejects(
+      () =>
+        backupV2DeletedHandleBytes(directory, cgroup, run, {
+          now: () => 0,
+          sleep: () => Promise.resolve(),
+        }, gate.custody!),
+      fault === "listed-absent"
+        ? "ABSENT"
+        : fault === "unreadable-live"
+        ? "UNREADABLE"
+        : "CUSTODY",
+    );
+  }
+});
+
+Deno.test("vanished cgroup child with ESRCH, access error or partial FD output requires fresh cgroup evidence", async () => {
   for (const fault of ["ESRCH", "EACCES", "PARTIAL"]) {
     const f = fixture();
     let counts = 0, failed = false;
@@ -518,7 +666,7 @@ Deno.test("vanished cgroup child with ESRCH, access error or partial FD output r
         sourceHeldDeletedBytes: 4096,
       },
     );
-    equal(counts, 3);
+    equal(counts, fault === "ESRCH" ? 2 : 3);
   }
 });
 

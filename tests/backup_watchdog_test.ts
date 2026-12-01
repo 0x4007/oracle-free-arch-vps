@@ -6,6 +6,7 @@ import {
   assessOracleBootDrillEvidence,
   assessOracleRetry,
 } from "../scripts/backup-watchdog.ts";
+import { backupRetentionAlert } from "../scripts/backup-mac-alert.ts";
 import {
   type BackupV2Request,
   backupV2RequestSha256,
@@ -764,6 +765,63 @@ Deno.test("accepted backup retains prune stage reporting until controller cleanu
   );
   if (running.status !== "B2_RETENTION_PLAN_RUNNING" || !running.healthy) {
     throw Error("Prune work was hidden behind final backup status");
+  }
+  const starting = validateBackupV2Gate({
+    ...gate,
+    state: "PENDING",
+    custody: null,
+    createdAtUtc: V2_NOW.toISOString(),
+  });
+  const firstReport = {
+    ...source,
+    unit: "STARTING" as const,
+    identity: null,
+    status: null,
+  };
+  const startingControl = {
+    ...control,
+    gate: starting,
+    input: { ...control.input, gate: starting },
+  };
+  const beforeStatus = assessBackupV2Retention(
+    f.envelope,
+    starting,
+    V2_NOW,
+    startingControl,
+    firstReport,
+  );
+  if (
+    beforeStatus.healthy ||
+    beforeStatus.reason !== "B2_RETENTION_RECONCILIATION_PENDING" ||
+    backupRetentionAlert(beforeStatus)
+  ) {
+    throw Error(
+      "A bounded pre-status launch emitted a failure or claimed useful progress",
+    );
+  }
+  for (
+    const unknown of [
+      assessBackupV2Retention(
+        f.envelope,
+        starting,
+        new Date(V2_NOW.getTime() + 300_001),
+        startingControl,
+        firstReport,
+      ),
+      assessBackupV2Retention(f.envelope, starting, V2_NOW, startingControl, {
+        ...firstReport,
+        sourceBootId: V2_VERIFY,
+      }),
+      assessBackupV2Retention(f.envelope, gate, V2_NOW, control, firstReport),
+      assessBackupV2Retention(f.envelope, starting, V2_NOW, startingControl),
+    ]
+  ) {
+    if (
+      unknown.reason !== "B2_RETENTION_STATUS_UNPROVED" ||
+      !backupRetentionAlert(unknown)
+    ) {
+      throw Error("An unproved launch or expired startup was hidden");
+    }
   }
   for (
     const phase of [

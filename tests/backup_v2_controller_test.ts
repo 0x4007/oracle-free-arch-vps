@@ -6,15 +6,19 @@ import {
   ROLE_ORDER,
 } from "../scripts/backblaze-capture.ts";
 import {
+  B2_CONFIG_PATH,
   B2_REPORT_PATH,
   buildRequestEnvelope,
   CONTROLLER_STATE_PATH,
   type ControllerState,
+  DEPLOYMENT_PATH,
   GATE_PATH,
   newJobState,
   PI_CONTROLLER_CWD,
   type PiDeps,
   PIP_JOB_EVIDENCE_PATH,
+  proveBackblazeSourceIdle,
+  RECIPIENT_PATH,
 } from "../scripts/backblaze-file-backup.ts";
 import {
   BACKUP_V2_BOOT_SAMPLES,
@@ -72,6 +76,7 @@ import {
   copyBackupV2Protection,
   realBackupV2ControllerCapabilities,
   reconcileBackupV2Failure,
+  reconcileBackupV2PrunePlan,
   resumeBackupV2ControllerJob,
   runBackupV2ControllerCycle,
   runBackupV2RetentionCycle,
@@ -89,11 +94,16 @@ import {
 } from "../scripts/backup-v2-protection.ts";
 
 import {
+  B2_RETENTION_CATEGORIES,
   B2_RETENTION_CONTROL_PATH,
   B2_RETENTION_PAGE_BYTES,
+  B2_RETENTION_POLICY_PATH,
   persistPrivateRetentionPlan,
 } from "../scripts/backup-v2-retention-report.ts";
-import { DEFAULT_BACKUP_V2_RETENTION_POLICY } from "../scripts/backup-v2-retention.ts";
+import {
+  type BackupV2RetentionSummary,
+  DEFAULT_BACKUP_V2_RETENTION_POLICY,
+} from "../scripts/backup-v2-retention.ts";
 
 import {
   canUseBackupTestFixtures,
@@ -2260,17 +2270,14 @@ Deno.test("protected graph copy checks every bounded page and complete direct re
   }
 });
 
-Deno.test("managed retention persists launch intent once and binds cold source custody before ACK", async () => {
-  const s = settings(),
-    pending = {
-      ...s.workerGate,
-      kind: "prune" as const,
-      unitName: s.workerGate.unitName.replace("-worker-", "-prune-"),
-    };
-  const f = fixture(), calls: string[] = [];
-  let live: BackupV2Gate | null = null;
+function retentionControl(s = settings()): BackupV2RetentionControl {
+  const pending = {
+    ...s.workerGate,
+    kind: "prune" as const,
+    unitName: s.workerGate.unitName.replace("-worker-", "-prune-"),
+  };
   const { B2Settings: _key, ...safeSettings } = s;
-  let control = {
+  return {
     schemaVersion: 3,
     anchor: "a".repeat(64),
     settings: safeSettings,
@@ -2306,7 +2313,15 @@ Deno.test("managed retention persists launch intent once and binds cold source c
         },
       },
     },
-  } as BackupV2RetentionControl;
+  };
+}
+
+Deno.test("managed retention binds the start and settles an exact native failure before clearing", async () => {
+  const s = settings();
+  let control = retentionControl(s);
+  const pending = control.gate;
+  const f = fixture(), calls: string[] = [];
+  let live: BackupV2Gate | null = null;
   // Acceptance is upstream; this fixture isolates the managed-stage crash seam.
   const state: BackupV2ControllerState = {
     schemaVersion: 2,
@@ -2355,7 +2370,9 @@ Deno.test("managed retention persists launch intent once and binds cold source c
       cleared: async () => false,
     },
     observe: async () => observed,
-    cancel: async () => "SETTLED",
+    cancel: async () => {
+      throw Error("The source lease still owns the known failure");
+    },
     acknowledge: async () => {
       calls.push("ack");
     },
@@ -2412,10 +2429,428 @@ Deno.test("managed retention persists launch intent once and binds cold source c
       "kind=prune reason=SOURCE_STATUS_CANCELLATION_BLOCKED",
     ),
   );
+  equal((await reconcile())?.status, "B2_RETENTION_PLAN_CANCELLATION_BLOCKED");
+  equal(live, control.gate);
+  observed = { ...observed, unit: "FAILED" };
+  equal((await reconcile())?.status, "B2_RETENTION_PLAN_CANCELLATION_BLOCKED");
+  equal(live, control.gate);
+  caps.failure.inspect = async (gate, sourceStatus) => {
+    equal(gate, control.gate);
+    equal(sourceStatus, observed.status);
+    return { result: "timeout", statusSha256: SHA, nativeCustodySha256: SHA };
+  };
+  caps.failure.settle = async () => {
+    calls.push("settle-native-failure");
+  };
   const refused = await reconcile();
   equal(refused?.status, "B2_RETENTION_PLAN_BLOCKED");
   equal(refused?.reason, "SOURCE_STATUS_CANCELLATION_BLOCKED");
   assert(refused?.message && refused.retention === undefined);
+  assert(live === null);
+  equal(calls.slice(-3), [
+    "settle-native-failure",
+    "gate",
+    "save:PLAN_BLOCKED",
+  ]);
+});
+
+async function acceptedRetentionFixture() {
+  const { f, state, gate } = await verifying();
+  f.observation = completeObservation(gate, verifiedResult(state), "ACCEPTED");
+  const settled = await stepBackupV2Controller(state, f.deps);
+  const accepted = await stepBackupV2Controller(settled, f.deps);
+  assert(accepted.job?.phase === "COMPLETE");
+  const s = settings(END, { jobUuid: uuid(51), gateIndex: 52 });
+  const recipient = new Uint8Array([4, 2]);
+  const initial = retentionControl(s);
+  initial.input.snapshot.catalog = accepted.catalog;
+  const source = {
+    instanceId: "ocid1.instance.oc1..aaaa",
+    bootVolumeId: "ocid1.bootvolume.oc1..aaaa",
+    rootVolumeId: "ocid1.volume.oc1..aaaa",
+    compartmentId: "ocid1.compartment.oc1..aaaa",
+    region: "us-ashburn-1",
+  };
+  const previousPair = {
+    suffix: "20261011T050000Z",
+    bootId: "ocid1.bootvolumebackup.oc1..bbbb",
+    rootId: "ocid1.volumebackup.oc1..bbbb",
+  };
+  const files = new Map<string, unknown>([
+    [CONTROLLER_STATE_PATH, accepted],
+    [".private/backup-runtime.json", {
+      policy: {
+        source,
+        acceptedPair: previousPair,
+        retainPreviousPair: true,
+        allowFifthSlot: true,
+        standingApproval: {
+          source,
+          approvedAtUtc: START,
+          exactOperation: "weekly paired backup rotation",
+        },
+      },
+      cycle: {
+        source,
+        previousPair,
+        suffix: "20261018T050000Z",
+        phase: "complete",
+        createdAtUtc: START,
+        updatedAtUtc: END,
+        sourceAcceptedAtUtc: END,
+      },
+    }],
+    [B2_RETENTION_CONTROL_PATH, initial],
+    [B2_RETENTION_POLICY_PATH, { execute: true }],
+    [B2_CONFIG_PATH, { ...s.B2Settings, sources: s.captureSettings.sources }],
+    [DEPLOYMENT_PATH, {
+      sourceRevision: s.envelope.request.sourceRevision,
+      recipientSha256: backupV2ArtifactSha256(recipient),
+      recipientFingerprint: s.envelope.request.recipientFingerprint,
+    }],
+    [
+      `${PIP_JOB_EVIDENCE_PATH}/${accepted.job.settings.envelope.request.jobId}/v2-scratch-cleanup.json`,
+      {},
+    ],
+  ]);
+  const out = (stdout = "", code = 0) => ({ stdout, code, stderr: "" });
+  let now = new Date(END), launches = 0;
+  const pi = {
+    now: () => now,
+    lock: async (_path: string, run: () => Promise<unknown>) => await run(),
+    sleep: async () => {},
+    private: {
+      read: async (path: string) => structuredClone(files.get(path)),
+      readBytes: async (path: string) =>
+        path === RECIPIENT_PATH
+          ? recipient
+          : path.includes("/roots/")
+          ? backupV2ArtifactBytes(accepted.job!.verified!.protectedGraph)
+          : undefined,
+      readText: async () => s.captureSettings.exclusionsText,
+      write: async (path: string, value: unknown) => {
+        files.set(path, structuredClone(value));
+      },
+    },
+    remote: {
+      root: async (script: string) => {
+        if (script.includes("SOURCE_IDLE")) return out("SOURCE_IDLE\n");
+        if (script.includes("discoverBackupV2SourceGates")) {
+          return out(
+            JSON.stringify({
+              sourceBootId: s.workerGate.sourceBootId,
+              gates: [],
+              unresolvedPuts: [],
+            }),
+          );
+        }
+        if (script.includes("missingBackupV2ProtectionFiles")) {
+          return out("[]\n");
+        }
+        if (script.includes("systemd-run")) launches++;
+        return out();
+      },
+    },
+  } as unknown as PiDeps;
+  const caps: BackupV2ControllerCapabilities = {
+    ...f.deps,
+    now: pi.now,
+    create: async (periodKey) =>
+      settings(now.toISOString(), {
+        jobUuid: uuid(61),
+        periodKey,
+        gateIndex: 62,
+      }),
+    observe: async (gate) =>
+      launches ? observation(gate) : {
+        ...observation(gate),
+        unit: "ABSENT",
+        identity: null,
+        tree: null,
+        status: null,
+      },
+  };
+  return {
+    accepted,
+    initial,
+    files,
+    pi,
+    caps,
+    out,
+    setNow: (time: number) => {
+      now = new Date(time);
+    },
+    get launches() {
+      return launches;
+    },
+  };
+}
+
+Deno.test("scheduled dispatch proves and retires the old pinned PLAN failure before a new PLAN", async () => {
+  for (
+    const method of [
+      "scheduled",
+      "staged",
+      "changed-journal",
+      "unproved-absent",
+    ] as const
+  ) {
+    const f = await acceptedRetentionFixture();
+    const { initial, files, pi, caps, out } = f;
+    const gate = bound(initial.gate);
+    const observed = completeObservation(gate, {}, "CLEANED");
+    observed.unit = "FAILED";
+    observed.status = status(gate, "CANCELLATION_BLOCKED");
+    observed.resultBytes = null;
+    const proof =
+      `${PIP_JOB_EVIDENCE_PATH}/${gate.envelope.request.jobId}/v2-${gate.gateId}-${
+        gate.custody!.invocationId
+      }-cleared.json`;
+    const old = {
+      ...initial,
+      gate,
+      phase: "PLAN_BLOCKED",
+      cancellationBlockedReason: "SOURCE_STATUS_CANCELLATION_BLOCKED",
+    };
+    files.set(B2_RETENTION_CONTROL_PATH, old);
+    files.set(proof, {
+      gate,
+      proof: observed,
+      cancellation: true,
+      recordedAtUtc: END,
+      exactStop: {
+        unitName: gate.unitName,
+        invocationId: gate.custody!.invocationId,
+        sourceBootId: gate.sourceBootId,
+        code: 0,
+        completed: true,
+      },
+    });
+    let loaded = method !== "unproved-absent";
+    const original = pi.remote.root;
+    const events: string[] = [];
+    const previews: boolean[] = [];
+    pi.remote.root = async (script) => {
+      if (script.includes("SOURCE_IDLE") && loaded) return out("", 1);
+      if (script.includes("reset-failed --")) {
+        assert(
+          script.includes(gate.unitName) &&
+            script.includes(gate.custody!.invocationId),
+        );
+        assert(script.includes(gate.sourceBootId) && script.includes(SHA));
+        if (loaded) events.push("retired");
+        loaded = false;
+        return out();
+      }
+      if (script.includes("removeBackupV2RuntimeLease")) return out();
+      if (script.includes('printf "%s %s\\n" "$result" "$native"')) {
+        return loaded ? out(`timeout ${SHA}\n`) : out("", 1);
+      }
+      if (script.includes("observeBackupV2Kernel")) {
+        assert(
+          script.includes(gate.envelope.request.sourceRevision) &&
+            script.includes(gate.custody!.invocationId),
+        );
+        if (script.includes("DENO_DIR='/proc/self'")) {
+          assert(
+            !script.includes("--allow-write") && script.includes("/proc/locks"),
+          );
+          assert(script.includes(`allowLoadedFailure = ${loaded}`));
+          previews.push(loaded);
+        }
+        return out(JSON.stringify({
+          ...observed,
+          unit: "ABSENT",
+          nativeCustodySha256: method === "changed-journal"
+            ? "b".repeat(64)
+            : SHA,
+        }));
+      }
+      if (script.includes("systemd-run")) events.push("launched");
+      return await original(script);
+    };
+    const real = realBackupV2ControllerCapabilities(pi, caps.bridge);
+    caps.gate = real.gate;
+    caps.failure = real.failure;
+    if (loaded) {
+      await rejects(() =>
+        proveBackblazeSourceIdle(pi.remote, { proveLoadedUnits: true })
+      );
+    } else {await proveBackblazeSourceIdle(pi.remote, {
+        proveLoadedUnits: true,
+      });}
+    if (method === "staged") {
+      const binding = {
+        jobId: gate.envelope.request.jobId,
+        gateId: gate.gateId,
+        requestSha256: gate.envelope.requestSha256,
+        sourceRevision: gate.envelope.request.sourceRevision,
+        invocationId: gate.custody!.invocationId,
+        transactionId: initial.input.transactionId,
+      };
+      const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+      new AsyncFunction(backupV2ObservationProgram(gate, {}, "failed-prune"));
+      await rejects(() =>
+        reconcileBackupV2PrunePlan(
+          { ...binding, transactionId: uuid(19) },
+          pi,
+          caps,
+        )
+      );
+      equal(
+        await reconcileBackupV2PrunePlan(binding, pi),
+        "B2_FAILED_PRUNE_BINDING_PROVED",
+      );
+      assert(loaded && !events.length);
+      equal(
+        await reconcileBackupV2PrunePlan(binding, pi, caps),
+        "B2_FAILED_PRUNE_RETIRED",
+      );
+      assert(!loaded);
+      equal(
+        await reconcileBackupV2PrunePlan(binding, pi),
+        "B2_FAILED_PRUNE_BINDING_PROVED",
+      );
+      equal(previews, [true, true, false]);
+      await proveBackblazeSourceIdle(pi.remote, { proveLoadedUnits: true });
+    }
+    const report = await runBackupV2ControllerCycle(
+      pi,
+      caps.bridge,
+      "scheduled",
+      caps,
+    );
+    assert(report.healthy && report.status.startsWith("B2_BACKUP_CURRENT:"));
+    if (method === "changed-journal" || method === "unproved-absent") {
+      equal(
+        report.maintenance?.retention?.reason,
+        "B2_RETENTION_CUSTODY_UNPROVED",
+      );
+      assert(loaded === (method === "changed-journal") && f.launches === 0);
+      equal(events, []);
+      equal(files.get(B2_RETENTION_CONTROL_PATH), old);
+    } else {
+      equal(events, ["retired", "launched"]);
+      const next = files.get(
+        B2_RETENTION_CONTROL_PATH,
+      ) as BackupV2RetentionControl;
+      assert(
+        next.phase === "RUNNING" && next.gate.custody &&
+          next.input.stage === "PLAN",
+      );
+      assert(
+        next.input.transactionId !== initial.input.transactionId &&
+          next.gate.gateId !== gate.gateId,
+      );
+      equal(next.input.snapshot.catalog, f.accepted.catalog);
+      assert(
+        [...files.keys()].some((path) => path.startsWith(proof + ".prior-")),
+      );
+      assert(!loaded && f.launches === 1);
+    }
+  }
+});
+
+Deno.test("scheduled terminal plans replan aged unaccepted uploads after a healthy capture", async () => {
+  for (const phase of ["PLAN_ONLY", "COMPLETE", "PLAN_BLOCKED"] as const) {
+    for (const pendingAges of [true, false]) {
+      const f = await acceptedRetentionFixture();
+      const { initial, files, accepted, pi, caps } = f;
+      const current = accepted.job!;
+      const acceptedEntry = accepted.catalog[0];
+      assert(acceptedEntry.format === "backup-v2");
+      const policy = { ...DEFAULT_BACKUP_V2_RETENTION_POLICY, execute: true };
+      initial.anchor = backupV2ArtifactSha256(backupV2ArtifactBytes({
+        accepted: [
+          acceptedEntry.envelope.request.captureId,
+          acceptedEntry.acceptedAtUtc,
+        ],
+        job: [current.settings.envelope.requestSha256, current.phase],
+        policy,
+      }));
+      initial.input.snapshot.policy = policy;
+      initial.gate = bound(initial.gate);
+      initial.phase = phase;
+      const summary: BackupV2RetentionSummary = {
+        keptGenerations: 1,
+        damagedCaptureIds: [],
+        bucketBytes: 100,
+        categories: Object.fromEntries(
+          B2_RETENTION_CATEGORIES.map((category) => [category, {
+            objects: category === "UNACCEPTED_V2" && pendingAges ? 1 : 0,
+            bytes: category === "UNACCEPTED_V2" && pendingAges ? 50 : 0,
+            plannedObjects: 0,
+            plannedBytes: 0,
+          }]),
+        ) as BackupV2RetentionSummary["categories"],
+        blockReason: phase === "PLAN_BLOCKED" ? "IDENTITY_CHANGED" : null,
+        deletedObjects: 0,
+        deletedBytes: 0,
+        reconciledAbsentObjects: 0,
+        reconciledAbsentBytes: 0,
+      };
+      const result = {
+        schemaVersion: 2 as const,
+        format: "backup-v2-prune-result" as const,
+        gate: initial.gate,
+        transactionId: initial.input.transactionId,
+        stage: "PLAN" as const,
+        state: "PLAN_PROVED" as const,
+        plan: { sha256: SHA, digest: SHA, bytes: 51 },
+        retainedCaptureIds: [acceptedEntry.envelope.request.captureId],
+        retiredCaptureIds: [],
+        obsoleteLegacyCaptureIds: [],
+        summary,
+        finishedAtUtc: END,
+        nativeCustodySha256: SHA,
+      };
+      initial.plannedResult = result;
+      initial.result = phase === "COMPLETE"
+        ? { ...result, stage: "EXECUTE", state: "COMPLETE" }
+        : result;
+      if (phase === "COMPLETE") {
+        initial.input.stage = "EXECUTE";
+        initial.input.plan = result.plan;
+      }
+      files.set(B2_RETENTION_CONTROL_PATH, initial);
+      const then = Date.parse(initial.input.snapshot.plannedAtUtc) +
+        policy.orphanGraceHours * 3_600_000;
+      f.setNow(then - 1);
+      const early = await runBackupV2ControllerCycle(
+        pi,
+        caps.bridge,
+        "scheduled",
+        caps,
+      );
+      assert(early.maintenance?.retention?.healthy);
+      if (phase === "PLAN_BLOCKED") {
+        assert(f.launches === 1);
+        const next = files.get(
+          B2_RETENTION_CONTROL_PATH,
+        ) as BackupV2RetentionControl;
+        assert(
+          next.input.stage === "PLAN" &&
+            next.input.transactionId !== initial.input.transactionId,
+        );
+        continue;
+      }
+      assert(f.launches === 0);
+      equal(files.get(B2_RETENTION_CONTROL_PATH), initial);
+      f.setNow(then);
+      await runBackupV2ControllerCycle(pi, caps.bridge, "scheduled", caps);
+      equal(f.launches, pendingAges ? 1 : 0);
+      const next = files.get(
+        B2_RETENTION_CONTROL_PATH,
+      ) as BackupV2RetentionControl;
+      if (pendingAges) {
+        assert(
+          next.input.stage === "PLAN" &&
+            next.input.transactionId !== initial.input.transactionId,
+        );
+        equal(next.input.snapshot.policy, policy);
+      } else equal(next, initial);
+    }
+  }
 });
 
 Deno.test("retention execution needs a current explicit boolean policy", async () => {

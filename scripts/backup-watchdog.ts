@@ -36,6 +36,7 @@ import {
   acceptedBackupRuntimeCapture,
   type BackupV2ControllerObservation,
   type BackupV2ControllerState,
+  backupV2PruneStarting,
   normalizeBackupV2ControllerState,
   observeBackupV2Source,
   readBackupRuntimeGate,
@@ -325,7 +326,7 @@ export function assessBackupV2Retention(
       ...backblazeReportExplanation("B2_RETENTION_CONTROL_INVALID"),
     };
   }
-  let healthy = false;
+  let healthy = false, starting = false;
   if (phase === "COMPLETE") {
     const result = control.result as Record<string, unknown> | null;
     try {
@@ -342,6 +343,10 @@ export function assessBackupV2Retention(
         completed.envelope.requestSha256 === envelope.requestSha256;
     } catch { /* Incomplete cleanup evidence remains unhealthy. */ }
   } else if (
+    phase === "RUNNING" && liveGate && source && source.status == null
+  ) {
+    starting = backupV2PruneStarting(liveGate, now, source);
+  } else if (
     phase === "RUNNING" && liveGate?.state === "ACTIVE" &&
     source?.unit === "RUNNING" && source.sourceBootId === gate.sourceBootId
   ) {
@@ -351,14 +356,18 @@ export function assessBackupV2Retention(
       if (status.phase === "CANCELLATION_BLOCKED") {
         phase = "CANCELLATION_BLOCKED";
       } else if (status.phase === "FAILED") phase = "PARTIAL";
-      else {healthy = status.phase === "PRUNING" &&
-          Date.parse(status.updatedAtUtc) <= now.getTime() &&
+      else {
+        const fresh = Date.parse(status.updatedAtUtc) <= now.getTime() &&
           now.getTime() - Date.parse(status.updatedAtUtc) <= 60_000 &&
           Math.max(
               status.lease.usefulProgressExpiresAtMs,
               status.lease.retryEpisode?.expiresAtMs ?? 0,
               status.lease.transferEpisode?.expiresAtMs ?? 0,
-            ) > status.lease.observedMonotonicMs;}
+            ) > status.lease.observedMonotonicMs;
+        healthy = status.phase === "PRUNING" && fresh;
+        starting = status.phase === "PREFLIGHT" && fresh &&
+          backupV2PruneStarting(liveGate, now, source);
+      }
     } catch { /* Unknown source evidence never proves retention progress. */ }
   }
   return {
@@ -367,7 +376,7 @@ export function assessBackupV2Retention(
     ...(phase === "COMPLETE" && healthy ? {} : backblazeReportExplanation(
       phase === "CANCELLATION_BLOCKED"
         ? "B2_RETENTION_CUSTODY_UNPROVED"
-        : healthy || phase === "REQUESTED" || phase === "SETTLED"
+        : healthy || starting || phase === "REQUESTED" || phase === "SETTLED"
         ? "B2_RETENTION_RECONCILIATION_PENDING"
         : "B2_RETENTION_STATUS_UNPROVED",
     )),
