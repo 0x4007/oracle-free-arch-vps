@@ -3254,6 +3254,38 @@ export function backupV2PruneStarting(
         isDeepStrictEqual(observed.identity, gate.custody));
 }
 
+/** One acceptance rule for scheduled control and the independent watchdog.
+ * A fresh startup status may be pending without a useful-progress lease only
+ * when the recorded dispatch names this gate and remains inside its window. */
+export function backupV2RetentionProgress(
+  status: BackupV2Status,
+  gate: BackupV2Gate,
+  now: Date,
+  observed: BackupV2ControllerObservation,
+  dispatch?: BackupV2PruneDispatch,
+): { fresh: boolean; leased: boolean; starting: boolean; pending: boolean } {
+  const updated = Date.parse(status.updatedAtUtc);
+  const fresh = Number.isFinite(updated) && Math.abs(now.getTime() - updated) <=
+      60_000;
+  const leased = Math.max(
+    status.lease.usefulProgressExpiresAtMs,
+    status.lease.retryEpisode?.expiresAtMs ?? 0,
+    status.lease.transferEpisode?.expiresAtMs ?? 0,
+  ) > status.lease.observedMonotonicMs;
+  const starting = (status.phase === "PREFLIGHT" ||
+    status.phase === "PRUNING") &&
+    dispatch?.gateId === gate.gateId &&
+    backupV2PruneStarting(gate, now, observed, dispatch);
+  return {
+    fresh,
+    leased,
+    starting,
+    pending: fresh && (status.phase === "PREFLIGHT" ||
+      status.phase === "PRUNING") &&
+      (leased || starting),
+  };
+}
+
 export async function readBackupV2RetentionControl(
   privateIO: Pick<PrivateSeam, "read">,
   verifyCatalogOnly = false,
@@ -4770,25 +4802,15 @@ export async function runBackupV2RetentionCycle(
       return block("SOURCE_STATUS_CANCELLATION_BLOCKED");
     }
     if (status.finishedAtUtc === null) {
-      const fresh =
-        Math.abs(deps.now().getTime() - Date.parse(status.updatedAtUtc)) <=
-          60_000;
-      const leased = Math.max(
-        status.lease.usefulProgressExpiresAtMs,
-        status.lease.retryEpisode?.expiresAtMs ?? 0,
-        status.lease.transferEpisode?.expiresAtMs ?? 0,
-      ) >
-        status.lease.observedMonotonicMs;
-      const starting = (status.phase === "PREFLIGHT" ||
-        status.phase === "PRUNING") &&
-        current.dispatch?.gateId === current.gate.gateId &&
-        backupV2PruneStarting(
+      return report(
+        backupV2RetentionProgress(
+          status,
           current.gate,
           deps.now(),
           observed,
           current.dispatch,
-        );
-      return report(fresh && (leased || starting));
+        ).pending,
+      );
     }
     if (["RUNNING", "STARTING"].includes(observed.unit)) return report(true);
     if (!observed.resultBytes || !observed.nativeCustodySha256) {

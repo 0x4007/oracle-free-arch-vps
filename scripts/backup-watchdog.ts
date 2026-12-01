@@ -38,6 +38,7 @@ import {
   type BackupV2ControllerState,
   type BackupV2PruneDispatch,
   backupV2PruneStarting,
+  backupV2RetentionProgress,
   normalizeBackupV2ControllerState,
   observeBackupV2Source,
   readBackupRuntimeGate,
@@ -276,9 +277,10 @@ export function assessBackupV2Retention(
   now: Date,
   value: unknown,
   source?: BackupV2ControllerObservation,
-): WatchdogAssessment {
+): WatchdogAssessment & { retentionTransactionId?: string } {
   let stage: "PLAN" | "EXECUTE", phase: string, gate: BackupV2Gate;
   let dispatch: BackupV2PruneDispatch | undefined;
+  let transactionId: string | undefined;
   const envelope = validateBackupV2RequestEnvelope(envelopeInput);
   let control: Record<string, unknown>;
   try {
@@ -336,6 +338,9 @@ export function assessBackupV2Retention(
         dispatchedAtUtc: saved.dispatchedAtUtc,
       };
     }
+    transactionId = typeof input.transactionId === "string"
+      ? input.transactionId
+      : undefined;
     stage = input.stage as "PLAN" | "EXECUTE";
     phase = liveGate?.state === "CANCELLATION_BLOCKED" ||
         gate.state === "CANCELLATION_BLOCKED"
@@ -381,11 +386,13 @@ export function assessBackupV2Retention(
         state: "ACTIVE",
         custody: source.identity,
       });
-      const fresh = Date.parse(status.updatedAtUtc) <= now.getTime() &&
-        now.getTime() - Date.parse(status.updatedAtUtc) <= 60_000;
-      starting = status.phase === "PREFLIGHT" && fresh &&
-        dispatch?.gateId === liveGate.gateId &&
-        backupV2PruneStarting(liveGate, now, source, dispatch);
+      starting = backupV2RetentionProgress(
+        status,
+        liveGate,
+        now,
+        source,
+        dispatch,
+      ).pending;
     } catch { /* Unknown source evidence never proves retention progress. */ }
   } else if (
     phase === "RUNNING" && liveGate?.state === "ACTIVE" &&
@@ -398,22 +405,23 @@ export function assessBackupV2Retention(
         phase = "CANCELLATION_BLOCKED";
       } else if (status.phase === "FAILED") phase = "PARTIAL";
       else {
-        const fresh = Date.parse(status.updatedAtUtc) <= now.getTime() &&
-          now.getTime() - Date.parse(status.updatedAtUtc) <= 60_000 &&
-          Math.max(
-              status.lease.usefulProgressExpiresAtMs,
-              status.lease.retryEpisode?.expiresAtMs ?? 0,
-              status.lease.transferEpisode?.expiresAtMs ?? 0,
-            ) > status.lease.observedMonotonicMs;
-        healthy = status.phase === "PRUNING" && fresh;
-        starting = status.phase === "PREFLIGHT" && fresh &&
-          backupV2PruneStarting(liveGate, now, source, dispatch);
+        const progress = backupV2RetentionProgress(
+          status,
+          liveGate,
+          now,
+          source,
+          dispatch,
+        );
+        healthy = status.phase === "PRUNING" && progress.leased &&
+          progress.pending;
+        starting = progress.pending && !healthy;
       }
     } catch { /* Unknown source evidence never proves retention progress. */ }
   }
   return {
     status: `B2_RETENTION_${stage}_${phase}`,
     healthy,
+    ...(transactionId ? { retentionTransactionId: transactionId } : {}),
     ...(phase === "COMPLETE" && healthy ? {} : backblazeReportExplanation(
       phase === "CANCELLATION_BLOCKED"
         ? "B2_RETENTION_CUSTODY_UNPROVED"
@@ -440,6 +448,34 @@ export function retainFreshHealthyMaintenance(
     previous.retentionTransactionId === assessed.retentionTransactionId &&
     Number.isFinite(observed) && now.getTime() >= observed &&
     now.getTime() - observed <= WATCHDOG_MAINTENANCE_FRESH_MS;
+}
+
+/** The production watchdog update rule for one maintenance stream. */
+export function assessBackblazeMaintenanceUpdate(
+  envelope: BackupV2RequestEnvelope,
+  gate: BackupV2Gate,
+  now: Date,
+  retention: unknown,
+  source: BackupV2ControllerObservation | undefined,
+  previous: BackblazeMaintenanceResult | undefined,
+): BackblazeMaintenanceResult | undefined {
+  const assessed = assessBackupV2Retention(
+    envelope,
+    gate,
+    now,
+    retention,
+    source,
+  );
+  const live: BackblazeMaintenanceResult = {
+    ...assessed,
+    observedAtUtc: now.toISOString(),
+  };
+  if (
+    retainFreshHealthyMaintenance(previous, live, source !== undefined, now)
+  ) {
+    return undefined;
+  }
+  return assessed.healthy || !previous || previous.healthy ? live : undefined;
 }
 
 /** Only fresh alarms for the currently observed source invocation affect alerts. */
@@ -776,26 +812,15 @@ export async function main(invocationId?: string): Promise<void> {
       const observedNow = new Date();
       if (gate?.schemaVersion === 2 && gate.kind === "prune") {
         const key = catalogMaintenance ? "catalog" : "retention";
-        const assessed = assessBackupV2Retention(
+        const update = assessBackblazeMaintenanceUpdate(
           gate.envelope,
           gate,
           observedNow,
           retention,
           source,
+          maintenance[key],
         );
-        const live: BackblazeMaintenanceResult = {
-          ...assessed,
-          observedAtUtc: observedNow.toISOString(),
-        };
-        const previous = maintenance[key];
-        if (
-          !retainFreshHealthyMaintenance(
-            previous,
-            live,
-            source !== undefined,
-            observedNow,
-          ) && (assessed.healthy || !previous || previous.healthy)
-        ) maintenance[key] = live;
+        if (update) maintenance[key] = update;
       }
       const accepted = acceptedBackupRuntimeCapture(
         state,

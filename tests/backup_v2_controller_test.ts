@@ -3368,55 +3368,54 @@ function retentionCycleFixture(control: BackupV2RetentionControl) {
 }
 
 Deno.test("retention startup status without useful progress is pending inside dispatch grace", async () => {
-  const control = runningRetentionControl();
-  const cycle = retentionCycleFixture(control);
-  const observed = observation(control.gate);
-  observed.status = {
-    ...status(control.gate, "PREFLIGHT"),
-    lease: {
-      observedMonotonicMs: 10,
-      usefulProgressAtMs: 0,
-      usefulProgressExpiresAtMs: 0,
-      retryEpisode: null,
-    },
-  };
-  const f = fixture();
-  f.live = control.gate;
-  const caps = {
-    ...f.deps,
-    observe: async () => structuredClone(observed),
-    acknowledge: async () => {},
-  } as BackupV2ControllerCapabilities;
-  const pending = await runBackupV2RetentionCycle(
-    cycle.state,
-    cycle.pi,
-    caps,
-    "scheduled",
-    {
+  for (const phase of ["PREFLIGHT", "PRUNING"] as const) {
+    const control = runningRetentionControl();
+    const cycle = retentionCycleFixture(control);
+    const observed = observation(control.gate);
+    observed.status = {
+      ...status(control.gate, phase),
+      lease: {
+        observedMonotonicMs: 10,
+        usefulProgressAtMs: 0,
+        usefulProgressExpiresAtMs: 0,
+        retryEpisode: null,
+      },
+    };
+    const f = fixture();
+    f.live = control.gate;
+    const caps = {
+      ...f.deps,
+      observe: async () => structuredClone(observed),
+      acknowledge: async () => {},
+    } as BackupV2ControllerCapabilities;
+    const io = {
       proveIdle: async () => {},
       installRuntime: async () => {},
       readPlan: async () => {},
-    },
-  );
-  assert(pending?.healthy);
-  equal(pending?.status, "B2_RETENTION_PLAN_RUNNING");
-  equal(pending?.reason, "B2_RETENTION_RECONCILIATION_PENDING");
-  assert(!backupRetentionAlert(pending));
-  cycle.setNow(new Date(Date.parse(END) + 300_001));
-  const expired = await runBackupV2RetentionCycle(
-    cycle.state,
-    cycle.pi,
-    caps,
-    "scheduled",
-    {
-      proveIdle: async () => {},
-      installRuntime: async () => {},
-      readPlan: async () => {},
-    },
-  );
-  assert(expired && !expired.healthy);
-  equal(expired.reason, "B2_RETENTION_STATUS_UNPROVED");
-  assert(backupRetentionAlert(expired));
+    };
+    const pending = await runBackupV2RetentionCycle(
+      cycle.state,
+      cycle.pi,
+      caps,
+      "scheduled",
+      io,
+    );
+    assert(pending?.healthy);
+    equal(pending?.status, "B2_RETENTION_PLAN_RUNNING");
+    equal(pending?.reason, "B2_RETENTION_RECONCILIATION_PENDING");
+    assert(!backupRetentionAlert(pending));
+    cycle.setNow(new Date(Date.parse(END) + 300_001));
+    const expired = await runBackupV2RetentionCycle(
+      cycle.state,
+      cycle.pi,
+      caps,
+      "scheduled",
+      io,
+    );
+    assert(expired && !expired.healthy);
+    equal(expired.reason, "B2_RETENTION_STATUS_UNPROVED");
+    assert(backupRetentionAlert(expired));
+  }
 });
 
 Deno.test("one unproved retention observation is pending and a second alerts", async () => {
