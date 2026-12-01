@@ -75,6 +75,7 @@ import { backupV2SourceConfigSha256 } from "./backup-v2-metadata.ts";
 import {
   assertBackblazeLaunchAllowed,
   type BackupControllerGate,
+  GATE_BACKUP_CGROUP_ROOT,
   GATE_BACKUP_SLICE,
   GATE_OWNER,
   GATE_REMOTE_HOST,
@@ -267,6 +268,23 @@ type BackupV2StopProof = {
     code: 0;
   };
 };
+export interface BackupV2PruneDispatch {
+  gateId: string;
+  dispatchedAtUtc: string;
+}
+type BackupV2PruneRetirement = {
+  schemaVersion: 1;
+  format: "backup-v2-prune-retirement";
+  gateId: string;
+  jobId: string;
+  transactionId: string;
+  unitName: string;
+  invocationId: string;
+  sourceBootId: string;
+  requestSha256: string;
+  stopProofSha256: string;
+  retiredAtUtc: string;
+};
 export interface BackupV2ControllerCapabilities {
   now(): Date;
   log(message: string): void;
@@ -307,6 +325,8 @@ export interface BackupV2ControllerCapabilities {
       gate: BackupV2Gate,
       status: BackupV2Status,
     ): Promise<BackupV2TerminalFailure | null>;
+    /** Positive proof that the exact manager entry and job are absent. */
+    absent(gate: BackupV2Gate): Promise<boolean>;
     settle(gate: BackupV2Gate, failure: BackupV2TerminalFailure): Promise<void>;
     proved(gate: BackupV2Gate, status: BackupV2Status): Promise<boolean>;
     retire(gate: BackupV2Gate): Promise<void>;
@@ -729,6 +749,27 @@ async function inspectBackupV2TerminalFailure(
   };
 }
 
+/** Positive proof that no loaded manager entry or queued job remains for the
+ * exact unit. This is deliberately stricter than observing a stopped unit as
+ * ABSENT: a loaded failed entry still fences the next source admission. */
+async function backupV2ManagerAbsent(
+  remote: Pick<RemoteSeam, "root">,
+  gate: BackupV2Gate,
+): Promise<boolean> {
+  const script = [
+    "set -euo pipefail",
+    'test "$(cat /proc/sys/kernel/random/boot_id)" = ' +
+    shellQuote(gate.sourceBootId),
+    "unit=" + shellQuote(gate.unitName),
+    'loaded=$(systemctl list-units --all --type=service --plain --no-legend --no-pager -- "$unit")',
+    'test -z "$loaded"',
+    "jobs=$(systemctl list-jobs --no-legend --plain --no-pager)",
+    'case "$jobs" in *"$unit"*) exit 1 ;; esac',
+  ].join("\n");
+  const result = await remote.root(script);
+  return result.code === 0 && result.stdout === "" && result.stderr === "";
+}
+
 function checkFailureBinding(
   state: BackupV2ControllerState,
   binding: BackupV2FailureRecoveryBinding,
@@ -748,20 +789,28 @@ function checkFailureBinding(
   return { gate, status };
 }
 
-function exactFailureStop(gate: BackupV2Gate, saved?: BackupV2StopProof) {
+function exactCancellationStop(gate: BackupV2Gate, saved?: BackupV2StopProof) {
   const stop = saved?.exactStop;
+  const proof = saved?.proof, tree = proof?.tree;
   return Boolean(
-    gate.custody && saved?.cancellation && stop?.completed === true &&
+    gate.custody && saved?.cancellation === true && stop?.completed === true &&
       stop.code === 0 && stop.invocationId === gate.custody.invocationId &&
       stop.unitName === gate.unitName &&
       stop.sourceBootId === gate.sourceBootId &&
-      isDeepStrictEqual(saved.gate, gate) &&
-      saved.proof.sourceBootId === gate.sourceBootId &&
-      saved.proof.unit === "FAILED" &&
-      isDeepStrictEqual(saved.proof.identity, gate.custody) &&
-      saved.proof.tree?.mainPid === 0 && saved.proof.tree.controlPid === 0 &&
-      isDeepStrictEqual(saved.proof.tree.identity, gate.custody),
+      isDeepStrictEqual(saved.gate, gate) && proof && tree &&
+      proof.sourceBootId === gate.sourceBootId &&
+      ["RUNNING", "STARTING", "EXITED", "FAILED"].includes(proof.unit) &&
+      isDeepStrictEqual(proof.identity, gate.custody) &&
+      isDeepStrictEqual(tree.identity, gate.custody) &&
+      [0, gate.custody.mainPid].includes(tree.mainPid) &&
+      (!["RUNNING", "STARTING"].includes(proof.unit) ||
+        tree.mainPid === gate.custody.mainPid),
   );
+}
+
+function exactFailureStop(gate: BackupV2Gate, saved?: BackupV2StopProof) {
+  return exactCancellationStop(gate, saved) && saved?.proof.unit === "FAILED" &&
+    saved.proof.tree?.mainPid === 0 && saved.proof.tree.controlPid === 0;
 }
 
 function logCancellationBlocked(
@@ -2231,21 +2280,26 @@ export function backupV2RuntimeLeaseCleanupProgram(
 export function backupV2ObservationProgram(
   gateInput: BackupV2Gate,
   options: BackupV2KernelObservationOptions = {},
-  readOnly = false,
+  readOnly: boolean | "failed-prune" = false,
 ): string {
   const gate = validateBackupV2Gate(gateInput);
+  if (readOnly === "failed-prune" && (gate.kind !== "prune" || !gate.custody)) {
+    fail();
+  }
   const readOnlyCustody = readOnly
     ? `
-const isUnloaded = async () => {
+const allowLoadedFailure = ${readOnly === "failed-prune"};
+const isSettledManager = async () => {
   const answer = await realBackupV2KernelCommand("/usr/bin/systemctl", [
     "show", gate.unitName, "--all", "--no-pager",
-    "--property=LoadState,MainPID,ControlPID,ControlGroup,InvocationID,Job"
+    "--property=LoadState,ActiveState,SubState,MainPID,ControlPID,ControlGroup,InvocationID,Job"
   ]);
   const properties = answer.stdout.trimEnd().split("\\n");
-  return [0, 1].includes(answer.code) && [
-    "LoadState=not-found", "MainPID=0", "ControlPID=0",
-    "ControlGroup=", "InvocationID=", "Job="
-  ].every(property => properties.includes(property));
+  if (!["MainPID=0", "ControlPID=0", "Job="].every(property => properties.includes(property))) return false;
+  if ([0, 1].includes(answer.code) && ["LoadState=not-found", "ControlGroup=", "InvocationID="].every(property => properties.includes(property))) return true;
+  return allowLoadedFailure && answer.code === 0 && answer.stderr === "" &&
+    ["LoadState=loaded", "ActiveState=failed", "SubState=failed", "InvocationID=" + gate.custody.invocationId].every(property => properties.includes(property)) &&
+    (properties.includes("ControlGroup=") || properties.includes("ControlGroup=" + gate.custody.cgroup));
 };
 const observeReadOnly = async (command, args) => {
   if (command !== "/bin/sh") return await realBackupV2KernelCommand(command, args);
@@ -2294,7 +2348,7 @@ const observeReadOnly = async (command, args) => {
   }
   return {code: active || deleted ? 1 : 0, stdout: "", stderr: ""};
 };
-if (!await isUnloaded()) throw Error("Exact source unit is still loaded");
+if (!await isSettledManager()) throw Error("Exact terminal source manager unproved");
 `
     : "";
   return `
@@ -2310,7 +2364,7 @@ const observed=await observeBackupV2Kernel(gate,${
   },options);
 ${
     readOnly
-      ? 'if (!await isUnloaded()) throw Error("Source unit changed");'
+      ? 'if (!await isSettledManager()) throw Error("Source unit changed");'
       : ""
   }
 const read=async(path,limit)=>{try{const info=await Deno.lstat(path);if(!info.isFile||info.isSymlink||info.uid!==0||info.nlink!==1||(info.mode&511)!==384||info.size>limit)throw Error("Unsafe artifact");const bytes=await Deno.readFile(path),after=await Deno.lstat(path);if(bytes.length!==info.size||info.dev!==after.dev||info.ino!==after.ino||info.size!==after.size)throw Error("Changed artifact");return bytes;}catch(e){if(e instanceof Deno.errors.NotFound)return null;throw e;}};
@@ -2327,13 +2381,13 @@ export async function observeBackupV2Source(
   gate: BackupV2Gate,
   remote: Pick<RemoteSeam, "root"> = realRemoteSeam(realRemoteRunner),
   options: BackupV2KernelObservationOptions = {},
-  readOnly = false,
+  readOnly: boolean | "failed-prune" = false,
 ): Promise<BackupV2ControllerObservation> {
   const result = await remote.root(
     backupV2RemoteProgram(
       gate.envelope.request.jobId,
       backupV2ObservationProgram(gate, options, readOnly),
-      readOnly,
+      Boolean(readOnly),
     ),
   );
   if (
@@ -2831,6 +2885,9 @@ export function realBackupV2ControllerCapabilities(
         }
         return await inspectBackupV2TerminalFailure(deps.remote, gate, status);
       },
+      async absent(gate) {
+        return await backupV2ManagerAbsent(deps.remote, gate);
+      },
       async settle(gate, failure) {
         const path = pathForClear(gate);
         const saved = await deps.private.read<StopProof>(path);
@@ -3034,6 +3091,7 @@ export interface BackupV2RetentionControl {
   retryInterrupted?: boolean;
   plannedResult?: BackupV2PruneWorkerResult;
   cancellationBlockedReason?: BackupV2CancellationBlockedReason;
+  dispatch?: BackupV2PruneDispatch;
 }
 
 type RetiredRestic = NonNullable<
@@ -3123,6 +3181,30 @@ export function backupV2RetentionNeedsReconcile(
   return !["PLAN_ONLY", "PLAN_BLOCKED", "COMPLETE"].includes(control.phase);
 }
 
+export function backupV2PruneStarting(
+  gate: BackupV2Gate,
+  now: Date,
+  observed: BackupV2ControllerObservation,
+  dispatch?: BackupV2PruneDispatch,
+): boolean {
+  const startedAt = Date.parse(
+    dispatch?.gateId === gate.gateId
+      ? dispatch.dispatchedAtUtc
+      : gate.createdAtUtc,
+  );
+  const age = now.getTime() - startedAt;
+  return gate.kind === "prune" && Number.isFinite(startedAt) && age >= 0 &&
+    age <= 300_000 &&
+    observed.sourceBootId === gate.sourceBootId &&
+    ["STARTING", "RUNNING"].includes(observed.unit) &&
+    (observed.identity === null ||
+      observed.identity.unitName === gate.unitName &&
+        observed.identity.cgroup ===
+          `${GATE_BACKUP_CGROUP_ROOT}/${gate.unitName}`) &&
+    (gate.state === "PENDING" || gate.state === "ACTIVE" &&
+        isDeepStrictEqual(observed.identity, gate.custody));
+}
+
 export async function readBackupV2RetentionControl(
   privateIO: Pick<PrivateSeam, "read">,
   verifyCatalogOnly = false,
@@ -3162,6 +3244,15 @@ export async function readBackupV2RetentionControl(
     updatedAtUtc: pending.updatedAtUtc,
   }, pending);
   same(gate.envelope, control.settings.envelope);
+  if (control.dispatch !== undefined) {
+    const dispatch = record(control.dispatch, ["gateId", "dispatchedAtUtc"]);
+    if (
+      dispatch.gateId !== gate.gateId ||
+      typeof dispatch.dispatchedAtUtc !== "string" ||
+      new Date(dispatch.dispatchedAtUtc).toISOString() !==
+        dispatch.dispatchedAtUtc
+    ) fail();
+  }
   retentionTransactionPath(control.input.transactionId, "plan");
   if (
     verifyCatalogOnly !== (control.input.snapshot.verifyCatalogOnly === true)
@@ -3176,6 +3267,237 @@ export async function readBackupV2RetentionControl(
     (!control.result || !/^[a-f0-9]{64}$/.test(control.resultSha256 ?? ""))
   ) fail();
   return control;
+}
+
+function failedPruneStatus(value: unknown, gate: BackupV2Gate) {
+  if (value == null) return null;
+  const status = validateBackupV2Status(value, gate);
+  return status.phase === "FAILED" || status.phase === "CANCELLATION_BLOCKED"
+    ? status
+    : null;
+}
+
+async function blockedPruneFailure(
+  control: BackupV2RetentionControl | undefined,
+  privateIO: Pick<PrivateSeam, "read">,
+) {
+  if (
+    control?.phase !== "PLAN_BLOCKED" || control.input.stage !== "PLAN" ||
+    control.result !== null
+  ) return null;
+  const gate = control.gate;
+  if (!gate.custody) fail();
+  const saved = await privateIO.read<BackupV2StopProof>(proofPath(gate));
+  // Historical controls without a receipt use ordinary source-idle admission.
+  if (saved === undefined) return null;
+  if (!exactCancellationStop(gate, saved) || saved.artifacts !== undefined) {
+    fail();
+  }
+  const status = failedPruneStatus(saved.proof.status, gate);
+  if (saved.proof.unit === "FAILED" && status) {
+    if (
+      !exactFailureStop(gate, saved) ||
+      saved.failure !== undefined && !saved.failure
+    ) fail();
+    return { gate, saved, status, transactionId: control.input.transactionId };
+  }
+  // A generic exact stop still needs independent idle admission. A claimed
+  // terminal failure requires its corresponding failed manager and status.
+  if (saved.failure !== undefined) fail();
+  return null;
+}
+
+const pruneRetirementPath = (gate: BackupV2Gate) =>
+  `${PIP_JOB_EVIDENCE_PATH}/${gate.envelope.request.jobId}/v2-${gate.gateId}-${gate.custody?.invocationId}-prune-retired.json`;
+
+function validatePruneRetirement(
+  value: unknown,
+  control: BackupV2RetentionControl,
+  gate: BackupV2Gate,
+  stopProofSha256: string,
+): void {
+  const r = record(value, [
+    "schemaVersion",
+    "format",
+    "gateId",
+    "jobId",
+    "transactionId",
+    "unitName",
+    "invocationId",
+    "sourceBootId",
+    "requestSha256",
+    "stopProofSha256",
+    "retiredAtUtc",
+  ]);
+  if (
+    r.schemaVersion !== 1 || r.format !== "backup-v2-prune-retirement" ||
+    r.gateId !== gate.gateId || r.jobId !== gate.envelope.request.jobId ||
+    r.transactionId !== control.input.transactionId ||
+    r.unitName !== gate.unitName ||
+    r.invocationId !== gate.custody?.invocationId ||
+    r.sourceBootId !== gate.sourceBootId ||
+    r.requestSha256 !== gate.envelope.requestSha256 ||
+    r.stopProofSha256 !== stopProofSha256 ||
+    typeof r.retiredAtUtc !== "string" ||
+    new Date(r.retiredAtUtc).toISOString() !== r.retiredAtUtc
+  ) fail();
+}
+
+/** A proved retirement is historical evidence. Later dispatches must not
+ * re-prove its old boot or invocation before ordinary source admission. */
+async function pruneRetirementProved(
+  control: BackupV2RetentionControl | undefined,
+  privateIO: Pick<PrivateSeam, "read">,
+): Promise<boolean> {
+  if (
+    control?.phase !== "PLAN_BLOCKED" || control.input.stage !== "PLAN" ||
+    control.result !== null
+  ) return false;
+  const gate = control.gate;
+  if (!gate.custody) fail();
+  const receipt = await privateIO.read<unknown>(pruneRetirementPath(gate));
+  if (receipt === undefined) return false;
+  const proof = await privateIO.read<BackupV2StopProof>(proofPath(gate));
+  if (
+    !proof || !proof.failure || proof.cancellation !== true ||
+    proof.artifacts !== undefined || !exactFailureStop(gate, proof)
+  ) fail();
+  validatePruneRetirement(
+    receipt,
+    control,
+    gate,
+    backupV2ArtifactSha256(backupV2ArtifactBytes(proof)),
+  );
+  return true;
+}
+
+async function recordPruneRetirement(
+  failure: NonNullable<Awaited<ReturnType<typeof blockedPruneFailure>>>,
+  privateIO: Pick<PrivateSeam, "read" | "write">,
+  now: Date,
+): Promise<void> {
+  const { gate, transactionId } = failure;
+  if (!gate.custody) fail();
+  const proof = await privateIO.read<BackupV2StopProof>(proofPath(gate));
+  if (!proof || !proof.failure || !exactFailureStop(gate, proof)) fail();
+  const receipt: BackupV2PruneRetirement = {
+    schemaVersion: 1,
+    format: "backup-v2-prune-retirement",
+    gateId: gate.gateId,
+    jobId: gate.envelope.request.jobId,
+    transactionId,
+    unitName: gate.unitName,
+    invocationId: gate.custody.invocationId,
+    sourceBootId: gate.sourceBootId,
+    requestSha256: gate.envelope.requestSha256,
+    stopProofSha256: backupV2ArtifactSha256(backupV2ArtifactBytes(proof)),
+    retiredAtUtc: now.toISOString(),
+  };
+  await privateIO.write(pruneRetirementPath(gate), receipt);
+}
+
+async function retireBlockedPrune(
+  failure: NonNullable<Awaited<ReturnType<typeof blockedPruneFailure>>>,
+  caps: BackupV2ControllerCapabilities,
+  privateIO: Pick<PrivateSeam, "read" | "write">,
+): Promise<boolean> {
+  if (await caps.gate.read() !== null) return false;
+  const { gate, status } = failure;
+  if (
+    !await caps.failure.proved(gate, status) &&
+    !await caps.failure.adopt(gate, status)
+  ) {
+    return false;
+  }
+  await caps.failure.retire(gate);
+  await recordPruneRetirement(failure, privateIO, caps.now());
+  return true;
+}
+
+export interface BackupV2PruneRecoveryBinding
+  extends Omit<BackupV2FailureRecoveryBinding, "kind"> {
+  transactionId: string;
+}
+
+/** A staged release can prove and retire the exact failed PLAN before the
+ * general source-idle preflight. Use the original immutable source observer. */
+export async function recoverBackupV2PrunePlan(
+  binding: BackupV2PruneRecoveryBinding,
+  apply: boolean,
+): Promise<"B2_FAILED_PRUNE_BINDING_PROVED" | "B2_FAILED_PRUNE_RETIRED"> {
+  if (await Deno.realPath(".") !== PI_CONTROLLER_CWD) fail();
+  const deps = realPiDeps();
+  if (!apply) return await reconcileBackupV2PrunePlan(binding, deps);
+  const { realBackupV2BridgeRuntime } = await import(
+    "./backup-v2-bridge-runtime.ts"
+  );
+  const caps = realBackupV2ControllerCapabilities(
+    deps,
+    realBackupV2BridgeRuntime(deps),
+  );
+  return await reconcileBackupV2PrunePlan(binding, deps, caps);
+}
+
+/** A preview requires no Pi lock. Applying repeats that proof under the
+ * controller lock before the exact terminal retirement can run. */
+export async function reconcileBackupV2PrunePlan(
+  binding: BackupV2PruneRecoveryBinding,
+  deps: Pick<PiDeps, "private" | "remote" | "lock">,
+  caps?: BackupV2ControllerCapabilities,
+): Promise<"B2_FAILED_PRUNE_BINDING_PROVED" | "B2_FAILED_PRUNE_RETIRED"> {
+  const preview = async () => {
+    const control = await readBackupV2RetentionControl(deps.private);
+    const catalog = await readBackupV2RetentionControl(deps.private, true);
+    const failure = await blockedPruneFailure(control, deps.private);
+    if (
+      !failure || control?.input.transactionId !== binding.transactionId ||
+      catalog && backupV2RetentionNeedsReconcile(catalog) ||
+      await readBackupRuntimeGate(deps.private) !== null
+    ) fail();
+    const { gate, saved, status } = failure;
+    if (
+      gate.envelope.request.jobId !== binding.jobId ||
+      gate.envelope.request.sourceRevision !== binding.sourceRevision ||
+      gate.envelope.requestSha256 !== binding.requestSha256 ||
+      gate.gateId !== binding.gateId ||
+      gate.custody?.invocationId !== binding.invocationId || !saved.exactStop
+    ) fail();
+    const loaded = await inspectBackupV2TerminalFailure(
+      deps.remote,
+      gate,
+      status,
+    );
+    if (saved.failure && loaded) same(saved.failure, loaded);
+    const evidence = loaded ?? saved.failure;
+    if (!evidence || evidence.statusSha256 !== failureStatusHash(status)) {
+      fail();
+    }
+    const current = await observeBackupV2Source(gate, deps.remote, {
+      expectedCustodySha256: evidence.nativeCustodySha256,
+      cancellationStopProof: {
+        gate,
+        observation: saved.proof as BackupV2KernelObservation,
+        exactStop: saved.exactStop,
+      },
+    }, loaded ? "failed-prune" : true);
+    if (
+      current.unit !== "ABSENT" || !backupV2TreeSettled(gate, current, true) ||
+      !matchesBackupV2Failure(gate, current, evidence)
+    ) fail();
+    same(await readBackupRuntimeGate(deps.private), null);
+    same(await readBackupV2RetentionControl(deps.private), control);
+    same(await deps.private.read<BackupV2StopProof>(proofPath(gate)), saved);
+    return failure;
+  };
+  if (!caps) {
+    await preview();
+    return "B2_FAILED_PRUNE_BINDING_PROVED";
+  }
+  return await deps.lock(CONTROLLER_LOCK_PATH, async () => {
+    const failure = await preview();
+    if (!await retireBlockedPrune(failure, caps, deps.private)) fail();
+    return "B2_FAILED_PRUNE_RETIRED" as const;
+  });
 }
 
 function newPruneGate(settings: MaintenanceSettings, now: Date): BackupV2Gate {
@@ -4050,16 +4372,20 @@ export async function runBackupV2RetentionCycle(
   if (!control || !backupV2RetentionNeedsReconcile(control)) {
     if (live !== null) return null;
     if (!planOnly && control?.phase !== "PLAN_BLOCKED") {
-      const priorPlanAt = Date.parse(
-        control?.input.snapshot.plannedAtUtc ?? "",
-      );
-      // An empty plan can become actionable when a settled upload ages out.
-      // Reuse a completed same-job plan until the grace interval advances.
-      const graceElapsed = state.job?.phase === "FAILED" &&
-        deps.now().getTime() - priorPlanAt >=
+      if (control?.anchor === anchor) {
+        const prior = control.plannedResult ?? control.result;
+        const unaccepted = prior &&
+          validateRetentionSummary(prior.summary).categories.UNACCEPTED_V2;
+        const pendingAge = state.job?.phase === "FAILED" ||
+          unaccepted && unaccepted.objects > unaccepted.plannedObjects;
+        // Refresh a settled plan with young unaccepted uploads even if the
+        // next capture succeeded. Keep the existing bounded FAILED refresh.
+        const graceElapsed = deps.now().getTime() -
+            Date.parse(control.input.snapshot.plannedAtUtc) >=
           options.policy.orphanGraceHours * 3_600_000;
-      if (control?.anchor === anchor && !graceElapsed) {
-        return retentionReport(control, deps, true);
+        if (!pendingAge || !graceElapsed) {
+          return retentionReport(control, deps, true);
+        }
       }
       if (!state.catalog.length) return null;
     }
@@ -4128,6 +4454,7 @@ export async function runBackupV2RetentionCycle(
     delete current.resultSha256;
     delete current.cancellationBlockedReason;
     delete current.retryInterrupted;
+    delete current.dispatch;
     current.phase = "REQUESTED";
     current.input = {
       ...input,
@@ -4156,8 +4483,47 @@ export async function runBackupV2RetentionCycle(
     }
     if (live !== null) {
       same(validateBackupV2Gate(live), current.gate);
-      const settled = await caps.cancel(current.gate);
-      if (settled !== "SETTLED") return block(settled.reason);
+      const expectedFailure = current.cancellationBlockedReason ===
+        "SOURCE_STATUS_CANCELLATION_BLOCKED";
+      const observed = await caps.observe(current.gate);
+      if (observed.sourceBootId === null) return report();
+      if (observed.sourceBootId !== current.gate.sourceBootId) {
+        return block("SOURCE_BOOT_CHANGED");
+      }
+      if (observed.identity) same(observed.identity, current.gate.custody);
+      const status = failedPruneStatus(observed.status, current.gate);
+      if (expectedFailure || status) {
+        // The finite source lease owns the fail-stop. Preserve this gate
+        // until the pinned manager and failure artifacts prove its exit.
+        if (
+          !status || observed.resultBytes !== null ||
+          !["FAILED", "ABSENT"].includes(observed.unit)
+        ) return report();
+        const failure = await caps.failure.inspect(current.gate, status);
+        if (failure) {
+          await caps.failure.settle(current.gate, failure);
+        } else {
+          // A crash can follow the exact cancellation stop before the gate is
+          // removed. The final CANCELLATION_BLOCKED status then has no failure
+          // receipt. Clear only the exact stop when the manager proves the
+          // unit absent and fresh gate settlement proves the tree and lock are
+          // free. A loaded failed entry still fences the next admission.
+          const saved = await deps.private.read<BackupV2StopProof>(
+            proofPath(current.gate),
+          );
+          if (
+            status.phase !== "CANCELLATION_BLOCKED" ||
+            saved?.cancellation !== true || saved.exactStop === undefined ||
+            saved.failure !== undefined || saved.artifacts !== undefined ||
+            !exactCancellationStop(current.gate, saved) ||
+            !await caps.failure.absent(current.gate) ||
+            !await caps.gate.cleared(current.gate)
+          ) return report();
+        }
+      } else {
+        const settled = await caps.cancel(current.gate);
+        if (settled !== "SETTLED") return block(settled.reason);
+      }
       await caps.gate.replace(current.gate, null);
     } else if (!await caps.gate.cleared(current.gate)) fail();
     if (input.stage === "PLAN") {
@@ -4226,6 +4592,10 @@ export async function runBackupV2RetentionCycle(
     );
     if (live === null) await caps.gate.replace(null, current.gate);
     current.phase = "RUNNING";
+    current.dispatch = {
+      gateId: current.gate.gateId,
+      dispatchedAtUtc: deps.now().toISOString(),
+    };
     await save();
     await launch();
     return await report(true);
@@ -4252,13 +4622,21 @@ export async function runBackupV2RetentionCycle(
         // With no acknowledged invocation, the exact unique unit can be
         // retried after a controller crash preceding the launch.
         await io.proveIdle(deps, state);
+        current.dispatch = {
+          gateId: current.gate.gateId,
+          dispatchedAtUtc: deps.now().toISOString(),
+        };
+        await save();
         await launch();
         return report(true);
       }
       return report(
-        ["STARTING", "RUNNING"].includes(observed.unit) &&
-          deps.now().getTime() - Date.parse(current.gate.createdAtUtc) <=
-            300_000,
+        backupV2PruneStarting(
+          current.gate,
+          deps.now(),
+          observed,
+          current.dispatch,
+        ),
       );
     }
     if (!current.gate.custody) {
@@ -4276,7 +4654,16 @@ export async function runBackupV2RetentionCycle(
       await authorizeCatalogRetirement(deps, caps, current);
     }
     await caps.acknowledge(current.gate);
-    if (!observed.status) return await report(true);
+    if (!observed.status) {
+      return report(
+        backupV2PruneStarting(
+          current.gate,
+          deps.now(),
+          observed,
+          current.dispatch,
+        ),
+      );
+    }
     const status = validateBackupV2Status(observed.status, current.gate);
     if (status.phase === "CANCELLATION_BLOCKED") {
       return block("SOURCE_STATUS_CANCELLATION_BLOCKED");
@@ -4621,6 +5008,34 @@ export async function runBackupV2ControllerCycle(
       "B2_RETENTION_LEGACY_CUSTODY_UNSETTLED",
     );
     return await publishBackup();
+  }
+
+  if (liveGate === null) {
+    // Older controllers could clear a failed PLAN's gate while systemd
+    // retained the failed unit. Retire only its exact proved invocation.
+    for (
+      const [requested, control] of [["verify-catalog", verify], [
+        "scheduled",
+        prune,
+      ]] as const
+    ) {
+      try {
+        if (await pruneRetirementProved(control, deps.private)) continue;
+        const failure = await blockedPruneFailure(control, deps.private);
+        if (
+          failure &&
+          !await retireBlockedPrune(failure, caps, deps.private)
+        ) fail();
+      } catch {
+        await refused(
+          requested,
+          "B2_RETENTION_CUSTODY_UNPROVED",
+          undefined,
+          control?.input.transactionId,
+        );
+        return await publishBackup();
+      }
+    }
   }
 
   // A terminal plan-only or refused transaction cannot keep a due capture

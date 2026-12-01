@@ -2,6 +2,28 @@
 
 Recorded 2026-09-22 for the online Backblaze backup path in this repository. These are implementation decisions made under the owner-controlled [PROJECT-VISION.md](PROJECT-VISION.md) charter. They do not amend, replace, or claim the authority of that charter, which wins on any conflict, and they stay inside the resource-budget and request-transport scope described here.
 
+## Backblaze prune observation, settlement and grace recheck — 2026-12-01
+
+The December 1 PLAN source started at 04:51:30.649 UTC. At 04:51:41.401 UTC it recorded `KERNEL_EVIDENCE_ABSENT` while reading `/proc/2555291/stat`. That PID differed from the bound main PID and from the recorded native backup children. The old observer discarded the entire cgroup census on a disappearing member. Successive short-lived members consumed the bounded attempts. The exact executable at that PID is unknown. A bounded member observation accounts for proved exits without restarting the entire census. Main-process custody, unreadable members and other unknown evidence still require proof within the same budget.
+
+The source reached its runtime lease limit at 04:52:08 UTC. The old controller cleared its gate and recorded `PLAN_BLOCKED`, but the exact failed unit remained loaded and fenced the next admission. A proved terminal PLAN failure now settles its exact invocation and retires the loaded manager entry before the ordinary scheduler starts a fresh plan. An ambiguous EXECUTE remains bound to its original journal. The supervisor can retire the known historical PLAN through the checked staged helper and then run the normal source preflight and deployment. [December 1 retention recovery](BACKUP-REPAIR-RUNBOOK.md#recover-the-december-1-blocked-backblaze-prune)
+
+A complete retention result can have counted unaccepted objects that were too young to plan. For a validated same-anchor result with unaccepted count above planned count, the normal controller rechecks once the original plan time plus the configured grace elapses. The next eligible service dispatch runs a fresh provider plan. The original per-object upload-age, unresolved-intent, accepted-catalog and exact execution checks still apply. A new maintenance anchor can trigger a plan sooner. The resulting deletion counts are maintenance evidence, separate from backup freshness and archive acceptance.
+
+## Prune startup observation and terminal retirement — 2026-12-01
+
+A prune source can publish `PREFLIGHT` before the Pi writes gate custody. The watchdog binds that status to the observed invocation and treats it as reconciliation pending only inside the startup window; it never claims useful progress. The window starts at the recorded dispatch of that gate, not at gate creation; a pending `PREFLIGHT` without a matching dispatch record is unproved, and ordinary polls do not extend it.
+
+An exact cancellation that recorded its stop but crashed before gate removal resumes only when the final status is `CANCELLATION_BLOCKED`, the saved cancellation has no failure receipt, the exact unit has no loaded manager entry or job, and fresh gate settlement proves the tree and lock are free. A loaded failed entry, including one whose systemd result is not a recognized service failure, keeps the gate. It settles as `PLAN_BLOCKED` or `PARTIAL`, never as a successful plan.
+
+A verified failed-plan retirement writes one private receipt bound to the gate, transaction, invocation, original request and stop-proof digest. Later scheduled dispatches use ordinary current-source admission instead of re-proving the old invocation, which may no longer match after a reboot.
+
+## Oracle retry timer after a lost monotonic anchor — 2026-12-01
+
+On December 1, `weekly-backup.timer` showed a zero next monotonic elapse and a Sunday-only next realtime elapse. The installed fragment had the expected New York Sunday trigger and three 15-minute monotonic settings. The service journal showed successful oneshots and continued timer dispatch after earlier gate conditions skipped their start. The last recorded timer dispatch was November 30 at 23:46:14 UTC. The later 23:59:13 UTC start request met the gate skip after Backblaze had entered its worker phase. The origin of the missing loaded timestamps after rearm is unproved.
+
+The generated Oracle timer uses a UTC quarter-hour calendar for the existing recheck and retains the exact approved weekly calendar and startup directives. A persistent timer stamp supplies calendar catch-up. An Oracle service deactivation timestamp is unnecessary for the recurring recheck. Keep the existing B2 gate condition, controller lock, due-period check and durable retry limits. The candidate changes the locally generated Pi fragment through the guarded supervisor procedure. Live acceptance requires a matching loaded calendar and a natural dispatch. The Backblaze timer keeps its existing cadence. [Oracle timer migration](BACKUP-REPAIR-RUNBOOK.md#migrate-the-oracle-retry-timer)
+
 ## Live-root drift and terminal Backblaze retries — 2026-11-30
 
 The owner directed that “a healthy job that is still making progress must not be killed by a wall-clock cap.” The V2 source worker and verifier renew their systemd runtime lease from observed progress. There is no maximum total job age. Both start with a 30-second manager lease and a five-minute startup/useful-progress window. Bounded retry and sealed-transfer episodes cover specific operations. A heartbeat alone cannot keep a stalled workload running. Keep the rolling fail-stop and the existing resource controls.

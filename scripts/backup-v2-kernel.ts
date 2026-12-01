@@ -504,7 +504,8 @@ function result(
   if (value.code !== 0 || value.stderr !== "") {
     const errors = value.stderr.trimEnd().split("\n");
     if (
-      value.code !== 0 && errors.every((line) =>
+      value.code !== 0 &&
+      errors.every((line) =>
         /(?:No such file or directory|No such process)$/.test(line)
       )
     ) {
@@ -780,8 +781,24 @@ export async function backupV2DeletedHandleBytes(
           expectedMain.mainPid,
         );
       }
-      const held = new Map<string, { bytes: number; workspace: boolean }>();
-      for (const current of processes) {
+      const vanished = new Map<number, unknown>();
+      const departed = async (current: number, error: unknown) => {
+        if (
+          !expectedMain || current === expectedMain.mainPid || !absent(error)
+        ) return null;
+        const detail = backupV2KernelObservationFailure(error);
+        if (detail?.pid !== current) return null;
+        if (detail.check === "PROC_STAT") return error;
+        // A closed FD alone does not prove the process has exited.
+        try {
+          await processStat(current, run);
+          return null;
+        } catch (fresh) {
+          if (!absent(fresh)) throw fresh;
+          return fresh;
+        }
+      };
+      const readProcess = async (current: number) => {
         start = undefined;
         const before = await processStat(current, run);
         start = before.start;
@@ -851,9 +868,10 @@ export async function backupV2DeletedHandleBytes(
           if (entries.length > MAX_FDS) fail("BOUNDED");
           return entries;
         }, current);
+        const files: { key: string; bytes: number; workspace: boolean }[] = [];
         if (descriptors.length === 0) {
           await checkProcess();
-          continue;
+          return { start: before.start, files };
         }
         const paths = descriptors.map((fd) => `/proc/${current}/fd/${fd}`);
         const statArgs = ["-L", "--printf=%d:%i:%b:%h:%F\\0", "--", ...paths];
@@ -906,22 +924,84 @@ export async function backupV2DeletedHandleBytes(
               Number(descriptors[index]),
             );
           }
-          const workspace = targets[index].startsWith(directory + "/");
-          const prior = held.get(info.key);
-          held.set(info.key, {
-            bytes: Math.max(
-              info.blocks,
-              first[index].blocks,
-              prior?.bytes ?? 0,
-            ),
-            workspace: workspace || prior?.workspace === true,
+          files.push({
+            key: info.key,
+            bytes: Math.max(info.blocks, first[index].blocks),
+            workspace: targets[index].startsWith(directory + "/"),
           });
+        }
+        return { start: before.start, files };
+      };
+      const samples = new Map<
+        number,
+        Awaited<ReturnType<typeof readProcess>>
+      >();
+      for (const current of processes) {
+        try {
+          samples.set(current, await readProcess(current));
+        } catch (error) {
+          const exit = await departed(current, error);
+          if (!exit) throw error;
+          vanished.set(current, exit);
         }
       }
       const after = await pids(cgroup, run);
-      if (JSON.stringify(after) !== JSON.stringify(processes)) {
+      const remaining = new Set(after);
+      // A listing can race with independent short-lived observers. Retain
+      // complete samples for surviving members and reconcile exact absences
+      // against the second listing. A live new member requires a fresh scan.
+      for (const [current, sample] of samples) {
+        if (remaining.has(current)) continue;
+        if (current === expectedMain?.mainPid) {
+          await atKernelCheck("CGROUP_PROCS", () => fail("CUSTODY"), current);
+        }
+        if (expectedMain) {
+          start = sample.start;
+          try {
+            const live = await processStat(current, run);
+            if (
+              live.start === sample.start &&
+              !inGroup(await processGroup(current, run), cgroup)
+            ) {
+              await atKernelCheck(
+                "PROC_CGROUP",
+                () => fail("CUSTODY"),
+                current,
+              );
+            }
+          } catch (error) {
+            if (!await departed(current, error)) throw error;
+            samples.delete(current);
+            continue;
+          }
+        }
         changed = true;
-        await atKernelCheck("CGROUP_PROCS", () => fail("CUSTODY"));
+        await atKernelCheck("CGROUP_PROCS", () => fail("CUSTODY"), current);
+      }
+      for (const current of after) {
+        if (vanished.has(current)) throw vanished.get(current);
+        if (samples.has(current)) continue;
+        if (expectedMain) {
+          start = undefined;
+          try {
+            await processStat(current, run);
+          } catch (error) {
+            if (await departed(current, error)) continue;
+            throw error;
+          }
+        }
+        changed = true;
+        await atKernelCheck("CGROUP_PROCS", () => fail("CUSTODY"), current);
+      }
+      const held = new Map<string, { bytes: number; workspace: boolean }>();
+      for (const { files } of samples.values()) {
+        for (const { key, bytes, workspace } of files) {
+          const prior = held.get(key);
+          held.set(key, {
+            bytes: Math.max(bytes, prior?.bytes ?? 0),
+            workspace: workspace || prior?.workspace === true,
+          });
+        }
       }
       let workspaceHeldDeletedBytes = 0, sourceHeldDeletedBytes = 0;
       for (const value of held.values()) {

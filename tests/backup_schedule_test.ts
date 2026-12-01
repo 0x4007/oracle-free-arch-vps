@@ -85,8 +85,15 @@ Deno.test("late and early timer invocations retain a due period", () => {
   );
   const timer = backupTimer(schedule, new Date("2026-09-06T08:00:00Z"));
   assert(timer.includes("Persistent=true"));
-  assert(timer.includes("OnStartupSec=15min"));
-  assert(timer.includes("OnUnitInactiveSec=15min"));
+  assert(
+    timer.split("\n").filter((line) => line.startsWith("On")).join("\n") ===
+      [
+        "OnCalendar=Sun *-*-* 04:00:00 America/New_York",
+        "OnStartupSec=15min",
+        "OnBootSec=15min",
+        "OnCalendar=*-*-* *:00/15:00 UTC",
+      ].join("\n"),
+  );
 });
 Deno.test("repeated DST hours share a single maintenance identity", () => {
   const repeated = { ...schedule, hour: 1 };

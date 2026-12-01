@@ -494,6 +494,149 @@ Use this procedure for the settled `job-3d359976-1d47-45ed-9c18-305658fb070c` in
    ' .private/file-backup/controller.json
    ~~~
 
+## Recover the December 1 blocked Backblaze prune
+
+The Oracle pair and Backblaze capture `generation-1e3e32b8-4c3b-46cd-bc14-f2f78af5ab56` already satisfied period `2026-11-29`. Its retention controller recorded `PLAN_BLOCKED` with a clear gate while the exact failed VPS prune unit below remained loaded. At 05:37:50.033 UTC the regular service still reported `B2_RETENTION_CUSTODY_UNPROVED`. A new maintenance admission checks for unsettled source units, so the loaded unit fenced replacement. Keep the accepted receipts and failed prune evidence.
+
+1. **Stage the checked release and prove the failed identity.** Apply standard step 1 on both hosts. On the VPS, read the exact unit's manager properties. On the Pi, use the protected stage from the verified archive and run the helper in `check` mode from the deployed controller. A live gate or a changed binding requires fresh reconciliation. The helper uses the original immutable source revision for the custody check.
+
+   ~~~bash
+   # VPS
+   prune_unit=arch-vps-b2-v2-prune-bd65d31f-476e-43b1-8276-6216d33070e7-5df3c1e0-635c-4933-a17a-2cf6eb38e405.service
+   sudo -n systemctl show "$prune_unit" \
+     -p LoadState -p ActiveState -p SubState -p Result -p MainPID -p ControlPID -p InvocationID -p ControlGroup
+   ~~~
+
+   ~~~bash
+   # Pi
+   set -euo pipefail
+   controller=/home/pi/ops/weekly-backup-controller
+   test "$(id -un)" = pi
+   cd "$controller"
+   stage=$(realpath -e -- "$stage")
+   prune_job=job-bd65d31f-476e-43b1-8276-6216d33070e7
+   prune_gate=5df3c1e0-635c-4933-a17a-2cf6eb38e405
+   prune_request=f4fa289d10c3a14b1ef243f66626aded98237f84b20181d6894f7ee5f8a8f8a9
+   prune_revision=687177924b1cd8449d3f8d697c19b6e69ff3329d
+   prune_invocation=c57345757a3646f48a1cda1cbcded107
+   prune_transaction=294fc00f-42f5-4179-b6fb-421b7837c8c7
+   recover_prune() {
+     local mode=$1
+     local -a write=()
+     if [[ $mode == settle ]]; then write=(--allow-write=.private); fi
+     /usr/local/bin/safepi deno run --no-prompt --cached-only --no-config --no-lock --no-code-cache \
+       --allow-read=.,.private,"$stage/tree" --allow-run=ssh --allow-sys=uid "${write[@]}" \
+       "$stage/tree/config/backup-repair/reconcile-failed.ts" "$mode" "$prune_job" "$prune_gate" \
+       "$prune_request" prune "$prune_revision" "$prune_invocation" "$prune_transaction"
+   }
+   recover_prune check
+   ~~~
+
+   Require `B2_FAILED_PRUNE_BINDING_PROVED`. The Pi receipt is `.private/file-backup/jobs/$prune_job/v2-$prune_gate-$prune_invocation-cleared.json`. The dry check binds the failed invocation and saved cancellation to the original request, boot and source artifacts. It checks current cgroup and lock custody. A refusal reports `B2_EXACT_PRUNE_RECOVERY_REFUSED`.
+
+2. **Pause and retire that exact unit.** Apply standard step 2 and wait for all three services and queued jobs to settle. From the same Pi directory and shell, run `recover_prune settle`. Require `B2_FAILED_PRUNE_RETIRED` and a clear gate. The command repeats the cold-state proof under the existing controller lock and retires the bound source unit. It retains the transaction plan, journal and terminal evidence. In the same VPS shell, verify that the old unit has unloaded. If a different invocation or gate appears, keep the repair paused for exact reconciliation.
+
+   ~~~bash
+   listed=$(sudo -n systemctl list-units --all --type=service --plain --no-legend --no-pager -- "$prune_unit") || exit "$?"
+   test -z "$listed" || exit 1
+   ~~~
+
+3. **Install and verify normal dispatch.** Require `SOURCE_IDLE_AND_GUEST_ACCEPTED` from the [dry source and guest preflight](#dry-source-and-guest-preflight). Apply standard steps 3–5 and verify the selected revision on both hosts. Migrate and rearm Oracle using step 6. For this incident the existing current-period Oracle pair suffices. Restore Backblaze using step 7 and let the normal service run maintenance. Prove the existing current-period Backblaze capture is still `COMPLETE` with seven archive results and the accepted catalog receipt. Both current receipts were recorded before this cutover. The ordinary scheduled services can recheck the accepted period. After the new retention transaction settles, restore the watchdog and verify both backup streams and the timer dispatches.
+
+4. **Verify retention and report the bill separately.** The old plan is `/var/tmp/arch-vps-file-backup-runtime/protection/transactions/294fc00f-42f5-4179-b6fb-421b7837c8c7/plan.json`. Its policy was execution enabled, keep two, 72 hours grace. It proposed retiring 377 versions totaling 23,760,769,328 bytes from `generation-61d5c174-45ff-4d7d-baec-57d06da81e89`, accepted on November 18. It kept the newest two recovery points and reported 468 younger unaccepted versions totaling 31,378,601,409 bytes with zero planned bytes in that category. The transaction recorded zero deletions.
+
+   The failed jobs' `journal/upload-journal.ndjson` selected records match those 468 versions. The 264 selected entries in `generation-410e8074-6064-44d7-8d5c-73351a012076` meet the age cutoff from December 3 16:46:05.046 UTC through 19:03:37.415 UTC. The 204 selected entries in `generation-3d359976-1d47-45ed-9c18-305658fb070c` meet it from 21:16:46.577 UTC through 23:03:36.058 UTC. Per-version eligibility uses the provider upload time plus 72 hours. The two journals also have 42 and 12 unresolved PUT names. One unresolved name has a 67,108,864-byte provider version in the plan's protected category. Age alone does not authorize removal of protected names.
+
+   When a completed same-anchor plan reports younger unaccepted objects, the service replans at its next eligible maintenance check after that plan's time plus the grace interval, or sooner if its anchor changes. A plan generated on December 1 can put the next automatic scan on December 4. Capture or retention custody and provider checks still govern execution. Require a fresh `B2_RETENTION_EXECUTE_COMPLETE`, review `summary.deletedObjects`, `summary.deletedBytes` and `summary.reconciledAbsentBytes`, and verify the two retained catalog points. For the failed-upload total, count the exact successful deletion receipts for those two capture IDs. Keep proposed, deleted and previously absent bytes distinct. The [retention rollout](#backblaze-retention-rollout) has the report and digest checks.
+
+   From the Pi controller, verify the fresh terminal report and its two retained generations after EXECUTE. The journal supplies the individual confirmed deletion receipts.
+
+   ~~~bash
+   jq -e --arg failed "$prune_transaction" '
+     select(.transactionId != $failed and .healthy == true and
+       .status == "B2_RETENTION_EXECUTE_COMPLETE" and .policy.execute == true and
+       .summary.damagedCaptureIds == [] and
+       (.retainedCaptureIds | sort) == ([
+         "generation-1e3e32b8-4c3b-46cd-bc14-f2f78af5ab56",
+         "generation-d6974d8c-2640-4893-8fcb-710ddda94a39"
+       ] | sort)) |
+     {transactionId, observedAtUtc, retainedCaptureIds,
+      deletedObjects: .summary.deletedObjects, deletedBytes: .summary.deletedBytes,
+      reconciledAbsentBytes: .summary.reconciledAbsentBytes}
+   ' .private/reports/backblaze-retention.json
+   ~~~
+
+## Migrate the Oracle retry timer
+
+The Pi has its locally generated timer at `/home/pi/.config/systemd/user/weekly-backup.timer`. The release installer receipt covers the service fragment but excludes the timer. The generator reads the local approved schedule when the supervisor runs this migration. The existing Sunday calendar remains due, but the old timer can lose intervening rechecks when its monotonic anchor is unavailable after rearm. The new timer uses an independent UTC calendar for the existing fifteen-minute recheck.
+
+Run as `pi` after the checked controller files are installed and while the three timers are paused. Use `$controller`, `$unit_dir`, `$stage` and `$rollback` from standard deployment. The command refuses a locally changed timer fragment and leaves existing drop-ins in place. Reconcile any different effective schedule with the supervisor before enabling the timer.
+
+~~~bash
+(
+  set -euo pipefail
+  umask 077
+  test "$(id -un)" = pi
+  cd "$controller"
+  timer="$unit_dir/weekly-backup.timer"
+  before="$rollback/oracle-timer.before"
+  after="$rollback/oracle-timer.after"
+  [[ -f $timer && ! -L $timer && -O $timer && ! -L $before && ! -L $after ]]
+  test "$(systemctl --user show weekly-backup.timer -p ActiveState --value)" = inactive
+  test "$(systemctl --user show weekly-backup.timer -p FragmentPath --value)" = "$timer"
+  generated=$(mktemp -d "$stage/oracle-timer.XXXXXX")
+  candidate="$generated/weekly-backup.timer"
+  /usr/local/bin/safepi deno run --no-prompt --cached-only --no-config --no-lock --no-code-cache \
+    --allow-read=.private/backup-schedule.json - > "$candidate" <<'DENO'
+import { backupTimer, type BackupSchedule } from "./scripts/backup-schedule.ts";
+import { readPrivateJson } from "./scripts/oci.ts";
+const schedule = await readPrivateJson<BackupSchedule>(".private/backup-schedule.json");
+console.log(backupTimer(schedule, new Date()).trimEnd());
+DENO
+  grep -Fxq 'OnCalendar=*-*-* *:00/15:00 UTC' "$candidate"
+  systemd-analyze --user verify "$candidate"
+  if ! cmp -s -- "$candidate" "$timer"; then
+    sed 's|^OnCalendar=\*-\*-\* \*:00/15:00 UTC$|OnUnitInactiveSec=15min|' "$candidate" | cmp -s -- - "$timer"
+    if [[ -e $before ]]; then cmp -s -- "$timer" "$before"; else cp -p -- "$timer" "$before"; fi
+    if [[ -e $after ]]; then cmp -s -- "$candidate" "$after"; else cp -p -- "$candidate" "$after"; fi
+    temporary=$(mktemp -- "$timer.backup-repair.XXXXXX")
+    trap 'rm -f -- "$temporary"' EXIT
+    install -m "$(stat -c %a -- "$before")" -- "$after" "$temporary"
+    cmp -s -- "$before" "$timer"
+    mv -T -- "$temporary" "$timer"
+    cmp -s -- "$after" "$timer"
+    sha256sum -- "$before" "$after" "$timer"
+  fi
+  systemctl --user daemon-reload
+  systemctl --user show weekly-backup.timer -p FragmentPath -p DropInPaths -p NeedDaemonReload \
+    -p TimersCalendar -p TimersMonotonic
+)
+~~~
+
+Require the exact approved weekly expression and `*-*-* *:00/15:00 UTC` in the loaded `TimersCalendar` property with the expected fragment and drop-ins. The migrated base has `OnBootSec` and `OnStartupSec` as its only monotonic settings. Rearm and verify a natural dispatch in step 6. An expired boot or startup time may leave `NextElapseUSecMonotonic=0`. The quarter-hour realtime deadline remains the relevant one.
+
+If rolling back this migration, first pause the timer in standard step 8. Restore its prior bytes only when the fragment still matches the before or after snapshot. If neither snapshot exists, skip this block. Later edits require specific reconciliation.
+
+~~~bash
+(
+  set -euo pipefail
+  timer="$unit_dir/weekly-backup.timer"
+  before="$rollback/oracle-timer.before"
+  after="$rollback/oracle-timer.after"
+  [[ -f $timer && ! -L $timer && -O $timer && -f $before && ! -L $before ]]
+  test "$(systemctl --user show weekly-backup.timer -p ActiveState --value)" = inactive
+  if cmp -s -- "$before" "$timer"; then exit 0; fi
+  [[ -f $after && ! -L $after ]]
+  cmp -s -- "$after" "$timer"
+  temporary=$(mktemp -- "$timer.backup-repair.XXXXXX")
+  trap 'rm -f -- "$temporary"' EXIT
+  cp -p -- "$before" "$temporary"
+  cmp -s -- "$after" "$timer"
+  mv -T -- "$temporary" "$timer"
+  cmp -s -- "$before" "$timer"
+)
+~~~
+
 ## Standard deployment and rollback
 
 The old watchdog only queued a changed combined status and sent it to the Mac's `terminal-notifier` over SSH. The Pi ledger had 70 records with zero pending, most recently marked delivered on November 1, and subsequent unchanged failures produced no new sends. The SSH exit records establish the old publisher's result. Device notification receipt needs independent confirmation.
@@ -614,17 +757,20 @@ The old watchdog only queued a changed combined status and sent it to the Mac's 
 
    Before enabling any timer, use [Verify and migrate invocation arguments](#verify-and-migrate-invocation-arguments) to check every effective scheduled command and stop-post handler. The cutover replaces the unit fragments and keeps existing drop-ins, including older custom notification overrides.
 
-6. **Rearm Oracle and verify the pair.** For the normal three-timer rollout, enable and start the Oracle timer first. With that timer active, start `weekly-backup.service` once to give `OnUnitInactiveSec=15min` a fresh anchor. If the persistent calendar catch-up already launched a fresh invocation, let that invocation finish and skip the manual start below. Restore any deliberately disabled timer to its recorded state. If a start reports failure, review the fresh service result and journal before continuing.
+6. **Rearm Oracle and verify the pair.** Migrate the Oracle timer with the [guarded fragment update](#migrate-the-oracle-retry-timer) before enabling it. For the normal three-timer rollout, enable and start the Oracle timer first. Restore any deliberately disabled timer to its recorded state. The persistent calendar can dispatch a catch-up. If an immediate readback is required and catch-up did not dispatch, start `weekly-backup.service` once. If a start reports failure, review the fresh service result and journal before continuing.
 
    ```bash
    systemctl --user enable --now weekly-backup.timer
-   # Run this start only if enabling the timer did not dispatch the service.
+   # If immediate readback is needed, start only when catch-up did not dispatch.
    systemctl --user start weekly-backup.service
-   # Read the journal and timestamps after the invocation has settled.
+   # Record the next realtime elapse and LAST after the invocation settles.
    journalctl --user -u weekly-backup.service --no-pager -n 40
-   systemctl --user show weekly-backup.service -p Result -p ActiveState -p SubState -p InactiveEnterTimestampMonotonic
-   systemctl --user show weekly-backup.timer -p ActiveState -p SubState -p TimersMonotonic -p NextElapseUSecMonotonic -p NextElapseUSecRealtime
+   systemctl --user show weekly-backup.service -p Result -p ActiveState -p SubState
+   systemctl --user show weekly-backup.timer -p ActiveState -p SubState -p TimersCalendar -p NextElapseUSecRealtime
+   systemctl --user list-timers --all weekly-backup.timer
    ```
+
+   Require the next deadline within the quarter-hour cadence and one-minute accuracy. After the next natural calendar dispatch, record the advanced `LAST` and its matching service journal event. A gate condition can defer that invocation. Review a later natural dispatch when the gate is clear to prove a real scheduler recheck.
 
    Wait for the invocation to settle before enabling Backblaze. Verify the current-period runtime and claim are complete. A satisfied period needs only a recheck. For a new capture, query the current home-region OCI inventory for the exact FULL/AVAILABLE volume group, both expected 50/150 GB source members, timestamps, home region and free slots. Confirm the instance stayed `RUNNING` and the saved `sourceContinuityBeforeCapture` and `sourceContinuityAfterCapture` match boot and required-service identities. This establishes `METADATA_PROVED`. A boot restore requires its separately approved drill.
 
@@ -640,7 +786,7 @@ The old watchdog only queued a changed combined status and sent it to the Mac's 
    systemctl --user show backblaze-file-backup.timer -p ActiveState -p SubState -p TimersMonotonic -p NextElapseUSecMonotonic -p NextElapseUSecRealtime
    ```
 
-   Check each capture timer has a fresh service inactivity timestamp and a monotonic deadline around 15 minutes later within its one-minute accuracy. `enable --now` activates the timer and `Persistent=true` covers calendar catch-up. A service entering inactivity supplies the new monotonic anchor. Prove that `LAST` advances on a natural dispatch and the service journal records that invocation. [systemd timer directives](https://www.freedesktop.org/software/systemd/man/252/systemd.timer.html)
+   Check the Backblaze timer has a fresh service inactivity timestamp and a monotonic deadline around 15 minutes later within its one-minute accuracy. `enable --now` activates the timer and `Persistent=true` covers calendar catch-up. A service entering inactivity supplies the new monotonic anchor. Prove that `LAST` advances on a natural dispatch and the service journal records that invocation. [systemd timer directives](https://www.freedesktop.org/software/systemd/man/252/systemd.timer.html)
 
    After Backblaze and retention settle, require a current-period verified receipt and clear gate before starting the watchdog. Its trigger is hourly. Read the two reports from the same settled watchdog invocation in the service journal. The scheduled Backblaze service can update its report file between checks. A persistent catch-up counts if its fresh journal result meets the same checks.
 
@@ -670,7 +816,7 @@ The old watchdog only queued a changed combined status and sent it to the Mac's 
 
 8. **Roll back from settled custody.** Pause the same three schedules and repeat the lock, gate, service and remote custody checks in steps 2 and 4. If an operation began on the candidate, reconcile its journal and immutable request on that revision first. Preserve accepted backups, journals, gates, catalog, notification ledger and private configuration.
 
-   Restore any migrated notification drop-ins using the guarded rollback in [Verify and migrate invocation arguments](#verify-and-migrate-invocation-arguments) before reloading the restored service fragments.
+   Restore any migrated notification drop-ins using the guarded rollback in [Verify and migrate invocation arguments](#verify-and-migrate-invocation-arguments). If the Oracle timer changed, restore its saved fragment using the [timer rollback](#migrate-the-oracle-retry-timer) before reloading the units.
 
    ```bash
    bash "$stage/tree/config/backup-repair/cutover.sh" rollback "$stage" "$controller" "$unit_dir" "$rollback" "$revision"
