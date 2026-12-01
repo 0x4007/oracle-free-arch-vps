@@ -69,6 +69,7 @@ import {
   CAPTURE_RESULT_FILE,
   deriveWorkerGate,
   INDEX_RESULT_FILE,
+  REQUEST_PROPERTY_ORDER,
   requestSha256Of,
   runSourceWorker,
   sourceConfigSha256,
@@ -2192,6 +2193,110 @@ export function validateCatalogEntry(input: unknown): CatalogEntry {
   return { index, publishedIndex, receipt, acceptedAtUtc };
 }
 
+function validateHistoricalWorkerStatus(input: unknown): {
+  validated: WorkerStatus;
+  controllerValidated: WorkerStatus;
+  originalDeadlineAtUtc: string;
+} {
+  if (!isRecord(input)) {
+    throw new Error("Historical worker status must be a JSON object");
+  }
+  const deadline = historicalDeadline(
+    input.requestedAtUtc,
+    input.deadlineAtUtc,
+  );
+  const controllerValidated = validateWorkerStatus({
+    ...input,
+    deadlineAtUtc: deadline.currentDeadlineAtUtc,
+  });
+  return {
+    validated: {
+      ...controllerValidated,
+      deadlineAtUtc: deadline.deadlineAtUtc,
+    },
+    controllerValidated,
+    originalDeadlineAtUtc: deadline.deadlineAtUtc,
+  };
+}
+
+function validateHistoricalVerifierStatus(input: unknown): {
+  validated: VerifierStatus;
+  controllerValidated: VerifierStatus;
+  originalDeadlineAtUtc: string;
+} {
+  if (!isRecord(input)) {
+    throw new Error("Historical verifier status must be a JSON object");
+  }
+  const deadline = historicalDeadline(
+    input.requestedAtUtc,
+    input.deadlineAtUtc,
+  );
+  const controllerValidated = validateVerifierStatus({
+    ...input,
+    deadlineAtUtc: deadline.currentDeadlineAtUtc,
+  });
+  return {
+    validated: {
+      ...controllerValidated,
+      deadlineAtUtc: deadline.deadlineAtUtc,
+    },
+    controllerValidated,
+    originalDeadlineAtUtc: deadline.deadlineAtUtc,
+  };
+}
+
+/** Read-only validation for an archived controller checkpoint. The request,
+ * statuses and envelope hash are checked with the same validators as a live
+ * record after substituting the current duration only for validation; the
+ * returned record always carries the retained original deadline. */
+function validateArchivedControllerState(input: unknown): ControllerState {
+  if (!isRecord(input) || !isRecord(input.job)) {
+    return validateControllerState(input);
+  }
+  const envelope = validateHistoricalRequestEnvelope(input.job.envelope);
+  const workerStatus = input.job.workerStatus === undefined
+    ? undefined
+    : validateHistoricalWorkerStatus(input.job.workerStatus);
+  const verifierStatus = input.job.verifierStatus === undefined
+    ? undefined
+    : validateHistoricalVerifierStatus(input.job.verifierStatus);
+  const validated = validateControllerState({
+    ...input,
+    job: {
+      ...input.job,
+      envelope: envelope.validated,
+      ...(workerStatus === undefined
+        ? {}
+        : { workerStatus: workerStatus.controllerValidated }),
+      ...(verifierStatus === undefined
+        ? {}
+        : { verifierStatus: verifierStatus.controllerValidated }),
+    },
+  });
+  if (validated.job === undefined) {
+    throw new Error("Archived controller job disappeared during validation");
+  }
+  return {
+    ...validated,
+    job: {
+      ...validated.job,
+      envelope: envelope.original,
+      ...(workerStatus === undefined ? {} : {
+        workerStatus: {
+          ...workerStatus.validated,
+          deadlineAtUtc: workerStatus.originalDeadlineAtUtc,
+        },
+      }),
+      ...(verifierStatus === undefined ? {} : {
+        verifierStatus: {
+          ...verifierStatus.validated,
+          deadlineAtUtc: verifierStatus.originalDeadlineAtUtc,
+        },
+      }),
+    },
+  };
+}
+
 const CONTROLLER_STATE_KEYS = new Set(["schemaVersion", "job", "catalog"]);
 const JOB_KEYS = new Set([
   "operatorRecovery",
@@ -2208,6 +2313,92 @@ const JOB_KEYS = new Set([
   "cleanup",
   "failure",
 ]);
+
+/** The September 2026 V1 generation used a six-hour gate. Archived checkpoints
+ * are read-only evidence, so they may retain that original deadline; current
+ * controller records are still validated only by validateControllerState. */
+const V1_GATE_DEADLINE_MS = 6 * 60 * 60 * 1000;
+
+function historicalDeadline(
+  requestedAtUtcInput: unknown,
+  deadlineAtUtcInput: unknown,
+): {
+  requestedAtUtc: string;
+  deadlineAtUtc: string;
+  currentDeadlineAtUtc: string;
+} {
+  const requestedAtUtc = canonicalUtc(
+    requestedAtUtcInput,
+    "historical request requestedAtUtc",
+  );
+  const deadlineAtUtc = canonicalUtc(
+    deadlineAtUtcInput,
+    "historical request deadlineAtUtc",
+  );
+  const requestedAtMs = Date.parse(requestedAtUtc);
+  const duration = Date.parse(deadlineAtUtc) - requestedAtMs;
+  if (
+    duration !== V1_GATE_DEADLINE_MS && duration !== GATE_DEADLINE_MS
+  ) {
+    throw new Error(
+      "Historical controller deadline is not the recorded V1 or current duration",
+    );
+  }
+  return {
+    requestedAtUtc,
+    deadlineAtUtc,
+    currentDeadlineAtUtc: new Date(requestedAtMs + GATE_DEADLINE_MS)
+      .toISOString(),
+  };
+}
+
+/** Validate a retained request without applying the current duration to the
+ * archived deadline. All other request and envelope checks stay identical. */
+function validateHistoricalRequestEnvelope(input: unknown): {
+  validated: WorkerRequestEnvelope;
+  original: WorkerRequestEnvelope;
+} {
+  if (!isRecord(input) || !isRecord(input.request)) {
+    throw new Error("Historical request envelope is malformed");
+  }
+  const deadline = historicalDeadline(
+    input.request.requestedAtUtc,
+    input.request.deadlineAtUtc,
+  );
+  if (
+    typeof input.requestSha256 !== "string" ||
+    !SHA256_PATTERN.test(input.requestSha256)
+  ) {
+    throw new Error(
+      "Historical request envelope requestSha256 must be 64 lower-case hex characters",
+    );
+  }
+  const currentRequest = {
+    ...input.request,
+    deadlineAtUtc: deadline.currentDeadlineAtUtc,
+  };
+  const validated = validateRequestEnvelope({
+    ...input,
+    request: currentRequest,
+    requestSha256: requestSha256Of(currentRequest as WorkerRequest),
+  });
+  const originalRequest = {
+    ...validated.request,
+    deadlineAtUtc: deadline.deadlineAtUtc,
+  };
+  const ordered: Record<string, unknown> = {};
+  for (const key of REQUEST_PROPERTY_ORDER) ordered[key] = originalRequest[key];
+  if (
+    createHash("sha256").update(JSON.stringify(ordered)).digest("hex") !==
+      input.requestSha256
+  ) {
+    throw new Error("Historical request envelope hash differs");
+  }
+  return {
+    validated,
+    original: { request: originalRequest, requestSha256: input.requestSha256 },
+  };
+}
 
 export function validateControllerState(input: unknown): ControllerState {
   if (!isRecord(input)) {
@@ -2675,14 +2866,19 @@ function parseObservedSource(
   raw: unknown,
   verifier: boolean,
   job: ControllerJob,
+  historical = false,
 ): WorkerStatus | VerifierStatus | null {
   if (raw === null) return null;
   if (verifier) {
-    const parsed = validateVerifierStatus(raw);
+    const parsed = historical
+      ? validateHistoricalVerifierStatus(raw).validated
+      : validateVerifierStatus(raw);
     assertVerifierStatusIdentity(parsed, job.envelope);
     return parsed;
   }
-  const parsed = validateWorkerStatus(raw);
+  const parsed = historical
+    ? validateHistoricalWorkerStatus(raw).validated
+    : validateWorkerStatus(raw);
   validateWorkerStatusIdentity(parsed, job.envelope);
   return parsed;
 }
@@ -3943,6 +4139,7 @@ function legacySourceIdleEvidence(
   job: ControllerJob,
   operator: OperatorSourceIdleEvidence | undefined,
   now: Date,
+  historical = false,
 ) {
   const { envelope } = job;
   const directory = BACKUP_BASE + "/jobs/" + envelope.request.jobId;
@@ -3951,7 +4148,9 @@ function legacySourceIdleEvidence(
     [directory + "/" + file, hash, String(bound)].map(shellQuote).join(" ");
   const terminal = (verifier: boolean) => {
     const raw = verifier ? job.verifierStatus : job.workerStatus;
-    const status = raw ? parseObservedSource(raw, verifier, job) : null;
+    const status = raw
+      ? parseObservedSource(raw, verifier, job, historical)
+      : null;
     const invocation = verifier
       ? job.verifierInvocationId
       : job.workerInvocationId;
@@ -4041,7 +4240,7 @@ function archivedLegacySourceEvidence(
   jobId: string,
   now: Date,
 ): LegacyTerminalUnit[] {
-  const { job, catalog } = validateControllerState(raw);
+  const { job, catalog } = validateArchivedControllerState(raw);
   const entry = catalog.find(({ index }) =>
     index.generation === job?.envelope.request.generation
   );
@@ -4074,7 +4273,7 @@ function archivedLegacySourceEvidence(
     createHash("sha256").update(JSON.stringify(receipt, null, 2) + "\n")
         .digest("hex") !== job.verifierStatus.receiptSha256
   ) throw new Error("Historical backup checkpoint and receipt differ");
-  const proof = legacySourceIdleEvidence(job, undefined, now);
+  const proof = legacySourceIdleEvidence(job, undefined, now, true);
   if (proof?.known.length !== 2) {
     throw new Error("Historical backup terminal identities are unproved");
   }
@@ -4267,7 +4466,16 @@ export async function proveBackblazeSourceIdle(
       "echo SOURCE_IDLE",
     ].join("\n"));
   let result = await probe();
-  if (result.code === 75 && readLegacyCheckpoint) {
+  // The retry wrapper can prove the current controller is absent only by
+  // retaining lock-initialization authority. It sets that authority false when
+  // the current record cannot be read or validated. Historical checkpoints
+  // must not replace unresolved current ownership; they remain admissible
+  // only when the current state allows a replacement or names its own legacy
+  // job whose identity can be excluded below.
+  if (
+    result.code === 75 && readLegacyCheckpoint &&
+    (initializeMissingLock || legacyJob !== undefined)
+  ) {
     if (result.stdout.length > BACKUP_V2_LIMITS.controlResponseBytes) {
       throw new Error("Remote backup custody is unproved");
     }
