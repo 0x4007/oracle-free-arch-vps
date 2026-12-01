@@ -3931,9 +3931,12 @@ async function readHistoricalBackupCheckpoint(
   if (!/^job-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(jobId)) {
     throw new Error("Historical checkpoint job identity is invalid");
   }
+  // Bind a relative checkpoint root to the canonical controller tree. Resolving
+  // the process cwd here would require an unrelated read permission in the
+  // weekly Oracle service, which runs with --allow-read=.private.
   const expectedRoot = root.startsWith("/")
     ? root
-    : `${await Deno.realPath(".")}/${root}`;
+    : `${PI_CONTROLLER_CWD}/${root}`;
   if (await Deno.realPath(root).catch(() => "") !== expectedRoot) {
     throw new Error("Historical checkpoint directory identity is unproved");
   }

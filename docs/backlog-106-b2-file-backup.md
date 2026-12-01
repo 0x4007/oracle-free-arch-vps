@@ -31,3 +31,32 @@ by this task. Read this file and `git log` first after any restart.
   can be excluded. A read or validation failure forces that authority false, so
   the archive callback is never consulted. The absent-controller case still
   admits a retained checkpoint.
+
+## Post-merge integration (2026-12-01)
+
+The combined branch exposed one interaction with the v2-controller checkpoint
+reader. The historical checkpoint is now read by
+`readHistoricalBackupCheckpoint()`, which enforces root/job/file identity and a
+2 MiB bound. It no longer reads through the injected `privateIO` fake used by
+the P1-1/P1-2 tests, and the default `.private` root made the permissionless
+test task fail with `NotCapable` for the process cwd. The stricter v2 reader is
+kept, and the b2 admission gate is unchanged. `proveBackupRetrySourceIdle()`
+now accepts an explicit `historicalCheckpointRoot`; these tests create a real
+mode-0700/0600 checkpoint under the test fixture and assert the applied
+worker/verifier terminal identities and invocation IDs, not a fake read count.
+A relative root is bound to `PI_CONTROLLER_CWD` instead of resolving the process
+cwd, because the weekly Oracle service runs with `--allow-read=.private` and a
+cwd resolution required an unrelated read permission. The unreadable-current
+test now supplies a valid archive and asserts the exact
+`Remote backup custody is unproved` refusal with one probe, so any archive
+consultation would be visible.
+
+The stricter b2 P1-2 rule wins: historical archives are admitted only when the
+current state retains lock-initialization authority or names its own legacy job.
+The v2 checkpoint-reader tests now opt into that authority with
+`initializeMissingLock: true`; no validation or assertion was relaxed.
+
+Post-merge verification on the combined branch: `deno task test` 1066
+passed, 0 failed, 198 ignored, then `backup_cli_test.ts` 2 passed, 0 failed;
+`deno task check` and `deno task lint` passed. The runbook runtime suite was
+also run separately with `--allow-run=bash`: 5 passed, 0 failed.

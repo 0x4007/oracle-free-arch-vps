@@ -5,7 +5,6 @@ import {
   CONTROLLER_STATE_PATH,
   type ControllerJob,
   type ControllerState,
-  PIP_JOB_EVIDENCE_PATH,
   validateControllerState,
   validateVerifierStatus,
   type VerifierStatus,
@@ -32,6 +31,7 @@ import {
 } from "../scripts/backblaze-source-worker.ts";
 import { proveBackupRetrySourceIdle } from "../scripts/backup-runtime.ts";
 import type { CommandResult } from "../scripts/oci.ts";
+import { withBackupTestFixture } from "./backup-test-fixtures.ts";
 
 const UUID = "58885a03-6dec-4c4d-b097-000000000001";
 const JOB_ID = `job-${UUID}`;
@@ -53,15 +53,6 @@ function prettyBytes(value: unknown): Uint8Array {
 
 function assert(value: unknown): asserts value {
   if (!value) throw new Error("Assertion failed");
-}
-
-async function rejects(call: () => Promise<unknown>): Promise<boolean> {
-  try {
-    await call();
-    return false;
-  } catch {
-    return true;
-  }
 }
 
 function rejectsSync(call: () => unknown): boolean {
@@ -321,23 +312,13 @@ function proofRequired(unit: string): CommandResult {
   return result(75, `LEGACY_UNIT_EVIDENCE_REQUIRED ${unit}\n`);
 }
 
-function archivePath(): string {
-  return `${PIP_JOB_EVIDENCE_PATH}/${JOB_ID}/settled-controller.json`;
-}
-
 function baseOptions(
   current: () => Promise<ControllerState>,
-  archive: ControllerState,
   scripts: string[],
-  archiveReads: number[] = [],
 ) {
   return {
     async read<T>(path: string): Promise<T> {
       if (path === CONTROLLER_STATE_PATH) return await current() as T;
-      if (path === archivePath()) {
-        archiveReads.push(archiveReads.length);
-        return archive as T;
-      }
       throw new Deno.errors.NotFound(path);
     },
     readGate: () => Promise.resolve(null),
@@ -354,28 +335,53 @@ function baseOptions(
   };
 }
 
+async function writeHistoricalCheckpoint(
+  directory: string,
+  archived: ControllerState,
+): Promise<string> {
+  const root = `${directory}/jobs`;
+  const jobDirectory = `${root}/${JOB_ID}`;
+  await Deno.mkdir(jobDirectory, { recursive: true, mode: 0o700 });
+  for (const path of [root, jobDirectory]) {
+    await Deno.chmod(path, 0o700);
+  }
+  const path = `${jobDirectory}/settled-controller.json`;
+  await Deno.writeFile(path, prettyBytes(archived), { mode: 0o600 });
+  await Deno.chmod(path, 0o600);
+  return root;
+}
+
+async function rejectionMessage(call: () => Promise<unknown>): Promise<string> {
+  try {
+    await call();
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  throw new Error("Expected the call to reject");
+}
+
 Deno.test(
   "loaded V1 units admit their retained six-hour completed checkpoint",
   async () => {
-    const archived = checkpoint(6);
-    const scripts: string[] = [];
-    const archiveReads: number[] = [];
-    const prove = () =>
-      proveBackupRetrySourceIdle(
-        { initializeMissingLock: true },
+    await withBackupTestFixture("backlog106-b2-v1", async (directory) => {
+      const root = await writeHistoricalCheckpoint(directory, checkpoint(6));
+      const scripts: string[] = [];
+      await proveBackupRetrySourceIdle(
+        {
+          initializeMissingLock: true,
+          historicalCheckpointRoot: root,
+        },
         baseOptions(
           () => Promise.resolve({ schemaVersion: 1, catalog: [] }),
-          archived,
           scripts,
-          archiveReads,
         ),
       );
-
-    await prove();
-    assert(scripts.length === 2);
-    assert(archiveReads.length === 1);
-    assert(scripts[1].includes(workerUnitName(GENERATION)));
-    assert(scripts[1].includes(verifyUnitName(GENERATION)));
+      assert(scripts.length === 2);
+      assert(scripts[1].includes(workerUnitName(GENERATION)));
+      assert(scripts[1].includes(verifyUnitName(GENERATION)));
+      assert(scripts[1].includes("7".repeat(32)));
+      assert(scripts[1].includes("8".repeat(32)));
+    });
   },
 );
 
@@ -389,20 +395,30 @@ Deno.test(
           Promise.resolve({ schemaVersion: 2 } as unknown as ControllerState),
       ]
     ) {
-      const archived = checkpoint(12);
-      const scripts: string[] = [];
-      const archiveReads: number[] = [];
-      const failed = await rejects(() =>
-        proveBackupRetrySourceIdle(
-          { initializeMissingLock: true },
-          baseOptions(current, archived, scripts, archiveReads),
-        )
+      await withBackupTestFixture(
+        "backlog106-b2-unreadable",
+        async (directory) => {
+          const root = await writeHistoricalCheckpoint(
+            directory,
+            checkpoint(12),
+          );
+          const scripts: string[] = [];
+          assert(
+            await rejectionMessage(() =>
+              proveBackupRetrySourceIdle(
+                {
+                  initializeMissingLock: true,
+                  historicalCheckpointRoot: root,
+                },
+                baseOptions(current, scripts),
+              )
+            ) === "Remote backup custody is unproved",
+          );
+          assert(scripts.length === 1);
+          assert(!scripts[0].includes('ln -T -- "$staged" "$lock"'));
+          assert(scripts[0].includes('test -f "$lock"'));
+        },
       );
-      assert(failed);
-      assert(scripts.length === 1);
-      assert(archiveReads.length === 0);
-      assert(!scripts[0].includes('ln -T -- "$staged" "$lock"'));
-      assert(scripts[0].includes('test -f "$lock"'));
     }
   },
 );
@@ -410,21 +426,48 @@ Deno.test(
 Deno.test(
   "an absent current controller still admits a retained historical checkpoint",
   async () => {
-    const archived = checkpoint(12);
+    await withBackupTestFixture("backlog106-b2-absent", async (directory) => {
+      const root = await writeHistoricalCheckpoint(directory, checkpoint(12));
+      const scripts: string[] = [];
+      await proveBackupRetrySourceIdle(
+        {
+          initializeMissingLock: true,
+          historicalCheckpointRoot: root,
+        },
+        baseOptions(
+          () => Promise.reject(new Deno.errors.NotFound(CONTROLLER_STATE_PATH)),
+          scripts,
+        ),
+      );
+      assert(scripts.length === 2);
+      assert(scripts[0].includes('ln -T -- "$staged" "$lock"'));
+      assert(scripts[1].includes(workerUnitName(GENERATION)));
+      assert(scripts[1].includes(verifyUnitName(GENERATION)));
+      assert(scripts[1].includes("7".repeat(32)));
+      assert(scripts[1].includes("8".repeat(32)));
+    });
+  },
+);
+
+Deno.test(
+  "a relative historical checkpoint root never reads the process cwd",
+  async () => {
     const scripts: string[] = [];
-    const archiveReads: number[] = [];
-    await proveBackupRetrySourceIdle(
-      { initializeMissingLock: true },
-      baseOptions(
-        () => Promise.reject(new Deno.errors.NotFound(CONTROLLER_STATE_PATH)),
-        archived,
-        scripts,
-        archiveReads,
-      ),
+    assert(
+      await rejectionMessage(() =>
+        proveBackupRetrySourceIdle(
+          {
+            initializeMissingLock: true,
+            historicalCheckpointRoot: `relative/jobs-${crypto.randomUUID()}`,
+          },
+          baseOptions(
+            () => Promise.resolve({ schemaVersion: 1, catalog: [] }),
+            scripts,
+          ),
+        )
+      ) === "Historical checkpoint directory identity is unproved",
     );
-    assert(scripts.length === 2);
-    assert(archiveReads.length === 1);
-    assert(scripts[0].includes('ln -T -- "$staged" "$lock"'));
+    assert(scripts.length === 1);
   },
 );
 

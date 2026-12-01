@@ -5848,6 +5848,8 @@ Deno.test("November 30 staged terminal recovery and two normal B2 dispatches pre
           // The first dispatch finishes an interrupted failed-gate clear and
           // intentionally defers maintenance to the next scheduled run.
           assert(!census.privateMap.has(GATE_PATH));
+          assert(!census.privateMap.has(B2_RETENTION_CONTROL_PATH));
+          assert(first.captureRetry?.attempts === undefined);
           first = await scheduled();
           assert(first.status === "FAILED" && first.jobId === request.jobId);
         }

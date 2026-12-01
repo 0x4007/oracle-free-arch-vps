@@ -40,3 +40,29 @@ All findings are P2; there are no P1 findings.
   `tests/backblaze_file_backup_test.ts`, and this checklist.
 - All seventeen findings are fixed or proved not applicable. No P1 finding was
   present. No finding required an unowned production-code change.
+
+## Post-merge integration (2026-12-01)
+
+- Finding 1's validated checkpoint reader replaced the old injected
+  `privateIO.read` path. The b2 P1-1/P1-2 tests had relied on that fake, so they
+  now use a real fixture checkpoint and `proveBackupRetrySourceIdle` carries an
+  explicit `historicalCheckpointRoot`. The reader stays strict; the b2
+  fail-closed admission gate wins. The three reader tests now pass
+  `initializeMissingLock: true` because that gate requires current lock
+  authority before consulting an archive. No assertion was weakened.
+- Relative historical roots are resolved against `PI_CONTROLLER_CWD`, not the
+  process cwd. This removes a read-`.` requirement from the weekly Oracle
+  service while keeping the directory identity comparison fail-closed.
+- Pre-existing test audit against `origin/main`: `tests/backblaze_file_backup_test.ts`
+  changed only the `unproved-clear` status assertion (finding 13, now exact
+  `B2_BACKUP_FAILED` plus custody reason and no retry time), the November 30
+  observation fixture (finding 7, added the required raw `statusSha256`), and
+  the interrupted-gate fixture (finding 8, second scheduled dispatch). The
+  merged fix adds a direct assertion that the first dispatch did not create a
+  retention control. `tests/backup_v2_controller_test.ts` changed only fixture
+  wiring required by findings 7, 14 and 17 plus its lock generic; no assertion
+  was removed or loosened.
+
+Post-merge verification on the combined branch: `deno task test` 1066
+passed, 0 failed, 198 ignored, then `backup_cli_test.ts` 2 passed, 0 failed;
+`deno task check` and `deno task lint` passed.

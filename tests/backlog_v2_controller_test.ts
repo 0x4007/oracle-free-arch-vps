@@ -767,7 +767,7 @@ Deno.test("historical recovery rejects a hard-linked controller checkpoint befor
     await Deno.link(target, path);
     const options = await backupV2SourceIdleOptions(undefined, {
       read: () => Promise.resolve(undefined),
-    }, { historicalCheckpointRoot: root });
+    }, { initializeMissingLock: true, historicalCheckpointRoot: root });
     await rejectsWith(
       () => proveBackblazeSourceIdle(historicalProbe(), options),
       /Historical checkpoint file identity is unproved/,
@@ -785,7 +785,7 @@ Deno.test("historical recovery bounds a controller checkpoint before reading", a
     await Deno.chmod(path, 0o600);
     const options = await backupV2SourceIdleOptions(undefined, {
       read: () => Promise.resolve(undefined),
-    }, { historicalCheckpointRoot: root });
+    }, { initializeMissingLock: true, historicalCheckpointRoot: root });
     await rejectsWith(
       () => proveBackblazeSourceIdle(historicalProbe(), options),
       /Historical checkpoint.*read bound/,
@@ -799,7 +799,7 @@ Deno.test("historical recovery rejects a non-regular controller checkpoint befor
     await Deno.chmod(path, 0o700);
     const options = await backupV2SourceIdleOptions(undefined, {
       read: () => Promise.resolve(undefined),
-    }, { historicalCheckpointRoot: root });
+    }, { initializeMissingLock: true, historicalCheckpointRoot: root });
     await rejectsWith(
       () => proveBackblazeSourceIdle(historicalProbe(), options),
       /Historical checkpoint must be a regular file/,
