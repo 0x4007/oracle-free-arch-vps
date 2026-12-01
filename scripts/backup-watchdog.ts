@@ -36,6 +36,7 @@ import {
   acceptedBackupRuntimeCapture,
   type BackupV2ControllerObservation,
   type BackupV2ControllerState,
+  type BackupV2PruneDispatch,
   backupV2PruneStarting,
   normalizeBackupV2ControllerState,
   observeBackupV2Source,
@@ -277,6 +278,7 @@ export function assessBackupV2Retention(
   source?: BackupV2ControllerObservation,
 ): WatchdogAssessment {
   let stage: "PLAN" | "EXECUTE", phase: string, gate: BackupV2Gate;
+  let dispatch: BackupV2PruneDispatch | undefined;
   const envelope = validateBackupV2RequestEnvelope(envelopeInput);
   let control: Record<string, unknown>;
   try {
@@ -314,6 +316,26 @@ export function assessBackupV2Retention(
         liveGate.sourceBootId !== gate.sourceBootId ||
         liveGate.envelope.requestSha256 !== envelope.requestSha256)
     ) throw Error("Live prune gate differs");
+    if (control.dispatch !== undefined) {
+      if (
+        !control.dispatch || typeof control.dispatch !== "object" ||
+        Array.isArray(control.dispatch)
+      ) {
+        throw Error("Invalid retention dispatch");
+      }
+      const saved = control.dispatch as Record<string, unknown>;
+      if (
+        Object.keys(saved).length !== 2 ||
+        saved.gateId !== gate.gateId ||
+        typeof saved.dispatchedAtUtc !== "string" ||
+        new Date(saved.dispatchedAtUtc).toISOString() !==
+          saved.dispatchedAtUtc
+      ) throw Error("Invalid retention dispatch");
+      dispatch = {
+        gateId: gate.gateId,
+        dispatchedAtUtc: saved.dispatchedAtUtc,
+      };
+    }
     stage = input.stage as "PLAN" | "EXECUTE";
     phase = liveGate?.state === "CANCELLATION_BLOCKED" ||
         gate.state === "CANCELLATION_BLOCKED"
@@ -345,7 +367,25 @@ export function assessBackupV2Retention(
   } else if (
     phase === "RUNNING" && liveGate && source && source.status == null
   ) {
-    starting = backupV2PruneStarting(liveGate, now, source);
+    starting = backupV2PruneStarting(liveGate, now, source, dispatch);
+  } else if (
+    phase === "RUNNING" && liveGate?.state === "PENDING" && source &&
+    source.sourceBootId === gate.sourceBootId && source.identity !== null &&
+    ["STARTING", "RUNNING"].includes(source.unit) && source.status != null
+  ) {
+    // The source writes PREFLIGHT before the Pi gate is bound. Bind that
+    // status to the observed invocation without claiming useful progress.
+    try {
+      const status = validateBackupV2Status(source.status, {
+        ...liveGate,
+        state: "ACTIVE",
+        custody: source.identity,
+      });
+      const fresh = Date.parse(status.updatedAtUtc) <= now.getTime() &&
+        now.getTime() - Date.parse(status.updatedAtUtc) <= 60_000;
+      starting = status.phase === "PREFLIGHT" && fresh &&
+        backupV2PruneStarting(liveGate, now, source, dispatch);
+    } catch { /* Unknown source evidence never proves retention progress. */ }
   } else if (
     phase === "RUNNING" && liveGate?.state === "ACTIVE" &&
     source?.unit === "RUNNING" && source.sourceBootId === gate.sourceBootId
@@ -366,7 +406,7 @@ export function assessBackupV2Retention(
             ) > status.lease.observedMonotonicMs;
         healthy = status.phase === "PRUNING" && fresh;
         starting = status.phase === "PREFLIGHT" && fresh &&
-          backupV2PruneStarting(liveGate, now, source);
+          backupV2PruneStarting(liveGate, now, source, dispatch);
       }
     } catch { /* Unknown source evidence never proves retention progress. */ }
   }

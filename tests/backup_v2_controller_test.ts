@@ -40,6 +40,7 @@ import {
   backupV2RequestSha256,
   type BackupV2Result,
   type BackupV2Status,
+  validateBackupV2Gate,
 } from "../scripts/backup-v2-runtime-contract.ts";
 import {
   GATE_BACKUP_CGROUP_ROOT,
@@ -68,6 +69,7 @@ import {
   backupV2ObservationProgram,
   backupV2PeriodSatisfied,
   backupV2PiReleaseRoot,
+  backupV2PruneStarting,
   backupV2RemoteProgram,
   type BackupV2RetentionControl,
   backupV2RetentionPolicy,
@@ -2385,6 +2387,10 @@ Deno.test("managed retention binds the start and settles an exact native failure
     });
   await reconcile();
   equal(calls, ["install", "gate", "save:RUNNING", "launch"]);
+  equal(control.dispatch, {
+    gateId: pending.gateId,
+    dispatchedAtUtc: END,
+  });
   observed = { ...observed, unit: "STARTING" };
   assert((await reconcile())!.healthy);
   equal(calls.filter((call) => call === "launch").length, 1);
@@ -2452,6 +2458,235 @@ Deno.test("managed retention binds the start and settles an exact native failure
     "gate",
     "save:PLAN_BLOCKED",
   ]);
+});
+
+Deno.test("an exact cancellation resume clears only fresh settled evidence", async () => {
+  for (
+    const phase of ["CANCELLATION_BLOCKED", "FAILED"] as const
+  ) {
+    const f = await acceptedRetentionFixture();
+    const { initial, files, accepted, pi, caps } = f;
+    const gate = bound(initial.gate);
+    const proof =
+      `${PIP_JOB_EVIDENCE_PATH}/${gate.envelope.request.jobId}/v2-${gate.gateId}-${
+        gate.custody!.invocationId
+      }-cleared.json`;
+    const before = {
+      ...observation(gate),
+      status: status(gate, "CANCELLATION_BLOCKED"),
+    };
+    const tree = {
+      ...before.tree!,
+      mainPid: 0,
+      controlPid: 0,
+      cgroupPopulated: false,
+      descendants: 0,
+      sourceLockFree: true,
+      namespaceReferences: 0,
+    };
+    const current = {
+      ...before,
+      unit: "ABSENT" as const,
+      identity: gate.custody,
+      status: status(gate, phase),
+      tree,
+      managerNamespaceReferences: 0,
+    };
+    files.set(GATE_PATH, gate);
+    files.set(B2_RETENTION_CONTROL_PATH, {
+      ...initial,
+      gate,
+      phase: "CANCELLATION_BLOCKED",
+      cancellationBlockedReason: "SOURCE_CLEAR_PROOF_MISSING",
+    });
+    files.set(proof, {
+      gate,
+      proof: before,
+      cancellation: true,
+      recordedAtUtc: END,
+      exactStop: {
+        unitName: gate.unitName,
+        invocationId: gate.custody!.invocationId,
+        sourceBootId: gate.sourceBootId,
+        completed: true,
+        code: 0,
+      },
+    });
+    const original = pi.remote.root;
+    pi.remote.root = async (script) => {
+      if (script.includes('printf "%s %s\\n" "$result" "$native"')) {
+        return f.out("", 1);
+      }
+      if (script.includes("observeBackupV2Kernel")) {
+        return f.out(JSON.stringify(current));
+      }
+      if (script.includes("removeBackupV2RuntimeLease")) return f.out();
+      return await original(script);
+    };
+    let removed = false;
+    const real = realBackupV2ControllerCapabilities(
+      pi,
+      caps.bridge,
+      async (path) => {
+        removed = true;
+        assert(files.delete(path));
+      },
+    );
+    const report = await runBackupV2RetentionCycle(
+      accepted,
+      pi,
+      real,
+      "scheduled",
+    );
+    const saved = files.get(
+      B2_RETENTION_CONTROL_PATH,
+    ) as BackupV2RetentionControl;
+    if (phase === "CANCELLATION_BLOCKED") {
+      assert(removed && !files.has(GATE_PATH));
+      equal(report?.status, "B2_RETENTION_PLAN_BLOCKED");
+      assert(saved.phase === "PLAN_BLOCKED" && saved.result === null);
+    } else {
+      assert(!removed && files.has(GATE_PATH));
+      equal(report?.status, "B2_RETENTION_PLAN_CANCELLATION_BLOCKED");
+      assert(saved.phase === "CANCELLATION_BLOCKED");
+    }
+  }
+});
+
+Deno.test("a recorded prune retirement is not reproved after a reboot", async () => {
+  const f = await acceptedRetentionFixture();
+  const { initial, files, pi, caps } = f;
+  const gate = bound(initial.gate);
+  const observed = completeObservation(gate, {}, "CLEANED");
+  observed.unit = "FAILED";
+  observed.status = status(gate, "CANCELLATION_BLOCKED");
+  observed.resultBytes = null;
+  const proof =
+    `${PIP_JOB_EVIDENCE_PATH}/${gate.envelope.request.jobId}/v2-${gate.gateId}-${
+      gate.custody!.invocationId
+    }-cleared.json`;
+  files.set(B2_RETENTION_CONTROL_PATH, {
+    ...initial,
+    gate,
+    phase: "PLAN_BLOCKED",
+    cancellationBlockedReason: "SOURCE_STATUS_CANCELLATION_BLOCKED",
+  });
+  files.set(proof, {
+    gate,
+    proof: observed,
+    cancellation: true,
+    recordedAtUtc: END,
+    exactStop: {
+      unitName: gate.unitName,
+      invocationId: gate.custody!.invocationId,
+      sourceBootId: gate.sourceBootId,
+      completed: true,
+      code: 0,
+    },
+  });
+  let loaded = true, rebooted = false, launches = 0;
+  const events: string[] = [], oldInvocationReads: string[] = [];
+  const original = pi.remote.root;
+  pi.remote.root = async (script) => {
+    if (script.includes("SOURCE_IDLE") && loaded) return f.out("", 1);
+    if (script.includes("reset-failed --")) {
+      assert(script.includes(gate.unitName));
+      if (loaded) events.push("retired");
+      loaded = false;
+      return f.out();
+    }
+    if (script.includes("removeBackupV2RuntimeLease")) return f.out();
+    if (script.includes('printf "%s %s\\n" "$result" "$native"')) {
+      return loaded ? f.out(`timeout ${SHA}\n`) : f.out("", 1);
+    }
+    if (script.includes("observeBackupV2Kernel")) {
+      if (script.includes(gate.custody!.invocationId) && rebooted) {
+        oldInvocationReads.push(script);
+      }
+      return f.out(JSON.stringify({
+        ...observed,
+        sourceBootId: rebooted ? uuid(9) : gate.sourceBootId,
+        unit: "ABSENT",
+        nativeCustodySha256: SHA,
+      }));
+    }
+    if (script.includes("systemd-run")) launches++;
+    return await original(script);
+  };
+  const real = realBackupV2ControllerCapabilities(pi, caps.bridge);
+  caps.gate = real.gate;
+  caps.failure = real.failure;
+  const binding = {
+    jobId: gate.envelope.request.jobId,
+    gateId: gate.gateId,
+    requestSha256: gate.envelope.requestSha256,
+    sourceRevision: gate.envelope.request.sourceRevision,
+    invocationId: gate.custody!.invocationId,
+    transactionId: initial.input.transactionId,
+  };
+  equal(
+    await reconcileBackupV2PrunePlan(binding, pi, caps),
+    "B2_FAILED_PRUNE_RETIRED",
+  );
+  assert(!loaded && events.length === 1);
+  const receipt = [...files.keys()].find((path) =>
+    path.endsWith("-prune-retired.json")
+  );
+  assert(receipt);
+  rebooted = true;
+  const report = await runBackupV2ControllerCycle(
+    pi,
+    caps.bridge,
+    "scheduled",
+    caps,
+  );
+  assert(report.healthy && report.status.startsWith("B2_BACKUP_CURRENT:"));
+  equal(oldInvocationReads, []);
+  equal(events, ["retired"]);
+  equal(launches, 1);
+  const next = files.get(
+    B2_RETENTION_CONTROL_PATH,
+  ) as BackupV2RetentionControl;
+  assert(
+    next.phase === "RUNNING" && next.gate.gateId !== gate.gateId &&
+      next.dispatch?.gateId === next.gate.gateId,
+  );
+});
+
+Deno.test("prune startup grace follows dispatch, not gate creation", () => {
+  const base = settings(START);
+  const unitName = base.workerGate.unitName.replace("worker", "prune");
+  const gate = validateBackupV2Gate({
+    ...base.workerGate,
+    kind: "prune",
+    unitName,
+    createdAtUtc: START,
+    updatedAtUtc: START,
+  });
+  const now = new Date(Date.parse(START) + 600_000);
+  const observed = {
+    ...observation(gate),
+    unit: "STARTING" as const,
+    identity: null,
+    status: null,
+  };
+  const dispatch = { gateId: gate.gateId, dispatchedAtUtc: now.toISOString() };
+  assert(!backupV2PruneStarting(gate, now, observed));
+  assert(backupV2PruneStarting(gate, now, observed, dispatch));
+  assert(
+    !backupV2PruneStarting(
+      gate,
+      new Date(now.getTime() + 300_001),
+      observed,
+      dispatch,
+    ),
+  );
+  assert(
+    !backupV2PruneStarting(gate, now, observed, {
+      ...dispatch,
+      gateId: uuid(99),
+    }),
+  );
 });
 
 async function acceptedRetentionFixture() {
@@ -2751,7 +2986,8 @@ Deno.test("scheduled dispatch proves and retires the old pinned PLAN failure bef
         "B2_RETENTION_CUSTODY_UNPROVED",
       );
       assert(
-        loaded === (method === "changed-journal" || method === "generic-loaded") &&
+        loaded ===
+            (method === "changed-journal" || method === "generic-loaded") &&
           f.launches === 0,
       );
       equal(events, []);

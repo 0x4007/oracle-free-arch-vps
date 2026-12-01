@@ -799,6 +799,100 @@ Deno.test("accepted backup retains prune stage reporting until controller cleanu
       "A bounded pre-status launch emitted a failure or claimed useful progress",
     );
   }
+  const pendingGate = validateBackupV2Gate({
+    ...gate,
+    state: "PENDING",
+    custody: null,
+  });
+  const preflight = validateBackupV2Status({
+    ...status,
+    phase: "PREFLIGHT",
+    progress: { ...status.progress, phase: "PREFLIGHT" },
+    finishedAtUtc: null,
+    resultSha256: null,
+  }, gate);
+  const startupSource = {
+    ...source,
+    identity: gate.custody,
+    status: preflight,
+  };
+  const pendingControl = {
+    ...startingControl,
+    gate: pendingGate,
+    input: { ...startingControl.input, gate: pendingGate },
+    dispatch: {
+      gateId: pendingGate.gateId,
+      dispatchedAtUtc: V2_NOW.toISOString(),
+    },
+  };
+  const pendingStarting = assessBackupV2Retention(
+    f.envelope,
+    pendingGate,
+    V2_NOW,
+    pendingControl,
+    startupSource,
+  );
+  if (
+    pendingStarting.healthy ||
+    pendingStarting.reason !== "B2_RETENTION_RECONCILIATION_PENDING" ||
+    backupRetentionAlert(pendingStarting)
+  ) {
+    throw Error("A bound preflight before gate binding alerted as a failure");
+  }
+  for (
+    const [name, value, at] of [
+      [
+        "unrecorded dispatch",
+        { ...pendingControl, dispatch: undefined },
+        V2_NOW,
+      ],
+      [
+        "stale preflight",
+        pendingControl,
+        new Date(V2_NOW.getTime() + 120_000),
+      ],
+      [
+        "expired dispatch",
+        {
+          ...pendingControl,
+          dispatch: {
+            gateId: pendingGate.gateId,
+            dispatchedAtUtc: new Date(V2_NOW.getTime() - 300_001)
+              .toISOString(),
+          },
+        },
+        V2_NOW,
+      ],
+    ] as const
+  ) {
+    const unproved = assessBackupV2Retention(
+      f.envelope,
+      pendingGate,
+      at,
+      value,
+      name === "stale preflight"
+        ? { ...startupSource, status: preflight }
+        : startupSource,
+    );
+    if (
+      unproved.reason !== "B2_RETENTION_STATUS_UNPROVED" ||
+      !backupRetentionAlert(unproved)
+    ) throw Error(`${name} was hidden as pending`);
+  }
+  const changedInvocation = assessBackupV2Retention(
+    f.envelope,
+    pendingGate,
+    V2_NOW,
+    pendingControl,
+    {
+      ...startupSource,
+      identity: { ...gate.custody!, invocationId: "9".repeat(32) },
+    },
+  );
+  if (
+    changedInvocation.reason !== "B2_RETENTION_STATUS_UNPROVED" ||
+    !backupRetentionAlert(changedInvocation)
+  ) throw Error("A preflight from another invocation was accepted");
   for (
     const unknown of [
       assessBackupV2Retention(

@@ -268,6 +268,23 @@ type BackupV2StopProof = {
     code: 0;
   };
 };
+export interface BackupV2PruneDispatch {
+  gateId: string;
+  dispatchedAtUtc: string;
+}
+type BackupV2PruneRetirement = {
+  schemaVersion: 1;
+  format: "backup-v2-prune-retirement";
+  gateId: string;
+  jobId: string;
+  transactionId: string;
+  unitName: string;
+  invocationId: string;
+  sourceBootId: string;
+  requestSha256: string;
+  stopProofSha256: string;
+  retiredAtUtc: string;
+};
 export interface BackupV2ControllerCapabilities {
   now(): Date;
   log(message: string): void;
@@ -3048,6 +3065,7 @@ export interface BackupV2RetentionControl {
   retryInterrupted?: boolean;
   plannedResult?: BackupV2PruneWorkerResult;
   cancellationBlockedReason?: BackupV2CancellationBlockedReason;
+  dispatch?: BackupV2PruneDispatch;
 }
 
 type RetiredRestic = NonNullable<
@@ -3141,9 +3159,16 @@ export function backupV2PruneStarting(
   gate: BackupV2Gate,
   now: Date,
   observed: BackupV2ControllerObservation,
+  dispatch?: BackupV2PruneDispatch,
 ): boolean {
-  const age = now.getTime() - Date.parse(gate.createdAtUtc);
-  return gate.kind === "prune" && age >= 0 && age <= 300_000 &&
+  const startedAt = Date.parse(
+    dispatch?.gateId === gate.gateId
+      ? dispatch.dispatchedAtUtc
+      : gate.createdAtUtc,
+  );
+  const age = now.getTime() - startedAt;
+  return gate.kind === "prune" && Number.isFinite(startedAt) && age >= 0 &&
+    age <= 300_000 &&
     observed.sourceBootId === gate.sourceBootId &&
     ["STARTING", "RUNNING"].includes(observed.unit) &&
     (observed.identity === null ||
@@ -3193,6 +3218,15 @@ export async function readBackupV2RetentionControl(
     updatedAtUtc: pending.updatedAtUtc,
   }, pending);
   same(gate.envelope, control.settings.envelope);
+  if (control.dispatch !== undefined) {
+    const dispatch = record(control.dispatch, ["gateId", "dispatchedAtUtc"]);
+    if (
+      dispatch.gateId !== gate.gateId ||
+      typeof dispatch.dispatchedAtUtc !== "string" ||
+      new Date(dispatch.dispatchedAtUtc).toISOString() !==
+        dispatch.dispatchedAtUtc
+    ) fail();
+  }
   retentionTransactionPath(control.input.transactionId, "plan");
   if (
     verifyCatalogOnly !== (control.input.snapshot.verifyCatalogOnly === true)
@@ -3239,7 +3273,7 @@ async function blockedPruneFailure(
       !exactFailureStop(gate, saved) ||
       saved.failure !== undefined && !saved.failure
     ) fail();
-    return { gate, saved, status };
+    return { gate, saved, status, transactionId: control.input.transactionId };
   }
   // A generic exact stop still needs independent idle admission. A claimed
   // terminal failure requires its corresponding failed manager and status.
@@ -3247,9 +3281,99 @@ async function blockedPruneFailure(
   return null;
 }
 
+const pruneRetirementPath = (gate: BackupV2Gate) =>
+  `${PIP_JOB_EVIDENCE_PATH}/${gate.envelope.request.jobId}/v2-${gate.gateId}-${gate.custody?.invocationId}-prune-retired.json`;
+
+function validatePruneRetirement(
+  value: unknown,
+  control: BackupV2RetentionControl,
+  gate: BackupV2Gate,
+  stopProofSha256: string,
+): void {
+  const r = record(value, [
+    "schemaVersion",
+    "format",
+    "gateId",
+    "jobId",
+    "transactionId",
+    "unitName",
+    "invocationId",
+    "sourceBootId",
+    "requestSha256",
+    "stopProofSha256",
+    "retiredAtUtc",
+  ]);
+  if (
+    r.schemaVersion !== 1 || r.format !== "backup-v2-prune-retirement" ||
+    r.gateId !== gate.gateId || r.jobId !== gate.envelope.request.jobId ||
+    r.transactionId !== control.input.transactionId ||
+    r.unitName !== gate.unitName ||
+    r.invocationId !== gate.custody?.invocationId ||
+    r.sourceBootId !== gate.sourceBootId ||
+    r.requestSha256 !== gate.envelope.requestSha256 ||
+    r.stopProofSha256 !== stopProofSha256 ||
+    typeof r.retiredAtUtc !== "string" ||
+    new Date(r.retiredAtUtc).toISOString() !== r.retiredAtUtc
+  ) fail();
+}
+
+/** A proved retirement is historical evidence. Later dispatches must not
+ * re-prove its old boot or invocation before ordinary source admission. */
+async function pruneRetirementProved(
+  control: BackupV2RetentionControl | undefined,
+  privateIO: Pick<PrivateSeam, "read">,
+): Promise<boolean> {
+  if (
+    control?.phase !== "PLAN_BLOCKED" || control.input.stage !== "PLAN" ||
+    control.result !== null
+  ) return false;
+  const gate = control.gate;
+  if (!gate.custody) fail();
+  const receipt = await privateIO.read<unknown>(pruneRetirementPath(gate));
+  if (receipt === undefined) return false;
+  const proof = await privateIO.read<BackupV2StopProof>(proofPath(gate));
+  if (
+    !proof || !proof.failure || proof.cancellation !== true ||
+    proof.artifacts !== undefined || !exactFailureStop(gate, proof)
+  ) fail();
+  validatePruneRetirement(
+    receipt,
+    control,
+    gate,
+    backupV2ArtifactSha256(backupV2ArtifactBytes(proof)),
+  );
+  return true;
+}
+
+async function recordPruneRetirement(
+  failure: NonNullable<Awaited<ReturnType<typeof blockedPruneFailure>>>,
+  privateIO: Pick<PrivateSeam, "read" | "write">,
+  now: Date,
+): Promise<void> {
+  const { gate, transactionId } = failure;
+  if (!gate.custody) fail();
+  const proof = await privateIO.read<BackupV2StopProof>(proofPath(gate));
+  if (!proof || !proof.failure || !exactFailureStop(gate, proof)) fail();
+  const receipt: BackupV2PruneRetirement = {
+    schemaVersion: 1,
+    format: "backup-v2-prune-retirement",
+    gateId: gate.gateId,
+    jobId: gate.envelope.request.jobId,
+    transactionId,
+    unitName: gate.unitName,
+    invocationId: gate.custody.invocationId,
+    sourceBootId: gate.sourceBootId,
+    requestSha256: gate.envelope.requestSha256,
+    stopProofSha256: backupV2ArtifactSha256(backupV2ArtifactBytes(proof)),
+    retiredAtUtc: now.toISOString(),
+  };
+  await privateIO.write(pruneRetirementPath(gate), receipt);
+}
+
 async function retireBlockedPrune(
   failure: NonNullable<Awaited<ReturnType<typeof blockedPruneFailure>>>,
   caps: BackupV2ControllerCapabilities,
+  privateIO: Pick<PrivateSeam, "read" | "write">,
 ): Promise<boolean> {
   if (await caps.gate.read() !== null) return false;
   const { gate, status } = failure;
@@ -3260,6 +3384,7 @@ async function retireBlockedPrune(
     return false;
   }
   await caps.failure.retire(gate);
+  await recordPruneRetirement(failure, privateIO, caps.now());
   return true;
 }
 
@@ -3344,7 +3469,7 @@ export async function reconcileBackupV2PrunePlan(
   }
   return await deps.lock(CONTROLLER_LOCK_PATH, async () => {
     const failure = await preview();
-    if (!await retireBlockedPrune(failure, caps)) fail();
+    if (!await retireBlockedPrune(failure, caps, deps.private)) fail();
     return "B2_FAILED_PRUNE_RETIRED" as const;
   });
 }
@@ -4303,6 +4428,7 @@ export async function runBackupV2RetentionCycle(
     delete current.resultSha256;
     delete current.cancellationBlockedReason;
     delete current.retryInterrupted;
+    delete current.dispatch;
     current.phase = "REQUESTED";
     current.input = {
       ...input,
@@ -4348,8 +4474,24 @@ export async function runBackupV2RetentionCycle(
           !["FAILED", "ABSENT"].includes(observed.unit)
         ) return report();
         const failure = await caps.failure.inspect(current.gate, status);
-        if (!failure) return report();
-        await caps.failure.settle(current.gate, failure);
+        if (failure) {
+          await caps.failure.settle(current.gate, failure);
+        } else {
+          // A crash can follow the exact cancellation stop before the gate is
+          // removed. The final CANCELLATION_BLOCKED status then has no failure
+          // receipt and no loaded unit to inspect. Clear only the exact stop
+          // when fresh gate settlement proves the tree and lock are free.
+          const saved = await deps.private.read<BackupV2StopProof>(
+            proofPath(current.gate),
+          );
+          if (
+            status.phase !== "CANCELLATION_BLOCKED" ||
+            saved?.cancellation !== true || saved.exactStop === undefined ||
+            saved.failure !== undefined || saved.artifacts !== undefined ||
+            !exactCancellationStop(current.gate, saved) ||
+            !await caps.gate.cleared(current.gate)
+          ) return report();
+        }
       } else {
         const settled = await caps.cancel(current.gate);
         if (settled !== "SETTLED") return block(settled.reason);
@@ -4422,6 +4564,10 @@ export async function runBackupV2RetentionCycle(
     );
     if (live === null) await caps.gate.replace(null, current.gate);
     current.phase = "RUNNING";
+    current.dispatch = {
+      gateId: current.gate.gateId,
+      dispatchedAtUtc: deps.now().toISOString(),
+    };
     await save();
     await launch();
     return await report(true);
@@ -4448,10 +4594,22 @@ export async function runBackupV2RetentionCycle(
         // With no acknowledged invocation, the exact unique unit can be
         // retried after a controller crash preceding the launch.
         await io.proveIdle(deps, state);
+        current.dispatch = {
+          gateId: current.gate.gateId,
+          dispatchedAtUtc: deps.now().toISOString(),
+        };
+        await save();
         await launch();
         return report(true);
       }
-      return report(backupV2PruneStarting(current.gate, deps.now(), observed));
+      return report(
+        backupV2PruneStarting(
+          current.gate,
+          deps.now(),
+          observed,
+          current.dispatch,
+        ),
+      );
     }
     if (!current.gate.custody) {
       const bound = validateBackupV2Gate({
@@ -4469,7 +4627,14 @@ export async function runBackupV2RetentionCycle(
     }
     await caps.acknowledge(current.gate);
     if (!observed.status) {
-      return report(backupV2PruneStarting(current.gate, deps.now(), observed));
+      return report(
+        backupV2PruneStarting(
+          current.gate,
+          deps.now(),
+          observed,
+          current.dispatch,
+        ),
+      );
     }
     const status = validateBackupV2Status(observed.status, current.gate);
     if (status.phase === "CANCELLATION_BLOCKED") {
@@ -4827,8 +4992,12 @@ export async function runBackupV2ControllerCycle(
       ]] as const
     ) {
       try {
+        if (await pruneRetirementProved(control, deps.private)) continue;
         const failure = await blockedPruneFailure(control, deps.private);
-        if (failure && !await retireBlockedPrune(failure, caps)) fail();
+        if (
+          failure &&
+          !await retireBlockedPrune(failure, caps, deps.private)
+        ) fail();
       } catch {
         await refused(
           requested,
