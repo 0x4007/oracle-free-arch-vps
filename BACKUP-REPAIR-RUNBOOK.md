@@ -459,7 +459,6 @@ Use this procedure for the settled `job-3d359976-1d47-45ed-9c18-305658fb070c` in
 
    ~~~bash
    cd "$controller"
-   b2_rearmed_at=$(date -u +%s)
    /usr/local/bin/safepi deno run --no-prompt --cached-only --no-config --no-lock --no-code-cache \
      --allow-read=.,.private --allow-write=.private --allow-run=ssh --allow-sys=uid \
      scripts/retry-backblaze-capture.ts "${binding[@]}" "$period" "$revision" |
@@ -469,10 +468,18 @@ Use this procedure for the settled `job-3d359976-1d47-45ed-9c18-305658fb070c` in
      .binding.failure.jobId == $prior and .binding.replacementRevision == $rev and .binding.periodKey == $period
    ' "$stage/cutover-retry-admission.json" >/dev/null
    new_job=$(jq -er '.replacementJobId | select(test("^job-[0-9a-f-]{36}$"))' "$stage/cutover-retry-admission.json")
-   jq -e --arg new "$new_job" --arg prior "$job_id" --arg rev "$revision" '
+   replacement_request_sha256=$(jq -er '.replacementRequestSha256 | select(test("^[0-9a-f]{64}$"))' "$stage/cutover-retry-admission.json")
+   jq -e --arg new "$new_job" --arg prior "$job_id" --arg rev "$revision" --arg digest "$replacement_request_sha256" '
      .job as $j | $j.settings.envelope.request as $r |
-     $r.jobId == $new and $r.sourceRevision == $rev and $j.predecessor.jobId == $prior
+     $r.jobId == $new and $r.sourceRevision == $rev and $j.predecessor.jobId == $prior and
+     $j.settings.envelope.requestSha256 == $digest
    ' .private/file-backup/controller.json >/dev/null
+   # A replay returns the first admission. Keep that request's original epoch so
+   # the seven-role acceptance check does not reject the successor as too old.
+   b2_rearmed_at=$(jq -er --arg new "$new_job" --arg digest "$replacement_request_sha256" '
+     .job | select(.settings.envelope.request.jobId == $new and .settings.envelope.requestSha256 == $digest) |
+     (.settings.envelope.request.requestedAtUtc | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)
+   ' .private/file-backup/controller.json)
    ~~~
 
    The private evidence file `.private/file-backup/jobs/$new_job/cutover-retry.json` contains the non-secret binding, request digest and original next-attempt time. It is written before the request. Use the controller's saved successor and its archive hash to distinguish a published request from a preparation interrupted before publication. Rerun the same bound command after an interruption. A different current job, held gate, unsettled retention or changed revision requires new evidence before further action.
@@ -488,9 +495,25 @@ Use this procedure for the settled `job-3d359976-1d47-45ed-9c18-305658fb070c` in
    fi
    systemctl --user show backblaze-file-backup.service -p Result -p ActiveState -p MainPID -p ControlPID
    jq -e --arg new "$new_job" '
-     .job | select(.settings.envelope.request.jobId == $new and .phase == "WORKER" and
-       .workerGate.state == "ACTIVE" and .workerGate.custody.invocationId != null) |
-     {phase, workerGateId: .workerGate.gateId, invocationId: .workerGate.custody.invocationId}
+     .job | select(.settings.envelope.request.jobId == $new) | . as $j |
+     select(
+       if $j.phase == "WORKER" then
+         $j.workerGate.state == "ACTIVE" and $j.workerGate.custody.invocationId != null
+       elif $j.phase == "WORKER_SETTLED" then
+         $j.workerResult != null and $j.workerStatus.phase == "CLOUD_COMPLETE"
+       elif $j.phase == "VERIFY_REQUESTED" then
+         $j.workerResult != null and $j.verifierGate.state == "PENDING"
+       elif $j.phase == "VERIFY" then
+         $j.workerResult != null and $j.verifierGate.state == "ACTIVE" and
+         $j.verifierGate.custody.invocationId != null
+       elif $j.phase == "VERIFY_SETTLED" or $j.phase == "COMPLETE" then
+         $j.verified != null and ($j.verified.receipt.archives | length) == 7
+       else false end
+     ) |
+     {phase: $j.phase, workerGateId: $j.workerGate.gateId,
+      verifierGateId: $j.verifierGate.gateId,
+      workerInvocationId: $j.workerGate.custody.invocationId,
+      verifierInvocationId: $j.verifierGate.custody.invocationId}
    ' .private/file-backup/controller.json
    ~~~
 
