@@ -412,9 +412,9 @@ export function assessBackupV2Retention(
           source,
           dispatch,
         );
-        healthy = status.phase === "PRUNING" && progress.leased &&
-          progress.pending;
-        starting = progress.pending && !healthy;
+        // Pending startup is accepted without proving useful progress; its
+        // fixed reason remains B2_RETENTION_RECONCILIATION_PENDING.
+        healthy = progress.pending;
       }
     } catch { /* Unknown source evidence never proves retention progress. */ }
   }

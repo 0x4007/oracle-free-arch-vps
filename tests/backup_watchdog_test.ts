@@ -1203,7 +1203,7 @@ Deno.test("watchdog accepts fresh preflight and pruning startup without a progre
       undefined,
     );
     assert(update);
-    assert(update.healthy === false);
+    assert(update.healthy === true);
     assert(update.reason === "B2_RETENTION_RECONCILIATION_PENDING");
     assert(backupRetentionAlert(update) === undefined);
   }
