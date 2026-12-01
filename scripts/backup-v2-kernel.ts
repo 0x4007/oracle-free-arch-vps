@@ -924,6 +924,18 @@ export async function backupV2DeletedHandleBytes(
               Number(descriptors[index]),
             );
           }
+          // A shrinking sample means the first count may already have been
+          // freed from the filesystem before statfs reads available space.
+          // Restart the census instead of carrying that stale allocation.
+          if (info.blocks < first[index].blocks) {
+            changed = true;
+            await atKernelCheck(
+              "DELETED_FD_STAT",
+              () => fail("CUSTODY"),
+              current,
+              Number(descriptors[index]),
+            );
+          }
           files.push({
             key: info.key,
             bytes: Math.max(info.blocks, first[index].blocks),
@@ -950,6 +962,7 @@ export async function backupV2DeletedHandleBytes(
       // A listing can race with independent short-lived observers. Retain
       // complete samples for surviving members and reconcile exact absences
       // against the second listing. A live new member requires a fresh scan.
+      let recheckSurvivors = false;
       for (const [current, sample] of samples) {
         if (remaining.has(current)) continue;
         if (current === expectedMain?.mainPid) {
@@ -971,12 +984,45 @@ export async function backupV2DeletedHandleBytes(
             }
           } catch (error) {
             if (!await departed(current, error)) throw error;
+            recheckSurvivors ||= sample.files.length > 0;
             samples.delete(current);
             continue;
           }
         }
         changed = true;
         await atKernelCheck("CGROUP_PROCS", () => fail("CUSTODY"), current);
+      }
+      if (recheckSurvivors) {
+        // A departing holder can expose the only observation of a shared
+        // unlinked inode that an earlier survivor scan predates. Recheck the
+        // surviving holders before using any of their earlier samples.
+        for (const [current, sample] of samples) {
+          if (!remaining.has(current)) continue;
+          start = sample.start;
+          try {
+            const fresh = await readProcess(current);
+            if (fresh.start !== sample.start) {
+              changed = true;
+              await atKernelCheck(
+                "PROC_STAT",
+                () => fail("CUSTODY"),
+                current,
+              );
+            }
+            samples.set(current, fresh);
+          } catch (error) {
+            if (!await departed(current, error)) throw error;
+            if (sample.files.length) {
+              changed = true;
+              await atKernelCheck(
+                "CGROUP_PROCS",
+                () => fail("CUSTODY"),
+                current,
+              );
+            }
+            samples.delete(current);
+          }
+        }
       }
       for (const current of after) {
         if (vanished.has(current)) throw vanished.get(current);
@@ -1251,22 +1297,27 @@ async function reobserveKernelRead<T>(read: () => Promise<T>): Promise<T> {
   }
 }
 /** Values from different process instances may never be combined. An empty
- * result means the original PID instance was absent or has been replaced. */
+ * result means the original PID instance was absent or has been replaced.
+ * Registration pins the first observed start time so a replacement PID cannot
+ * be returned as the child that was spawned. */
 async function processSnapshot<T>(
   current: number,
   run: BackupV2KernelCommand,
   collect: (before: Awaited<ReturnType<typeof processStat>>) => Promise<T>,
   expectedStart?: string,
+  pinStart = false,
 ): Promise<{ start: string; value: T } | null> {
+  let pinnedStart = expectedStart;
   for (let attempt = 0;; attempt++) {
     let before: Awaited<ReturnType<typeof processStat>> | undefined;
     try {
       before = await processStat(current, run);
-      if (expectedStart && before.start !== expectedStart) return null;
+      pinnedStart ??= pinStart ? before.start : undefined;
+      if (pinnedStart && before.start !== pinnedStart) return null;
       const value = await collect(before);
       const after = await processStat(current, run);
       if (after.start === before.start) return { start: before.start, value };
-      if (expectedStart) return null;
+      if (pinnedStart) return null;
       if (attempt >= 1) fail("CUSTODY");
     } catch (error) {
       if (!retryableRead(error)) throw error;
@@ -1274,7 +1325,7 @@ async function processSnapshot<T>(
       if (before) {
         try {
           const after = await processStat(current, run);
-          if (expectedStart && after.start !== expectedStart) return null;
+          if (pinnedStart && after.start !== pinnedStart) return null;
         } catch (failure) {
           if (absent(failure)) return null;
           if (!retryableRead(failure)) throw failure;
@@ -1295,6 +1346,8 @@ export async function readBackupV2ProcessIdentity(
       current,
       run,
       () => processGroup(current, run),
+      undefined,
+      true,
     );
     if (!observed) fail("ABSENT");
     return { startTicks: observed.start, cgroup: observed.value };

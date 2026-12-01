@@ -369,7 +369,7 @@ export function trackBackupV2CaptureNamespace(
             continue;
           }
           if (pending.length + next.value.length > DIAGNOSTIC_BYTES) {
-            fail("native diagnostic bound");
+            throw new BackupV2TarDiagnosticError("TAR_DIAGNOSTIC_BOUND");
           }
           const joined = new Uint8Array(pending.length + next.value.length);
           joined.set(pending);
@@ -425,6 +425,8 @@ async function boundedText(
   stream: ReadableStream<Uint8Array>,
   limit: number,
   log?: string,
+  bound: () => Error = () =>
+    new Error("Backup v2 capture rejected: native diagnostic bound"),
 ) {
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -434,7 +436,7 @@ async function boundedText(
   try {
     for await (const bytes of stream) {
       size += bytes.length;
-      if (size > limit) fail("native diagnostic bound");
+      if (size > limit) throw bound();
       if (file) {
         let offset = 0;
         while (offset < bytes.length) {
@@ -461,6 +463,20 @@ async function boundedText(
     offset += bytes.length;
   }
   return new TextDecoder("utf-8", { fatal: true }).decode(result);
+}
+
+/** Tar stderr is bounded before the pure classifier sees it. Its overflow is
+ * still a typed tar diagnostic failure, not an unclassified generic error. */
+export function readBackupV2TarDiagnostics(
+  stream: ReadableStream<Uint8Array>,
+  log?: string,
+): Promise<string> {
+  return boundedText(
+    stream,
+    DIAGNOSTIC_BYTES,
+    log,
+    () => new BackupV2TarDiagnosticError("TAR_DIAGNOSTIC_BOUND"),
+  );
 }
 
 async function readSmall(path: string, maximum = 8192) {
@@ -651,9 +667,8 @@ export async function createBackupV2RoleProducer(
         ? trackBackupV2CaptureNamespace(namespace, native)
         : undefined;
       tarError = observe(
-        boundedText(
+        readBackupV2TarDiagnostics(
           control?.stderr ?? namespace.stderr,
-          DIAGNOSTIC_BYTES,
           `${stage}/producer-${role}-${attemptId}.tar.log`,
         ),
       );
