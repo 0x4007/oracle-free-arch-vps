@@ -325,6 +325,8 @@ export interface BackupV2ControllerCapabilities {
       gate: BackupV2Gate,
       status: BackupV2Status,
     ): Promise<BackupV2TerminalFailure | null>;
+    /** Positive proof that the exact manager entry and job are absent. */
+    absent(gate: BackupV2Gate): Promise<boolean>;
     settle(gate: BackupV2Gate, failure: BackupV2TerminalFailure): Promise<void>;
     proved(gate: BackupV2Gate, status: BackupV2Status): Promise<boolean>;
     retire(gate: BackupV2Gate): Promise<void>;
@@ -745,6 +747,27 @@ async function inspectBackupV2TerminalFailure(
     statusSha256,
     nativeCustodySha256,
   };
+}
+
+/** Positive proof that no loaded manager entry or queued job remains for the
+ * exact unit. This is deliberately stricter than observing a stopped unit as
+ * ABSENT: a loaded failed entry still fences the next source admission. */
+async function backupV2ManagerAbsent(
+  remote: Pick<RemoteSeam, "root">,
+  gate: BackupV2Gate,
+): Promise<boolean> {
+  const script = [
+    "set -euo pipefail",
+    'test "$(cat /proc/sys/kernel/random/boot_id)" = ' +
+    shellQuote(gate.sourceBootId),
+    "unit=" + shellQuote(gate.unitName),
+    'loaded=$(systemctl list-units --all --type=service --plain --no-legend --no-pager -- "$unit")',
+    'test -z "$loaded"',
+    "jobs=$(systemctl list-jobs --no-legend --plain --no-pager)",
+    'case "$jobs" in *"$unit"*) exit 1 ;; esac',
+  ].join("\n");
+  const result = await remote.root(script);
+  return result.code === 0 && result.stdout === "" && result.stderr === "";
 }
 
 function checkFailureBinding(
@@ -2862,6 +2885,9 @@ export function realBackupV2ControllerCapabilities(
         }
         return await inspectBackupV2TerminalFailure(deps.remote, gate, status);
       },
+      async absent(gate) {
+        return await backupV2ManagerAbsent(deps.remote, gate);
+      },
       async settle(gate, failure) {
         const path = pathForClear(gate);
         const saved = await deps.private.read<StopProof>(path);
@@ -4479,8 +4505,9 @@ export async function runBackupV2RetentionCycle(
         } else {
           // A crash can follow the exact cancellation stop before the gate is
           // removed. The final CANCELLATION_BLOCKED status then has no failure
-          // receipt and no loaded unit to inspect. Clear only the exact stop
-          // when fresh gate settlement proves the tree and lock are free.
+          // receipt. Clear only the exact stop when the manager proves the
+          // unit absent and fresh gate settlement proves the tree and lock are
+          // free. A loaded failed entry still fences the next admission.
           const saved = await deps.private.read<BackupV2StopProof>(
             proofPath(current.gate),
           );
@@ -4489,6 +4516,7 @@ export async function runBackupV2RetentionCycle(
             saved?.cancellation !== true || saved.exactStop === undefined ||
             saved.failure !== undefined || saved.artifacts !== undefined ||
             !exactCancellationStop(current.gate, saved) ||
+            !await caps.failure.absent(current.gate) ||
             !await caps.gate.cleared(current.gate)
           ) return report();
         }

@@ -879,6 +879,28 @@ Deno.test("accepted backup retains prune stage reporting until controller cleanu
       !backupRetentionAlert(unproved)
     ) throw Error(`${name} was hidden as pending`);
   }
+  const youngGate = validateBackupV2Gate({
+    ...pendingGate,
+    createdAtUtc: new Date(V2_NOW.getTime() - 30_000).toISOString(),
+    updatedAtUtc: new Date(V2_NOW.getTime() - 30_000).toISOString(),
+  });
+  const youngControl = {
+    ...pendingControl,
+    gate: youngGate,
+    input: { ...pendingControl.input, gate: youngGate },
+    dispatch: undefined,
+  };
+  const youngUnproved = assessBackupV2Retention(
+    f.envelope,
+    youngGate,
+    V2_NOW,
+    youngControl,
+    startupSource,
+  );
+  if (
+    youngUnproved.reason !== "B2_RETENTION_STATUS_UNPROVED" ||
+    !backupRetentionAlert(youngUnproved)
+  ) throw Error("A young gate without recorded dispatch was hidden as pending");
   const changedInvocation = assessBackupV2Retention(
     f.envelope,
     pendingGate,

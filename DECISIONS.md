@@ -12,9 +12,9 @@ A complete retention result can have counted unaccepted objects that were too yo
 
 ## Prune startup observation and terminal retirement — 2026-12-01
 
-A prune source can publish `PREFLIGHT` before the Pi writes gate custody. The watchdog binds that status to the observed invocation and treats it as reconciliation pending only inside the startup window; it never claims useful progress. The window starts at the recorded dispatch of that gate, not at gate creation, and ordinary polls do not extend it.
+A prune source can publish `PREFLIGHT` before the Pi writes gate custody. The watchdog binds that status to the observed invocation and treats it as reconciliation pending only inside the startup window; it never claims useful progress. The window starts at the recorded dispatch of that gate, not at gate creation; a pending `PREFLIGHT` without a matching dispatch record is unproved, and ordinary polls do not extend it.
 
-An exact cancellation that recorded its stop but crashed before gate removal resumes only when the final status is `CANCELLATION_BLOCKED`, the saved cancellation has no failure receipt, and fresh gate settlement proves the tree and lock are free. It settles as `PLAN_BLOCKED` or `PARTIAL`, never as a successful plan.
+An exact cancellation that recorded its stop but crashed before gate removal resumes only when the final status is `CANCELLATION_BLOCKED`, the saved cancellation has no failure receipt, the exact unit has no loaded manager entry or job, and fresh gate settlement proves the tree and lock are free. A loaded failed entry, including one whose systemd result is not a recognized service failure, keeps the gate. It settles as `PLAN_BLOCKED` or `PARTIAL`, never as a successful plan.
 
 A verified failed-plan retirement writes one private receipt bound to the gate, transaction, invocation, original request and stop-proof digest. Later scheduled dispatches use ordinary current-source admission instead of re-proving the old invocation, which may no longer match after a reboot.
 

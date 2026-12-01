@@ -384,6 +384,7 @@ export function assessBackupV2Retention(
       const fresh = Date.parse(status.updatedAtUtc) <= now.getTime() &&
         now.getTime() - Date.parse(status.updatedAtUtc) <= 60_000;
       starting = status.phase === "PREFLIGHT" && fresh &&
+        dispatch?.gateId === liveGate.gateId &&
         backupV2PruneStarting(liveGate, now, source, dispatch);
     } catch { /* Unknown source evidence never proves retention progress. */ }
   } else if (
