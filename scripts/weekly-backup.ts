@@ -122,6 +122,9 @@ export interface BackupJournal {
 
   /** Failed phase remains visible while this metadata controls a safe resume. */
   retry?: OnlineBackupRetry;
+  /** Prior retry history carried through a persisted attempt start. A restart
+   * before the outcome must keep the same burst, attempt count and deadline. */
+  retryHistory?: OnlineBackupRetry;
   /** Pre-create service retries recheck the VPS source lock before effects. */
   requiresSourceIdleProof?: true;
 
@@ -845,7 +848,19 @@ function prepareResume(
         "Online backup phase cannot be resumed",
       );
     }
-    return { resumePhase: journal.phase };
+    const history = journal.retryHistory;
+    if (history) {
+      if (history.disposition !== "retryable") {
+        throw new OnlineBackupBlockedError(
+          "Online backup retry history is invalid",
+        );
+      }
+      retryMetadata(history, nowMs);
+    }
+    return {
+      resumePhase: journal.phase,
+      previousRetry: history ? structuredClone(history) : undefined,
+    };
   }
   const retry = journal.retry;
   if (!retry) {
@@ -922,6 +937,9 @@ export async function runBackupCycle(
   let failureResumePhase: ResumableBackupPhase | undefined;
   const save = async (phase: BackupPhase = journal.phase) => {
     journal.phase = phase;
+    if (phase === "failed" || phase === "complete") {
+      journal.retryHistory = undefined;
+    }
     if (isResumablePhase(phase)) failureResumePhase = phase;
     journal.updatedAtUtc = ops.now().toISOString();
     await ops.save(structuredClone(journal));
@@ -952,6 +970,7 @@ export async function runBackupCycle(
     if (retryBeforeAttempt) {
       const startedAtUtc = ops.now().toISOString();
       journal.attemptStartedAtUtc = startedAtUtc;
+      journal.retryHistory = structuredClone(retryBeforeAttempt);
       if (journal.reopenedAttempt) {
         journal.reopenedAttempt.startedAtUtc = startedAtUtc;
       }

@@ -46,6 +46,7 @@ import {
   backupV2RequestSha256,
   type BackupV2Status,
   validateBackupV2Gate,
+  validateBackupV2Status,
 } from "../scripts/backup-v2-runtime-contract.ts";
 import {
   type BackupV2ListedVersion,
@@ -5328,6 +5329,9 @@ Deno.test("November 30 staged terminal recovery and two normal B2 dispatches pre
     sourceBootId,
     identity: gate.custody,
     status: requestStatus,
+    statusSha256: backupV2ArtifactSha256(
+      backupV2ArtifactBytes(validateBackupV2Status(requestStatus)),
+    ),
     unit: "FAILED",
     nativeCustodySha256: nativeDigest,
     managerNamespaceReferences: null,
@@ -5558,7 +5562,11 @@ Deno.test("November 30 staged terminal recovery and two normal B2 dispatches pre
         ),
       );
       const alone = await runBackupV2ControllerCycle(h.deps, trap);
-      assert(alone.status === "FAILED" && !retired && launches === 0);
+      assert(
+        alone.status === "B2_BACKUP_FAILED" &&
+          alone.reason === "B2_BACKUP_SOURCE_CUSTODY_UNPROVED" &&
+          alone.captureRetry === undefined && !retired && launches === 0,
+      );
       assert(!h.privateMap.has(path));
       assert(!h.privateMap.has(B2_RETENTION_CONTROL_PATH));
       continue;
@@ -5824,11 +5832,9 @@ Deno.test("November 30 staged terminal recovery and two normal B2 dispatches pre
           job: {
             ...state.job!,
             phase,
-            ...(satisfied
-              ? {}
-              : {
-                cancellationBlockedReason: "SOURCE_STATUS_CANCELLATION_BLOCKED",
-              }),
+            ...(satisfied ? {} : {
+              cancellationBlockedReason: "SOURCE_STATUS_CANCELLATION_BLOCKED",
+            }),
           },
         };
         pruneRunning = false;
@@ -5836,16 +5842,24 @@ Deno.test("November 30 staged terminal recovery and two normal B2 dispatches pre
         census.privateMap.delete(B2_RETENTION_CONTROL_PATH);
         census.privateMap.set(GATE_PATH, gate);
         await census.deps.private.write(CONTROLLER_STATE_PATH, input);
-        const first = await scheduled();
+        let first = await scheduled();
         assert(first.status === "FAILED" && first.jobId === request.jobId);
+        if (satisfied) {
+          // The first dispatch finishes an interrupted failed-gate clear and
+          // intentionally defers maintenance to the next scheduled run.
+          assert(!census.privateMap.has(GATE_PATH));
+          assert(!census.privateMap.has(B2_RETENTION_CONTROL_PATH));
+          assert(first.captureRetry?.attempts === undefined);
+          first = await scheduled();
+          assert(first.status === "FAILED" && first.jobId === request.jobId);
+        }
         assert(
           first.maintenance?.retention?.status === "B2_RETENTION_PLAN_RUNNING",
         );
         assert(first.captureRetry?.attempts === (satisfied ? undefined : 1));
-        const young =
-          (await census.deps.private.read<BackupV2RetentionControl>(
-            B2_RETENTION_CONTROL_PATH,
-          ))!;
+        const young = (await census.deps.private.read<BackupV2RetentionControl>(
+          B2_RETENTION_CONTROL_PATH,
+        ))!;
         assert(
           young.input.snapshot.jobs.some((job) =>
             job.captureId === request.captureId &&
@@ -5874,10 +5888,9 @@ Deno.test("November 30 staged terminal recovery and two normal B2 dispatches pre
         assert(
           old.maintenance?.retention?.status === "B2_RETENTION_PLAN_RUNNING",
         );
-        const fresh =
-          (await census.deps.private.read<BackupV2RetentionControl>(
-            B2_RETENTION_CONTROL_PATH,
-          ))!;
+        const fresh = (await census.deps.private.read<BackupV2RetentionControl>(
+          B2_RETENTION_CONTROL_PATH,
+        ))!;
         assert(
           fresh.anchor === young.anchor &&
             fresh.input.transactionId !== young.input.transactionId,

@@ -146,7 +146,13 @@ async function assertCurrentBackupMutationAuthority(
 }
 
 export async function proveBackupRetrySourceIdle(
-  { initializeMissingLock = false } = {},
+  {
+    initializeMissingLock = false,
+    historicalCheckpointRoot,
+  }: {
+    initializeMissingLock?: boolean;
+    historicalCheckpointRoot?: string;
+  } = {},
   deps: {
     read: typeof readPrivateJson;
     readGate: typeof readGate;
@@ -178,6 +184,9 @@ export async function proveBackupRetrySourceIdle(
     deps.remote ?? source.realRemoteSeam(source.realRemoteRunner),
     await v2.backupV2SourceIdleOptions(state, privateIO, {
       initializeMissingLock: mayInitialize,
+      ...(historicalCheckpointRoot === undefined
+        ? {}
+        : { historicalCheckpointRoot }),
     }),
   );
 }

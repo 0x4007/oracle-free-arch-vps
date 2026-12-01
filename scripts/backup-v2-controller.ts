@@ -235,6 +235,7 @@ export interface BackupV2ControllerObservation {
   unit: "ABSENT" | "STARTING" | "RUNNING" | "EXITED" | "FAILED";
   identity: BackupV2SupervisorIdentity | null;
   status: unknown | null;
+  statusSha256?: string | null;
   resultBytes: Uint8Array | null;
   nativeCustodySha256?: string | null;
   managerNamespaceReferences?: number | null;
@@ -283,6 +284,21 @@ type BackupV2PruneRetirement = {
   invocationId: string;
   sourceBootId: string;
   requestSha256: string;
+  stopProofSha256: string;
+  retiredAtUtc: string;
+};
+type BackupV2FailureRetirement = {
+  schemaVersion: 1;
+  format: "backup-v2-failure-retirement";
+  gateId: string;
+  jobId: string;
+  kind: BackupV2Gate["kind"];
+  unitName: string;
+  invocationId: string;
+  sourceBootId: string;
+  requestSha256: string;
+  statusSha256: string;
+  nativeCustodySha256: string;
   stopProofSha256: string;
   retiredAtUtc: string;
 };
@@ -345,6 +361,42 @@ export interface BackupV2ControllerCapabilities {
 }
 function fail(): never {
   throw new Error("Backup v2 controller state or custody invalid");
+}
+
+function sameLockIdentity(
+  expected: Deno.FileInfo,
+  actual: Deno.FileInfo,
+): boolean {
+  return expected.isFile && actual.isFile && !expected.isSymlink &&
+    !actual.isSymlink && expected.dev === actual.dev &&
+    expected.ino === actual.ino;
+}
+
+/** Staged settlement may use only the existing controller lock inode. Never
+ * create a replacement pathname while another controller can hold the old one. */
+async function withExistingControllerLock<T>(
+  path: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  const before = await Deno.lstat(path);
+  if (!before.isFile || before.isSymlink) {
+    throw new Error("Existing controller lock is not a regular file");
+  }
+  using lock = await Deno.open(path, { read: true, write: true });
+  if (!sameLockIdentity(before, await lock.stat())) {
+    throw new Error("Controller lock changed before it was opened");
+  }
+  await lock.lock(true);
+  try {
+    const current = await Deno.lstat(path), held = await lock.stat();
+    if (
+      !sameLockIdentity(await lock.stat(), current) ||
+      !sameLockIdentity(held, current)
+    ) throw new Error("Controller lock no longer matches its pathname");
+    return await work();
+  } finally {
+    await lock.unlock();
+  }
 }
 function same(a: unknown, b: unknown): void {
   if (!isDeepStrictEqual(a, b)) fail();
@@ -647,6 +699,7 @@ function matchesBackupV2Failure(
   return Boolean(
     observed.status && !observed.resultBytes &&
       serviceFailureResults.includes(expected.result) &&
+      observed.statusSha256 === expected.statusSha256 &&
       observed.nativeCustodySha256 === expected.nativeCustodySha256 &&
       failureStatusHash(validateBackupV2Status(observed.status, gate)) ===
         expected.statusSha256,
@@ -813,6 +866,16 @@ function exactFailureStop(gate: BackupV2Gate, saved?: BackupV2StopProof) {
   return exactCancellationStop(gate, saved) && saved?.proof.unit === "FAILED" &&
     saved.proof.tree?.mainPid === 0 && saved.proof.tree.controlPid === 0;
 }
+
+const recoverableBridgeStartupReasons:
+  readonly BackupV2CancellationBlockedReason[] = [
+    "BRIDGE_SETTINGS_UNPROVED",
+    "BRIDGE_MANAGER_UNPROVED",
+    "BRIDGE_STATUS_UNPROVED",
+    "BRIDGE_SOURCE_UNPROVED",
+    "BRIDGE_SOCKET_UNPROVED",
+    "BRIDGE_READINESS_UNPROVED",
+  ];
 
 function logCancellationBlocked(
   log: BackupV2ControllerCapabilities["log"],
@@ -982,17 +1045,28 @@ async function requestBackupV2Capture(
     await deps.create(window.periodKey),
   );
   const request = settings.envelope.request;
+  // create() stamps requestedAt before its remote boot-ID read. Recheck the
+  // actual preparation time so a slow read cannot cross the week or a retry
+  // deadline and still publish a launch intent.
+  const readyAt = deps.now(), readyWindow = weekWindow(readyAt);
+  if (
+    !eligibleAt(readyAt) || readyWindow.periodKey !== window.periodKey ||
+    !cutover && backoff &&
+      nextCaptureAttemptAt(backoff, readyAt.getTime()) > readyAt.getTime()
+  ) return state;
   if (
     request.periodKey !== window.periodKey ||
+    request.periodKey !== readyWindow.periodKey ||
     cutover && request.sourceRevision !== cutover.sourceRevision
   ) fail();
-  // A request being prepared during rollover has no launch intent yet.
+  // A request being prepared during rollover has no launch intent yet. The
+  // predecessor chronology binds both ordinary and cutover admissions; only
+  // the ordinary retry delay is waived for a cutover.
   const requestedAt = Date.parse(request.requestedAtUtc);
   if (
+    backoff && requestedAt < backoff.failedAt ||
     requestedAt >= Date.parse(window.endAtUtc) ||
-    requestedAt < Date.parse(window.startAtUtc) ||
-    !cutover && backoff &&
-      nextCaptureAttemptAt(backoff, requestedAt) > requestedAt
+    requestedAt < Date.parse(window.startAtUtc)
   ) return state;
   if (state.job) {
     const previous = state.job.settings;
@@ -1087,7 +1161,7 @@ export async function stepBackupV2Controller(
     await deps.persist(checked);
     return checked;
   };
-  let retryFailed: CaptureBackoff | undefined;
+  let retryCapture = false, retryFailed: CaptureBackoff | undefined;
   if (state.job?.phase === "FAILED") {
     const job = state.job,
       gate = failureGate(job),
@@ -1111,20 +1185,33 @@ export async function stepBackupV2Controller(
         return state;
       }
       if (due) {
-        const backoff = await withBackblazeReportReason(
-          "B2_CONTROLLER_STATE_UNREADABLE",
-          () => failedCaptureBackoff(job, deps),
-        );
-        const checkedAt = deps.now().getTime();
-        if (nextCaptureAttemptAt(backoff, checkedAt) > checkedAt) return state;
-        await deps.failure.retire(gate);
-        retryFailed = backoff;
+        const oldPeriod = job.settings.envelope.request.periodKey,
+          currentPeriod = weekWindow(now).periodKey;
+        if (oldPeriod < currentPeriod) {
+          // A new weekly period starts with a fresh retry budget. The prior
+          // week's terminal custody is already proved above; do not walk an
+          // unbounded legacy chain merely to report its expired attempts.
+          await deps.failure.retire(gate);
+          retryCapture = true;
+        } else {
+          const backoff = await withBackblazeReportReason(
+            "B2_CONTROLLER_STATE_UNREADABLE",
+            () => failedCaptureBackoff(job, deps),
+          );
+          const checkedAt = deps.now().getTime();
+          if (nextCaptureAttemptAt(backoff, checkedAt) > checkedAt) {
+            return state;
+          }
+          await deps.failure.retire(gate);
+          retryCapture = true;
+          retryFailed = backoff;
+        }
       }
     }
-    if (!retryFailed) return state;
+    if (!retryCapture) return state;
   }
   if (
-    !state.job || retryFailed ||
+    !state.job || retryCapture ||
     state.job.phase === "COMPLETE" &&
       state.job.settings.envelope.request.periodKey !==
         weekWindow(now).periodKey
@@ -1333,7 +1420,24 @@ export async function stepBackupV2Controller(
     ? "SOURCE_UNIT_FAILED"
     : null;
   if (!sourceFailure && !status.finishedAtUtc) {
-    const age = now.getTime() - Date.parse(status.updatedAtUtc);
+    // The remote kernel census can take seconds and reads status.json last.
+    // Sample freshness only after that observation has completed.
+    const observedAt = deps.now();
+    const age = observedAt.getTime() - Date.parse(status.updatedAtUtc);
+    // PREFLIGHT cannot advance until gate-bound.json is acknowledged. Allow
+    // only that startup phase to retry bridge custody inside the same fresh
+    // status window; a heartbeat is not counted as useful progress.
+    const bridgeStartup = kind === "verify" &&
+      status.phase === "PREFLIGHT" &&
+      observation.unit === "RUNNING" && age >= -5000 && age <= 60_000 &&
+      (!priorStatus || priorStatus.phase === "PREFLIGHT") &&
+      (!wasBlocked ||
+        recoverableBridgeStartupReasons.includes(
+          job
+            .cancellationBlockedReason as typeof recoverableBridgeStartupReasons[
+              number
+            ],
+        ));
     const continuing = !recover && !recoverFailure &&
       observation.unit === "RUNNING" && age >= -5000 && age <= 60_000 &&
       priorStatus !== null &&
@@ -1342,19 +1446,29 @@ export async function stepBackupV2Controller(
       status.lease.usefulProgressExpiresAtMs > status.lease.observedMonotonicMs;
     // The validated transition requires real byte or inventory advance for a
     // renewed lease. Reattach only to that exact continuing invocation.
-    if (wasBlocked && !continuing) {
+    if (wasBlocked && !continuing && !bridgeStartup) {
       return await block(
         job.cancellationBlockedReason ?? "LEGACY_CANCELLATION_UNCLASSIFIED",
       );
     }
     if (observation.unit === "EXITED") {
-      return now.getTime() - Date.parse(status.updatedAtUtc) <= 90_000
+      return observedAt.getTime() - Date.parse(status.updatedAtUtc) <= 90_000
         ? state
         : await block("SOURCE_TERMINAL_STATUS_UNPROVED");
     }
     if (kind === "verify") {
-      const bridge = await deps.bridge.ensure(job.settings, gate);
-      if (typeof bridge === "object") return await block(bridge.reason);
+      let bridge = await deps.bridge.ensure(job.settings, gate);
+      if (
+        typeof bridge === "object" && bridgeStartup &&
+        recoverableBridgeStartupReasons.includes(bridge.reason)
+      ) bridge = await deps.bridge.ensure(job.settings, gate);
+      if (typeof bridge === "object") {
+        // Preserve only a PREFLIGHT startup observation. The next
+        // reconciliation must not be forced to prove progress that the
+        // unacknowledged verifier cannot make.
+        if (bridgeStartup) job.verifierStatus = status;
+        return await block(bridge.reason);
+      }
       if (bridge === "PENDING") return state;
     }
     await deps.acknowledge(gate);
@@ -1639,9 +1753,21 @@ export async function recoverBlockedBackupV2Verifier(
 export async function recoverBackupV2Failure(
   binding: BackupV2FailureRecoveryBinding,
   apply: boolean,
+  {
+    deps = realPiDeps(),
+    controllerDir = async () => {
+      const lock = await Deno.lstat(CONTROLLER_LOCK_PATH);
+      if (!lock.isFile || lock.isSymlink) fail();
+      return await Deno.realPath(".");
+    },
+    lockPath = CONTROLLER_LOCK_PATH,
+  }: {
+    deps?: PiDeps;
+    controllerDir?: () => Promise<string>;
+    lockPath?: string;
+  } = {},
 ): Promise<"B2_FAILURE_BINDING_PROVED" | "FAILED"> {
-  if (await Deno.realPath(".") !== PI_CONTROLLER_CWD) fail();
-  const deps = realPiDeps();
+  if (await controllerDir() !== PI_CONTROLLER_CWD) fail();
   const inspect = async () => {
     const input = await deps.private.read<BackupV2ControllerState>(
       CONTROLLER_STATE_PATH,
@@ -1657,7 +1783,7 @@ export async function recoverBackupV2Failure(
   const { realBackupV2BridgeRuntime } = await import(
     "./backup-v2-bridge-runtime.ts"
   );
-  return await deps.lock(CONTROLLER_LOCK_PATH, async () => {
+  return await withExistingControllerLock(lockPath, async () => {
     const { state } = await inspect();
     const caps = realBackupV2ControllerCapabilities(
       deps,
@@ -1712,7 +1838,13 @@ export async function previewBackupV2Failure(
         !matchesBackupV2Failure(gate, current, saved.failure)
       ) fail();
     }
-  } else if (!loaded) fail();
+  } else {
+    if (!loaded) fail();
+    if (
+      saved?.proof.nativeCustodySha256 != null &&
+      saved.proof.nativeCustodySha256 !== loaded.nativeCustodySha256
+    ) fail();
+  }
   same(await readBackupRuntimeGate(deps.private), live);
   same(await deps.private.read<BackupV2StopProof>(proofPath(gate)), saved);
   return "B2_FAILURE_BINDING_PROVED";
@@ -1821,11 +1953,15 @@ export async function admitBackupV2CutoverRetry(
     },
     verifyRelease = verifyBackupV2CutoverRelease,
     caps,
+    lockPath = CONTROLLER_LOCK_PATH,
+    lock = withExistingControllerLock,
   }: {
     deps?: PiDeps;
     controllerDir?: () => Promise<string>;
     verifyRelease?: (deps: PiDeps, revision: string) => Promise<void>;
     caps?: BackupV2ControllerCapabilities;
+    lockPath?: string;
+    lock?: <T>(path: string, work: () => Promise<T>) => Promise<T>;
   } = {},
 ) {
   const { failure, periodKey, replacementRevision } = binding;
@@ -1834,7 +1970,7 @@ export async function admitBackupV2CutoverRetry(
     replacementRevision === failure.sourceRevision ||
     await controllerDir() !== PI_CONTROLLER_CWD
   ) fail();
-  return await deps.lock(CONTROLLER_LOCK_PATH, async () => {
+  return await lock(lockPath, async () => {
     const input = await deps.private.read<BackupV2ControllerState>(
       CONTROLLER_STATE_PATH,
     );
@@ -2374,7 +2510,8 @@ const directory=observed.identity?${
   }+"/"+gate.envelope.request.captureId+"/v2-"+gate.gateId+"/"+observed.identity.invocationId:null;
 const statusBytes=directory?await read(directory+"/status.json",${BACKUP_V2_LIMITS.controlResponseBytes}):null;
 const resultBytes=directory?await read(directory+"/result.json",${BACKUP_V2_LIMITS.controlResponseBytes}):null;
-console.log(JSON.stringify({...observed,status:statusBytes?JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(statusBytes)):null,resultBytes:resultBytes?[...resultBytes]:null}));
+const sha256=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),b=>b.toString(16).padStart(2,"0")).join("");
+console.log(JSON.stringify({...observed,status:statusBytes?JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(statusBytes)):null,statusSha256:statusBytes?await sha256(statusBytes):null,resultBytes:resultBytes?[...resultBytes]:null}));
 `;
 }
 
@@ -2610,7 +2747,15 @@ export function realBackupV2ControllerCapabilities(
         const saved = await deps.private.read<StopProof>(
           pathForClear(expected),
         );
-        if (saved?.failure) await retireFailureUnit(expected, saved);
+        if (saved?.failure) {
+          await retireFailureUnit(expected, saved);
+          await recordFailureRetirement(
+            expected,
+            saved,
+            deps.private,
+            deps.now(),
+          );
+        }
         // Only the controller lock holder may remove the exact compared gate.
         same(await deps.private.read(GATE_PATH), expected);
         await removeGate(GATE_PATH);
@@ -3000,16 +3145,24 @@ export function realBackupV2ControllerCapabilities(
         if (saved?.failure?.statusSha256 !== failureStatusHash(status)) {
           return false;
         }
+        if (
+          await failureRetirementProved(gate, saved, deps.private)
+        ) return true;
         return await retainedProof(gate);
       },
       async retire(gate) {
         const saved = await deps.private.read<StopProof>(pathForClear(gate));
-        if (!saved?.failure || !await retainedProof(gate)) fail();
+        if (!saved?.failure) fail();
+        if (
+          await failureRetirementProved(gate, saved, deps.private)
+        ) return;
+        if (!await retainedProof(gate)) fail();
         if (
           (await deps.remote.root(backupV2RuntimeLeaseCleanupProgram(gate)))
             .code !== 0
         ) fail();
         await retireFailureUnit(gate, saved);
+        await recordFailureRetirement(gate, saved, deps.private, deps.now());
       },
     },
     async cancel(gate) {
@@ -3223,6 +3376,93 @@ const predecessorPath = (sha256: string) =>
   `${PIP_JOB_EVIDENCE_PATH}/predecessor-${sha256}.json`;
 const proofPath = (gate: BackupV2Gate) =>
   `${PIP_JOB_EVIDENCE_PATH}/${gate.envelope.request.jobId}/v2-${gate.gateId}-${gate.custody?.invocationId}-cleared.json`;
+
+const failureRetirementPath = (gate: BackupV2Gate) =>
+  `${PIP_JOB_EVIDENCE_PATH}/${gate.envelope.request.jobId}/v2-${gate.gateId}-${gate.custody?.invocationId}-failure-retired.json`;
+
+function validateFailureRetirement(
+  value: unknown,
+  gate: BackupV2Gate,
+  saved: BackupV2StopProof,
+): void {
+  const r = record(value, [
+    "schemaVersion",
+    "format",
+    "gateId",
+    "jobId",
+    "kind",
+    "unitName",
+    "invocationId",
+    "sourceBootId",
+    "requestSha256",
+    "statusSha256",
+    "nativeCustodySha256",
+    "stopProofSha256",
+    "retiredAtUtc",
+  ]);
+  if (
+    !saved.failure ||
+    r.schemaVersion !== 1 || r.format !== "backup-v2-failure-retirement" ||
+    r.gateId !== gate.gateId || r.jobId !== gate.envelope.request.jobId ||
+    r.kind !== gate.kind || r.unitName !== gate.unitName ||
+    r.invocationId !== gate.custody?.invocationId ||
+    r.sourceBootId !== gate.sourceBootId ||
+    r.requestSha256 !== gate.envelope.requestSha256 ||
+    r.statusSha256 !== saved.failure.statusSha256 ||
+    r.nativeCustodySha256 !== saved.failure.nativeCustodySha256 ||
+    r.stopProofSha256 !==
+      backupV2ArtifactSha256(backupV2ArtifactBytes(saved)) ||
+    typeof r.retiredAtUtc !== "string" ||
+    new Date(r.retiredAtUtc).toISOString() !== r.retiredAtUtc
+  ) fail();
+}
+
+async function failureRetirementProved(
+  gate: BackupV2Gate,
+  saved: BackupV2StopProof | undefined,
+  privateIO: Pick<PrivateSeam, "read">,
+): Promise<boolean> {
+  if (
+    !saved?.failure || saved.cancellation !== true ||
+    !exactFailureStop(gate, saved)
+  ) return false;
+  const receipt = await privateIO.read<unknown>(failureRetirementPath(gate));
+  if (receipt === undefined) return false;
+  validateFailureRetirement(receipt, gate, saved);
+  return true;
+}
+
+async function recordFailureRetirement(
+  gate: BackupV2Gate,
+  saved: BackupV2StopProof,
+  privateIO: Pick<PrivateSeam, "read" | "write">,
+  now: Date,
+): Promise<void> {
+  if (!saved.failure || !exactFailureStop(gate, saved)) fail();
+  const existing = await privateIO.read<unknown>(failureRetirementPath(gate));
+  if (existing !== undefined) {
+    validateFailureRetirement(existing, gate, saved);
+    return;
+  }
+  await privateIO.write(
+    failureRetirementPath(gate),
+    {
+      schemaVersion: 1,
+      format: "backup-v2-failure-retirement",
+      gateId: gate.gateId,
+      jobId: gate.envelope.request.jobId,
+      kind: gate.kind,
+      unitName: gate.unitName,
+      invocationId: gate.custody!.invocationId,
+      sourceBootId: gate.sourceBootId,
+      requestSha256: gate.envelope.requestSha256,
+      statusSha256: saved.failure.statusSha256,
+      nativeCustodySha256: saved.failure.nativeCustodySha256,
+      stopProofSha256: backupV2ArtifactSha256(backupV2ArtifactBytes(saved)),
+      retiredAtUtc: now.toISOString(),
+    } satisfies BackupV2FailureRetirement,
+  );
+}
 
 export function backupV2RetentionNeedsReconcile(
   control: BackupV2RetentionControl,
@@ -3495,12 +3735,55 @@ async function recordPruneRetirement(
   await privateIO.write(pruneRetirementPath(gate), receipt);
 }
 
+async function verifyBackupV2PruneSourceRequest(
+  control: BackupV2RetentionControl,
+  remote: Pick<RemoteSeam, "root">,
+): Promise<void> {
+  const request = control.settings.envelope.request,
+    gate = control.input.gate,
+    path =
+      `${JOBS_RUNTIME_ROOT}/${request.jobId}/prune-${gate.gateId}-request.json`,
+    parent = path.slice(0, path.lastIndexOf("/")),
+    program = `const path=${
+      JSON.stringify(path)
+    },limit=${BACKUP_V2_LIMITS.controlResponseBytes};for(const dir of ${
+      JSON.stringify([
+        BACKUP_RUNTIME_BASE,
+        JOBS_RUNTIME_ROOT,
+        parent,
+      ])
+    }){const info=await Deno.lstat(dir);if(!info.isDirectory||info.isSymlink||info.uid!==0||info.mode===null||(info.mode&511)!==448||await Deno.realPath(dir)!==dir)throw Error("Unsafe source prune request");}const before=await Deno.lstat(path);if(!before.isFile||before.isSymlink||before.uid!==0||before.nlink!==1||before.mode===null||(before.mode&511)!==384||before.size<=0||before.size>limit)throw Error("Unsafe source prune request");const bytes=await Deno.readFile(path),after=await Deno.lstat(path);if(bytes.length!==before.size||before.dev!==after.dev||before.ino!==after.ino||before.size!==after.size)throw Error("Changed source prune request");console.log(new TextDecoder("utf-8",{fatal:true}).decode(bytes));`;
+  const result = await remote.root(
+    backupV2RemoteProgram(request.jobId, program, true),
+  );
+  if (
+    result.code !== 0 ||
+    new TextEncoder().encode(result.stdout).length >
+      BACKUP_V2_LIMITS.controlResponseBytes + 1024
+  ) fail();
+  let source: Record<string, unknown>;
+  try {
+    source = JSON.parse(result.stdout) as Record<string, unknown>;
+  } catch {
+    return fail();
+  }
+  if (
+    source.schemaVersion !== 2 || source.format !== "backup-v2-prune" ||
+    source.stage !== control.input.stage ||
+    source.transactionId !== control.input.transactionId ||
+    !isDeepStrictEqual(validateBackupV2Gate(source.gate), gate)
+  ) fail();
+}
+
 async function retireBlockedPrune(
   failure: NonNullable<Awaited<ReturnType<typeof blockedPruneFailure>>>,
+  control: BackupV2RetentionControl,
   caps: BackupV2ControllerCapabilities,
   privateIO: Pick<PrivateSeam, "read" | "write">,
+  remote: Pick<RemoteSeam, "root">,
 ): Promise<boolean> {
   if (await caps.gate.read() !== null) return false;
+  await verifyBackupV2PruneSourceRequest(control, remote);
   const { gate, status } = failure;
   if (
     !await caps.failure.proved(gate, status) &&
@@ -3553,6 +3836,7 @@ export async function reconcileBackupV2PrunePlan(
       catalog && backupV2RetentionNeedsReconcile(catalog) ||
       await readBackupRuntimeGate(deps.private) !== null
     ) fail();
+    await verifyBackupV2PruneSourceRequest(control!, deps.remote);
     const { gate, saved, status } = failure;
     if (
       gate.envelope.request.jobId !== binding.jobId ||
@@ -3567,6 +3851,11 @@ export async function reconcileBackupV2PrunePlan(
       status,
     );
     if (saved.failure && loaded) same(saved.failure, loaded);
+    if (
+      !saved.failure && loaded &&
+      saved.proof.nativeCustodySha256 != null &&
+      saved.proof.nativeCustodySha256 !== loaded.nativeCustodySha256
+    ) fail();
     const evidence = loaded ?? saved.failure;
     if (!evidence || evidence.statusSha256 !== failureStatusHash(status)) {
       fail();
@@ -3594,7 +3883,16 @@ export async function reconcileBackupV2PrunePlan(
   }
   return await deps.lock(CONTROLLER_LOCK_PATH, async () => {
     const failure = await preview();
-    if (!await retireBlockedPrune(failure, caps, deps.private)) fail();
+    const control = await readBackupV2RetentionControl(deps.private);
+    if (
+      !control || !await retireBlockedPrune(
+        failure,
+        control,
+        caps,
+        deps.private,
+        deps.remote,
+      )
+    ) fail();
     return "B2_FAILED_PRUNE_RETIRED" as const;
   });
 }
@@ -3626,10 +3924,93 @@ type CleanupProof = {
     & { code: 0 };
 };
 
+async function readHistoricalBackupCheckpoint(
+  root: string,
+  jobId: string,
+): Promise<unknown> {
+  if (!/^job-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(jobId)) {
+    throw new Error("Historical checkpoint job identity is invalid");
+  }
+  // Bind a relative checkpoint root to the canonical controller tree. Resolving
+  // the process cwd here would require an unrelated read permission in the
+  // weekly Oracle service, which runs with --allow-read=.private.
+  const expectedRoot = root.startsWith("/")
+    ? root
+    : `${PI_CONTROLLER_CWD}/${root}`;
+  if (await Deno.realPath(root).catch(() => "") !== expectedRoot) {
+    throw new Error("Historical checkpoint directory identity is unproved");
+  }
+  const directory = `${expectedRoot}/${jobId}`;
+  const rootInfo = await Deno.lstat(root).catch(() => null);
+  if (
+    !rootInfo || !rootInfo.isDirectory || rootInfo.isSymlink ||
+    rootInfo.mode === null || (rootInfo.mode & 0o777) !== 0o700 ||
+    await Deno.realPath(root).catch(() => "") !== expectedRoot
+  ) throw new Error("Historical checkpoint directory identity is unproved");
+  const directoryInfo = await Deno.lstat(directory).catch(() => null);
+  if (
+    !directoryInfo || !directoryInfo.isDirectory ||
+    directoryInfo.isSymlink || directoryInfo.uid !== rootInfo.uid ||
+    directoryInfo.mode === null || (directoryInfo.mode & 0o777) !== 0o700 ||
+    await Deno.realPath(directory).catch(() => "") !==
+      `${expectedRoot}/${jobId}`
+  ) throw new Error("Historical checkpoint directory identity is unproved");
+  const path = `${directory}/settled-controller.json`;
+  const before = await Deno.lstat(path).catch((error) => {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw error;
+  });
+  if (!before) return undefined;
+  if (!before.isFile || before.isSymlink) {
+    throw new Error("Historical checkpoint must be a regular file");
+  }
+  if (
+    before.uid !== rootInfo.uid || before.nlink !== 1 ||
+    before.mode === null || (before.mode & 0o777) !== 0o600
+  ) throw new Error("Historical checkpoint file identity is unproved");
+  if (
+    !Number.isSafeInteger(before.size) || before.size <= 0 ||
+    before.size > BACKUP_V2_LIMITS.controlResponseBytes
+  ) throw new Error("Historical checkpoint exceeds its read bound");
+
+  using file = await Deno.open(path, { read: true });
+  const opened = await file.stat();
+  if (
+    !opened.isFile || opened.dev !== before.dev || opened.ino !== before.ino ||
+    opened.uid !== before.uid || opened.nlink !== before.nlink ||
+    opened.mode !== before.mode || opened.size !== before.size
+  ) throw new Error("Historical checkpoint changed before read");
+
+  const bytes = new Uint8Array(before.size);
+  let at = 0;
+  while (at < bytes.length) {
+    const count = await file.read(bytes.subarray(at));
+    if (count === null || count <= 0) {
+      throw new Error("Historical checkpoint was truncated during read");
+    }
+    at += count;
+  }
+  if (await file.read(new Uint8Array(1)) !== null) {
+    throw new Error("Historical checkpoint grew during read");
+  }
+  const after = await Deno.lstat(path);
+  const ended = await file.stat();
+  if (
+    !after.isFile || after.isSymlink || after.dev !== before.dev ||
+    after.ino !== before.ino || after.uid !== before.uid ||
+    after.nlink !== before.nlink || after.mode !== before.mode ||
+    after.size !== before.size || ended.dev !== opened.dev ||
+    ended.ino !== opened.ino || ended.size !== opened.size ||
+    ended.mode !== opened.mode
+  ) throw new Error("Historical checkpoint changed during read");
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+}
+
 async function legacySourceIdleOptions(
   legacy: ControllerState | undefined,
   privateIO: Pick<PrivateSeam, "read">,
   now: Date,
+  historicalCheckpointRoot = PIP_JOB_EVIDENCE_PATH,
 ): Promise<SourceIdleOptions> {
   const operator = legacy?.job?.phase === "FAILED"
     ? await (await import("./backblaze-operator-continuation.ts"))
@@ -3640,9 +4021,7 @@ async function legacySourceIdleOptions(
     operator,
     now,
     readLegacyCheckpoint: (jobId) =>
-      privateIO.read(
-        `${PIP_JOB_EVIDENCE_PATH}/${jobId}/settled-controller.json`,
-      ),
+      readHistoricalBackupCheckpoint(historicalCheckpointRoot, jobId),
   };
 }
 
@@ -3661,10 +4040,19 @@ async function backupV2MaintenanceSettled(
 export async function backupV2SourceIdleOptions(
   state: BackupV2ControllerState | undefined,
   privateIO: Pick<PrivateSeam, "read">,
-  { initializeMissingLock = false, now = new Date() } = {},
+  {
+    initializeMissingLock = false,
+    historicalCheckpointRoot = PIP_JOB_EVIDENCE_PATH,
+    now = new Date(),
+  } = {},
 ): Promise<SourceIdleOptions> {
   return {
-    ...await legacySourceIdleOptions(state?.legacy, privateIO, now),
+    ...await legacySourceIdleOptions(
+      state?.legacy,
+      privateIO,
+      now,
+      historicalCheckpointRoot,
+    ),
     proveLoadedUnits: true,
     initializeMissingLock: initializeMissingLock &&
       await backupV2SourceCanReplaceLock(state, privateIO).catch(() => false),
@@ -4491,7 +4879,7 @@ export async function runBackupV2RetentionCycle(
       }
       if (!state.catalog.length) return null;
     }
-    if (state.job?.phase === "FAILED") {
+    if (state.job?.phase === "FAILED" && !verifyCatalogOnly) {
       const gate = failureGate(state.job), status = failureStatus(state.job);
       if (!status || !await caps.failure.proved(gate, status)) return null;
       if (mode === "scheduled") await caps.failure.retire(gate);
@@ -4966,21 +5354,32 @@ export async function runBackupV2ControllerCycle(
     const backup = backupV2ControllerReport(state, now, damaged);
     const maintenance = { ...reports, ...observations };
     let captureRetry: BackblazeRetryReport | undefined;
-    try {
-      if (
-        state.job?.phase === "FAILED" && !backupV2PeriodSatisfied(state, now)
-      ) {
-        const backoff = await failedCaptureBackoff(state.job, caps);
-        captureRetry = {
-          periodKey: backoff.periodKey,
-          attempts: backoff.attempts,
-          nextAttemptAtUtc: new Date(
-            nextCaptureAttemptAt(backoff, now.getTime()),
-          ).toISOString(),
-        };
+    if (
+      state.job?.phase === "FAILED" && !backupV2PeriodSatisfied(state, now)
+    ) {
+      const gate = failureGate(state.job), status = failureStatus(state.job);
+      let proved = false;
+      try {
+        proved = status !== null && await caps.failure.proved(gate, status);
+      } catch {
+        proved = false;
       }
-    } catch {
-      failed ??= "B2_CONTROLLER_STATE_UNREADABLE";
+      if (!proved) {
+        failed ??= "B2_BACKUP_SOURCE_CUSTODY_UNPROVED";
+      } else {
+        try {
+          const backoff = await failedCaptureBackoff(state.job, caps);
+          captureRetry = {
+            periodKey: backoff.periodKey,
+            attempts: backoff.attempts,
+            nextAttemptAtUtc: new Date(
+              nextCaptureAttemptAt(backoff, now.getTime()),
+            ).toISOString(),
+          };
+        } catch {
+          failed ??= "B2_CONTROLLER_STATE_UNREADABLE";
+        }
+      }
     }
     if (
       !failed && backup.healthy &&
@@ -5158,7 +5557,13 @@ export async function runBackupV2ControllerCycle(
         const failure = await blockedPruneFailure(control, deps.private);
         if (
           failure &&
-          !await retireBlockedPrune(failure, caps, deps.private)
+          !await retireBlockedPrune(
+            failure,
+            control!,
+            caps,
+            deps.private,
+            deps.remote,
+          )
         ) fail();
       } catch {
         await refused(
@@ -5172,6 +5577,9 @@ export async function runBackupV2ControllerCycle(
     }
   }
 
+  const failureCleanupPending = value.schemaVersion === 2 &&
+      value.job?.phase === "FAILED" && liveGate !== null,
+    failureCleanupCompleted = { value: false };
   // A terminal plan-only or refused transaction cannot keep a due capture
   // behind maintenance. Schedule the backup before creating a new plan.
   try {
@@ -5200,6 +5608,19 @@ export async function runBackupV2ControllerCycle(
       reasonForBackblazeError(error, "B2_BACKUP_STEP_FAILED"),
     );
   }
-  if (!observations.retention) await retention("scheduled", prune);
+  if (failureCleanupPending && state.job?.phase === "FAILED") {
+    try {
+      failureCleanupCompleted.value =
+        await readBackupRuntimeGate(deps.private) === null;
+    } catch {
+      return await publishBackup("B2_BACKUP_GATE_UNKNOWN");
+    }
+  }
+  // Complete the failed-gate cleanup in this dispatch, but let the next
+  // scheduled run own retention. Otherwise a maintenance plan can outrank the
+  // due capture immediately after an interrupted gate clear.
+  if (!observations.retention && !failureCleanupCompleted.value) {
+    await retention("scheduled", prune);
+  }
   return await publishBackup();
 }

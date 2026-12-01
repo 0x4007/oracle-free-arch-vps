@@ -898,15 +898,22 @@ export function realBackupV2BridgeRuntime(
           paths = backupV2BridgeRuntimePaths(gate),
           input = await saved(gate),
           ctx = await context();
-        if (!input && mode === "cancel") {
-          // Settings are persisted before the keeper launch. A verifier
-          // failing in preflight may never have had a bridge to close.
+        // Settings are persisted before the entry point is written and the
+        // keeper is launched. A verifier failing in preflight may never have
+        // had a bridge to close; an interrupted setup can therefore leave
+        // only settings.json behind. Prove the pre-launch state from the
+        // absent entry point, status, receipt, manager and custom socket, not
+        // from settings being absent too.
+        const prelaunch = mode === "cancel" &&
+          !await deps.private.read<SavedStatus>(paths.status) &&
+          !await deps.private.read(paths.close) &&
+          !await deps.private.read(paths.settlementIntent) &&
+          !await deps.private.read(paths.settled) &&
+          !await deps.private.readBytes(paths.entry, MAX);
+        if (prelaunch) {
           if (
-            await deps.private.read<SavedStatus>(paths.status) ||
-            await deps.private.read(paths.close) ||
-            await deps.private.read(paths.settlementIntent) ||
-            await deps.private.read(paths.settled) ||
-            await deps.private.readBytes(paths.entry, MAX)
+            input &&
+            input.sourceDirectory !== ctx.worker.backupV2GateDirectory(gate)
           ) fail();
           reason = "BRIDGE_MANAGER_UNPROVED";
           const unit = await localUnit(ctx.run, paths.unitName);
@@ -1045,15 +1052,21 @@ export function realBackupV2BridgeRuntime(
           return "CLOSED";
         }
         reason = "BRIDGE_TERMINAL_PROCESSES_UNPROVED";
-        const failedCancellation = mode === "cancel" &&
-          status.bridge.reason === "CANCELLED" &&
+        // A failed keeper that recorded CLOSED proved its SSH children,
+        // stdin handles and custom socket were gone before exiting. Tunnel
+        // loss and lease expiry take the same exact stop/reset path as an
+        // explicit cancellation; every other close condition stays fenced.
+        const failedKeeperClosure = mode === "cancel" &&
+          (status.bridge.reason === "CANCELLED" ||
+            status.bridge.reason === "TUNNEL_LOST" ||
+            status.bridge.reason === "LEASE_EXPIRED") &&
           unit.props.ActiveState === "failed" &&
           unit.props.SubState === "failed";
         if (
           unit.props.MainPID !== "0" || unit.props.ControlPID !== "0" ||
           !(unit.props.ActiveState === "active" &&
               unit.props.SubState === "exited" ||
-            failedCancellation && unit.empty) ||
+            failedKeeperClosure && unit.empty) ||
           status.bridge.pendingOperations !== 0
         ) fail();
         reason = "BRIDGE_SOCKET_UNPROVED";
@@ -1070,7 +1083,8 @@ export function realBackupV2BridgeRuntime(
             .trim();
         if (
           provedAgent &&
-          (failedCancellation || !/^[1-9][0-9]*:[1-9][0-9]*$/.test(provedAgent))
+          (failedKeeperClosure ||
+            !/^[1-9][0-9]*:[1-9][0-9]*$/.test(provedAgent))
         ) fail();
         reason = "BRIDGE_EXACT_STOP_UNPROVED";
         if (!priorIntent) {
@@ -1126,7 +1140,7 @@ export function realBackupV2BridgeRuntime(
         let settledUnit = await readKeeper();
         // The manager can retain a failed transient unit after a clean stop.
         if (
-          failedCancellation && settledUnit.props.ActiveState === "failed" &&
+          failedKeeperClosure && settledUnit.props.ActiveState === "failed" &&
           settledUnit.props.SubState === "failed"
         ) {
           if (

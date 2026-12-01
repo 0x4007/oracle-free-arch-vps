@@ -1928,7 +1928,7 @@ async function failedReplacementFixture(
   const pi = {
     now: f.deps.now,
     sleep: async () => {},
-    lock: async (_path: string, run: () => Promise<unknown>) => await run(),
+    lock: <T>(_path: string, run: () => Promise<T>) => run(),
     private: {
       read: async (path: string) =>
         structuredClone(
@@ -1948,6 +1948,7 @@ async function failedReplacementFixture(
     deps: pi,
     controllerDir: async () => PI_CONTROLLER_CWD,
     caps: f.deps,
+    lock: <T>(_path: string, run: () => Promise<T>) => run(),
     verifyRelease: async (_pi: PiDeps, revision: string) => {
       equal(revision, replacementRevision);
     },
@@ -2667,6 +2668,9 @@ Deno.test("a recorded prune retirement is not reproved after a reboot", async ()
   const observed = completeObservation(gate, {}, "CLEANED");
   observed.unit = "FAILED";
   observed.status = status(gate, "CANCELLATION_BLOCKED");
+  observed.statusSha256 = backupV2ArtifactSha256(
+    backupV2ArtifactBytes(observed.status),
+  );
   observed.resultBytes = null;
   const proof =
     `${PIP_JOB_EVIDENCE_PATH}/${gate.envelope.request.jobId}/v2-${gate.gateId}-${
@@ -2695,6 +2699,9 @@ Deno.test("a recorded prune retirement is not reproved after a reboot", async ()
   const events: string[] = [], oldInvocationReads: string[] = [];
   const original = pi.remote.root;
   pi.remote.root = async (script) => {
+    if (script.includes("-request.json")) {
+      return f.out(JSON.stringify(initial.input));
+    }
     if (script.includes("SOURCE_IDLE") && loaded) return f.out("", 1);
     if (script.includes("reset-failed --")) {
       assert(script.includes(gate.unitName));
@@ -2859,7 +2866,7 @@ async function acceptedRetentionFixture() {
   let now = new Date(END), launches = 0;
   const pi = {
     now: () => now,
-    lock: async (_path: string, run: () => Promise<unknown>) => await run(),
+    lock: <T>(_path: string, run: () => Promise<T>) => run(),
     sleep: async () => {},
     private: {
       read: async (path: string) => structuredClone(files.get(path)),
@@ -2950,6 +2957,9 @@ Deno.test("scheduled dispatch proves and retires the old pinned PLAN failure bef
     if (!generic) {
       observed.unit = "FAILED";
       observed.status = status(gate, "CANCELLATION_BLOCKED");
+      observed.statusSha256 = backupV2ArtifactSha256(
+        backupV2ArtifactBytes(observed.status),
+      );
       observed.resultBytes = null;
     }
     const proof =
@@ -2986,6 +2996,9 @@ Deno.test("scheduled dispatch proves and retires the old pinned PLAN failure bef
     const events: string[] = [];
     const previews: boolean[] = [];
     pi.remote.root = async (script) => {
+      if (script.includes("-request.json")) {
+        return out(JSON.stringify(initial.input));
+      }
       if (script.includes("SOURCE_IDLE") && loaded) return out("", 1);
       if (script.includes("reset-failed --")) {
         assert(
