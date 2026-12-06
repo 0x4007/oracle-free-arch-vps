@@ -13,6 +13,10 @@ import {
   backblazeReportReason,
   type BackblazeReportReasonFields,
 } from "./backup-v2-report-reasons.ts";
+import {
+  type BackupV2FreeSpaceFailure,
+  backupV2FreeSpaceFailure,
+} from "./backup-v2-capacity.ts";
 
 export const B2_RETENTION_ROOT = ".private/file-backup/retention";
 export const B2_RETENTION_CONTROL_PATH = B2_RETENTION_ROOT +
@@ -41,6 +45,8 @@ export const B2_RETENTION_CATEGORIES = [
 ] as const;
 export const B2_CATALOG_DAMAGED_ALERT = "B2_RETENTION_CATALOG_DAMAGED";
 export const B2_RETENTION_ORPHAN_ALERT = "B2_RETENTION_ORPHANS_PRESENT";
+export const B2_RETENTION_BACKOFF_PATH =
+  ".private/file-backup/retention/backoff-v2.json";
 
 export type BackblazeMaintenanceMode = "scheduled" | "plan" | "verify-catalog";
 
@@ -52,6 +58,19 @@ export interface BackblazeMaintenanceResult
   retention?: BackupV2RetentionSummary;
   retentionTransactionId?: string;
   checkedCaptureIds?: string[];
+}
+
+export interface BackupV2RetentionFailure {
+  reason: BackblazeReportReason;
+  failedAtUtc: string;
+  retryAfterUtc: string;
+  attempts: number;
+  freeSpace?: BackupV2FreeSpaceFailure;
+}
+
+export interface BackupV2RetentionBackoff extends BackupV2RetentionFailure {
+  schemaVersion: 1;
+  format: "backup-v2-retention-backoff";
 }
 
 export interface BackblazeMaintenanceReports {
@@ -237,11 +256,13 @@ function maintenanceRecord(
       terminal?.summary.blockReason ?? "B2_RETENTION_STATUS_UNPROVED",
     )
     : undefined;
+  const freeSpace = backupV2FreeSpaceFailure(raw.freeSpace);
   const result: BackblazeMaintenanceResult = {
     observedAtUtc,
     status,
     healthy,
     ...(reason ? backblazeReportExplanation(reason) : {}),
+    ...(freeSpace ? { freeSpace } : {}),
     ...(transactionId ? { retentionTransactionId: transactionId } : {}),
     ...(terminal ? { retention: terminal.summary } : {}),
     ...(terminal?.checkedCaptureIds
@@ -291,6 +312,7 @@ export async function publishMaintenanceReport(
     healthy: result.healthy,
     observedAtUtc: result.observedAtUtc,
     ...(result.reason ? backblazeReportExplanation(result.reason) : {}),
+    ...(result.freeSpace ? { freeSpace: result.freeSpace } : {}),
     ...(result.retentionTransactionId
       ? { transactionId: result.retentionTransactionId }
       : {}),

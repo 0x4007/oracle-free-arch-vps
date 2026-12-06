@@ -1,6 +1,7 @@
 import {
   ALERT_REMINDER_MS,
   ALERT_RETRY_MS,
+  backblazeScheduledOutcome,
   backupAlertDestination,
   type BackupAlertObservation,
   backupRetentionAlert,
@@ -111,6 +112,100 @@ Deno.test("backup notifications migrate the old Mac approval and accept an HTTPS
     }
     assert(failed);
   }
+});
+
+Deno.test({
+  name: "free-space refusals name the measured VPS free and required bytes",
+  ignore: !canUseBackupTestFixtures,
+  fn: () =>
+    withLedgerFixture(async (notify) => {
+      const transactionId = "61d5c174-45ff-4d7d-baec-57d06da81e89";
+      const categories = Object.fromEntries(
+        B2_RETENTION_CATEGORIES.map((name) => [
+          name,
+          { objects: 0, bytes: 0, plannedObjects: 0, plannedBytes: 0 },
+        ]),
+      ) as BackupV2RetentionSummary["categories"];
+      const summary: BackupV2RetentionSummary = {
+        keptGenerations: 2,
+        bucketBytes: 100,
+        categories,
+        blockReason: null,
+        damagedCaptureIds: [],
+        deletedObjects: 0,
+        deletedBytes: 0,
+        reconciledAbsentObjects: 0,
+        reconciledAbsentBytes: 0,
+      };
+      const observation = backupRetentionAlert({
+        status: "B2_RETENTION_PLAN_BLOCKED",
+        healthy: false,
+        reason: "B2_RETENTION_SOURCE_FREE_SPACE",
+        retentionTransactionId: transactionId,
+        retention: summary,
+        freeSpace: {
+          observedAtUtc: at().toISOString(),
+          availableBytes: 0,
+          allocatedWorkspaceBytes: 10526720,
+          requiredBytes: 1331650560,
+        },
+      });
+      assert(observation?.outcome === "B2_RETENTION_SOURCE_FREE_SPACE");
+      let message = "";
+      const request: typeof fetch = (input, init) => {
+        message = String(init?.body);
+        return Promise.resolve(receipt(input, init));
+      };
+      await notify([observation!], { now: at(), request });
+      assert(
+        message.includes(
+          "VPS free space 0 bytes (0 bytes); required 1.24 GiB (1331650560 bytes).",
+        ),
+      );
+      assert(
+        backblazeScheduledOutcome({
+          status: "FAILED",
+          healthy: false,
+          reason: "B2_BACKUP_SOURCE_FREE_SPACE",
+        }) === "B2_BACKUP_SOURCE_FREE_SPACE",
+      );
+    }),
+});
+
+Deno.test({
+  name:
+    "a failed PLAN without a result summary preserves its reason and free-space bytes",
+  ignore: !canUseBackupTestFixtures,
+  fn: () =>
+    withLedgerFixture(async (notify) => {
+      const observation = backupRetentionAlert({
+        status: "B2_RETENTION_PLAN_BLOCKED",
+        healthy: false,
+        reason: "B2_RETENTION_SOURCE_FREE_SPACE",
+        retentionTransactionId: "61d5c174-45ff-4d7d-baec-57d06da81e89",
+        freeSpace: {
+          observedAtUtc: at().toISOString(),
+          availableBytes: 0,
+          allocatedWorkspaceBytes: 10526720,
+          requiredBytes: 1331650560,
+        },
+      });
+      assert(observation?.outcome === "B2_RETENTION_SOURCE_FREE_SPACE");
+      assert(observation.freeSpace?.requiredBytes === 1331650560);
+      const messages: string[] = [];
+      const request: typeof fetch = (input, init) => {
+        messages.push(String(init?.body));
+        return Promise.resolve(receipt(input, init));
+      };
+      await notify([observation!], { now: at(), request });
+      assert(messages.length === 1);
+      assert(messages[0].includes("B2_RETENTION_SOURCE_FREE_SPACE"));
+      assert(
+        messages[0].includes(
+          "VPS free space 0 bytes (0 bytes); required 1.24 GiB (1331650560 bytes).",
+        ),
+      );
+    }),
 });
 
 Deno.test({

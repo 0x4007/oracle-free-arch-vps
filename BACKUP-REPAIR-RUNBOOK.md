@@ -589,6 +589,42 @@ The Oracle pair and Backblaze capture `generation-1e3e32b8-4c3b-46cd-bc14-f2f78a
    ' .private/reports/backblaze-retention.json
    ~~~
 
+## Recover a retention launch that failed before custody
+
+A source prune unit can fail during START before the Pi binds the gate. The Pi control then stays `RUNNING` with a `PENDING` gate and `custody: null`, while the source has already written the exact `ACTIVE` gate, `CANCELLATION_BLOCKED` status, typed `FREE_SPACE` failure and terminal native custody under the invocation directory. The December 1 `prune` mode requires a bound custody and a `PLAN_BLOCKED` control, so it refuses this state. Use the fixed release's `prune-start` mode.
+
+Apply standard deployment steps 1 through 4 on both hosts with the three Pi timers paused: build and stage the archive, derive the install list, install the new immutable VPS runtime and complete the Pi cutover. From the Pi controller directory and the protected stage, run the read-only check with the exact job, gate, request, source revision and transaction.
+
+~~~bash
+set -euo pipefail
+controller=/home/pi/ops/weekly-backup-controller
+test "$(id -un)" = pi
+cd "$controller"
+stage=$(realpath -e -- "$stage")
+job=job-11bff469-d219-4a61-b77f-64829eb743d0
+gate=22682ff1-9e31-46af-9a9c-2b9c1b92e82e
+request=765e478680dd1686531414daadcf9cd557ff644d5e559447e2987564fb921754
+revision=0d188bd9696e69d1500238497b67f468014e97e4
+transaction=58bd89b2-0ad5-4cfb-9c17-29788128bb9b
+run_prune_start() {
+  local mode=$1
+  local -a write=()
+  if [[ $mode == settle ]]; then write=(--allow-write=.private); fi
+  /usr/local/bin/safepi deno run --no-prompt --cached-only --no-config --no-lock --no-code-cache     --allow-read=.,.private,"$stage/tree" --allow-run=ssh --allow-sys=uid "${write[@]}"     "$stage/tree/config/backup-repair/reconcile-failed.ts" "$mode" "$job" "$gate"     "$request" prune-start "$revision" "$transaction"
+}
+run_prune_start check
+~~~
+
+Require `B2_FAILED_PRUNE_START_BINDING_PROVED`. The check proves the exact failed manager invocation, a source gate bound to the same invocation, a terminal `CANCELLATION_BLOCKED` or `FAILED` status with zero useful progress, a matching native custody hash, and a free source lock. It also accepts a never-started launch only when the exact manager entry and source artifact directory are both absent.
+
+Run the settle mode under the existing controller lock.
+
+~~~bash
+run_prune_start settle
+~~~
+
+Require `B2_FAILED_PRUNE_START_SETTLED`. The command records the exact retirement, resets the failed unit, clears the Pi gate, writes `PLAN_BLOCKED` (or `PARTIAL` for EXECUTE) with `B2_RETENTION_SOURCE_FREE_SPACE` and the measured free/required bytes, and records a 15-minute retention backoff. A never-started launch records `B2_RETENTION_LAUNCH_FAILED`. Verify the unit is unloaded and the gate is absent, run the read-only source and guest preflight, then apply standard steps 6 and 7 in order: Oracle first, Backblaze second.
+
 ## Migrate the Oracle retry timer
 
 The Pi has its locally generated timer at `/home/pi/.config/systemd/user/weekly-backup.timer`. The release installer receipt covers the service fragment but excludes the timer. The generator reads the local approved schedule when the supervisor runs this migration. The existing Sunday calendar remains due, but the old timer can lose intervening rechecks when its monotonic anchor is unavailable after rearm. The new timer uses an independent UTC calendar for the existing fifteen-minute recheck.

@@ -7596,6 +7596,12 @@ Deno.test("managed retention publishes exact source PLAN before EXECUTE and trim
         },
         cleared: (gate: BackupV2Gate) =>
           Promise.resolve(cleared.has(gate.gateId)),
+        abandon: (gate: BackupV2Gate) => {
+          assert(JSON.stringify(gate) === JSON.stringify(live));
+          live = null;
+          cleared.add(gate.gateId);
+          return Promise.resolve();
+        },
       },
       observe() {
         return Promise.resolve(observed ?? absent());
