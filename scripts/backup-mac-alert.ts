@@ -256,8 +256,9 @@ export function backupRetentionAlert(
   } catch {
     return {
       stream,
-      outcome: "B2_RETENTION_BLOCKED",
+      outcome: failed ? failureOutcome : "B2_RETENTION_BLOCKED",
       reportReason: reportReason ?? "B2_REPORT_INVALID",
+      ...(freeSpace ? { freeSpace } : {}),
     };
   }
   return {

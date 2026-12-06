@@ -5288,14 +5288,27 @@ function samePruneStartProof(
       saved.failure && isDeepStrictEqual(saved.failure, proof.failure) &&
       isDeepStrictEqual(saved.gate, gate) &&
       isDeepStrictEqual(
-        saved.proof,
-        { ...proof.observation, resultBytes: null },
+        stablePruneStartObservation(saved.proof),
+        stablePruneStartObservation(proof.observation),
       ) &&
       saved.exactStop?.unitName === gate.unitName &&
       saved.exactStop.invocationId === gate.custody.invocationId &&
       saved.exactStop.sourceBootId === gate.sourceBootId &&
       saved.exactStop.completed === true && saved.exactStop.code === 0,
   );
+}
+
+/** The Pi's local monotonic clock changes on every observation and cannot bind
+ * a saved proof to a later read. Keep every source-provided field. */
+function stablePruneStartObservation(
+  observation: BackupV2ControllerObservation,
+): BackupV2ControllerObservation {
+  const stable = structuredClone(observation);
+  if (stable.tree) {
+    delete (stable.tree as Partial<BackupV2TreeObservation>)
+      .observedMonotonicMs;
+  }
+  return { ...stable, resultBytes: null };
 }
 
 async function saveBackupV2PruneStartProof(
@@ -5428,6 +5441,7 @@ async function settleBackupV2PruneStart(
   } else {
     const pending = validateBackupV2Gate(live);
     if (pending.custody === null) {
+      same(pending, control.input.gate);
       await caps.gate.replace(pending, current.gate);
     } else same(pending, current.gate);
   }
@@ -5443,16 +5457,25 @@ export interface BackupV2PruneStartRecoveryBinding {
   transactionId: string;
 }
 
+export interface BackupV2PruneStartRecoveryOptions {
+  deps?: PiDeps;
+  caps?: BackupV2ControllerCapabilities;
+  controllerDir?: () => Promise<string>;
+}
+
 /** Staged recovery for a source-proved failed prune START. The control is
  * still RUNNING and the Pi never bound an invocation. */
 export async function recoverBackupV2PruneStart(
   binding: BackupV2PruneStartRecoveryBinding,
   apply: boolean,
+  options: BackupV2PruneStartRecoveryOptions = {},
 ): Promise<
   "B2_FAILED_PRUNE_START_BINDING_PROVED" | "B2_FAILED_PRUNE_START_SETTLED"
 > {
-  if (await Deno.realPath(".") !== PI_CONTROLLER_CWD) fail();
-  const deps = realPiDeps();
+  const controllerDir = options.controllerDir ??
+    (() => Deno.realPath("."));
+  if (await controllerDir() !== PI_CONTROLLER_CWD) fail();
+  const deps = options.deps ?? realPiDeps();
   const preview = async () => {
     const control = await readBackupV2RetentionControl(deps.private);
     if (
@@ -5463,7 +5486,7 @@ export async function recoverBackupV2PruneStart(
       control.gate.envelope.request.sourceRevision !== binding.sourceRevision ||
       control.gate.envelope.requestSha256 !== binding.requestSha256 ||
       control.gate.gateId !== binding.gateId ||
-      await readBackupRuntimeGate(deps.private) !== null
+      !await pendingPruneGateMatches(control, deps)
     ) fail();
     let proof: BackupV2PruneStartFailure | undefined;
     try {
@@ -5478,13 +5501,15 @@ export async function recoverBackupV2PruneStart(
   };
   await preview();
   if (!apply) return "B2_FAILED_PRUNE_START_BINDING_PROVED";
-  const { realBackupV2BridgeRuntime } = await import(
-    "./backup-v2-bridge-runtime.ts"
-  );
-  const caps = realBackupV2ControllerCapabilities(
-    deps,
-    realBackupV2BridgeRuntime(deps),
-  );
+  const caps = options.caps ?? await (async () => {
+    const { realBackupV2BridgeRuntime } = await import(
+      "./backup-v2-bridge-runtime.ts"
+    );
+    return realBackupV2ControllerCapabilities(
+      deps,
+      realBackupV2BridgeRuntime(deps),
+    );
+  })();
   return await deps.lock(CONTROLLER_LOCK_PATH, async () => {
     const { control, proof } = await preview();
     if (proof) {
@@ -5504,6 +5529,22 @@ export async function recoverBackupV2PruneStart(
     }
     return "B2_FAILED_PRUNE_START_SETTLED" as const;
   });
+}
+
+/** The failed-start state keeps the Pi gate PENDING and custody-free. Accept
+ * exactly that gate; a changed or absent gate is a different state. */
+async function pendingPruneGateMatches(
+  control: BackupV2RetentionControl,
+  deps: Pick<PiDeps, "private">,
+): Promise<boolean> {
+  const live = await readBackupRuntimeGate(deps.private);
+  if (live === null) return false;
+  try {
+    same(validateBackupV2Gate(live), control.input.gate);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function runBackupV2RetentionCycle(
@@ -5537,6 +5578,7 @@ export async function runBackupV2RetentionCycle(
   const backoff = !planOnly
     ? await readRetentionBackoff(deps.private)
     : undefined;
+  let settledNow = false;
   if (
     control?.failure && control.phase !== "RUNNING" && live !== null
   ) {
@@ -5551,6 +5593,10 @@ export async function runBackupV2RetentionCycle(
       verifyCatalogOnly,
     );
     live = await caps.gate.read();
+    settledNow = live === null && control?.failure !== undefined;
+  }
+  if (settledNow && control) {
+    return await retentionReport(control, deps, false);
   }
   if (
     !planOnly && control && !backupV2RetentionNeedsReconcile(control) &&
@@ -6094,14 +6140,30 @@ export async function runBackupV2RetentionCycle(
 function retentionBlocksCapture(
   control: BackupV2RetentionControl | undefined,
   gate: BackupControllerGate | BackupV2Gate | null,
+  afterRetention = false,
 ): boolean {
   if (gate?.schemaVersion === 2 && gate.kind === "prune") return true;
-  if (!control) return false;
+  if (!control) return afterRetention;
   if (
     control.failure &&
     ["PLAN_BLOCKED", "PARTIAL"].includes(control.phase)
   ) return false;
   return backupV2RetentionNeedsReconcile(control);
+}
+
+/** A terminal failure may have saved its control before a crash or a
+ * transient gate-clear failure. Its exact live prune gate re-enters
+ * settlement instead of being mistaken for a settled retention. */
+function retentionSettlementPending(
+  control: BackupV2RetentionControl,
+  gate: BackupControllerGate | BackupV2Gate | null,
+): boolean {
+  return Boolean(
+    control.failure &&
+      ["PLAN_BLOCKED", "PARTIAL"].includes(control.phase) &&
+      gate?.schemaVersion === 2 && gate.kind === "prune" &&
+      gate.gateId === control.gate.gateId,
+  );
 }
 
 export async function runBackupV2ControllerCycle(
@@ -6325,7 +6387,9 @@ export async function runBackupV2ControllerCycle(
   const verify = await observeControl("verify-catalog");
   const prune = await observeControl("scheduled");
   if (
-    verify && backupV2RetentionNeedsReconcile(verify) &&
+    verify &&
+    (backupV2RetentionNeedsReconcile(verify) ||
+      retentionSettlementPending(verify, liveGate)) &&
     (!liveGate || liveGate.schemaVersion === 2 && liveGate.kind === "prune" &&
         liveGate.gateId === verify.gate.gateId)
   ) {
@@ -6338,9 +6402,15 @@ export async function runBackupV2ControllerCycle(
     } catch {
       return await publishBackup("B2_BACKUP_GATE_UNKNOWN");
     }
-    if (retentionBlocksCapture(after, liveGate)) return await publishBackup();
+    if (retentionBlocksCapture(after, liveGate, true)) {
+      return await publishBackup();
+    }
   }
-  if (prune && backupV2RetentionNeedsReconcile(prune)) {
+  if (
+    prune &&
+    (backupV2RetentionNeedsReconcile(prune) ||
+      retentionSettlementPending(prune, liveGate))
+  ) {
     if (!await retention("scheduled", prune)) {
       await refused("scheduled", "B2_RETENTION_CUSTODY_UNPROVED");
     }
@@ -6350,7 +6420,9 @@ export async function runBackupV2ControllerCycle(
     } catch {
       return await publishBackup("B2_BACKUP_GATE_UNKNOWN");
     }
-    if (retentionBlocksCapture(after, liveGate)) return await publishBackup();
+    if (retentionBlocksCapture(after, liveGate, true)) {
+      return await publishBackup();
+    }
   }
   if (liveGate?.schemaVersion === 2 && liveGate.kind === "prune") {
     await refused(

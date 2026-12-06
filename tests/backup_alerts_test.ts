@@ -174,6 +174,42 @@ Deno.test({
 
 Deno.test({
   name:
+    "a failed PLAN without a result summary preserves its reason and free-space bytes",
+  ignore: !canUseBackupTestFixtures,
+  fn: () =>
+    withLedgerFixture(async (notify) => {
+      const observation = backupRetentionAlert({
+        status: "B2_RETENTION_PLAN_BLOCKED",
+        healthy: false,
+        reason: "B2_RETENTION_SOURCE_FREE_SPACE",
+        retentionTransactionId: "61d5c174-45ff-4d7d-baec-57d06da81e89",
+        freeSpace: {
+          observedAtUtc: at().toISOString(),
+          availableBytes: 0,
+          allocatedWorkspaceBytes: 10526720,
+          requiredBytes: 1331650560,
+        },
+      });
+      assert(observation?.outcome === "B2_RETENTION_SOURCE_FREE_SPACE");
+      assert(observation.freeSpace?.requiredBytes === 1331650560);
+      const messages: string[] = [];
+      const request: typeof fetch = (input, init) => {
+        messages.push(String(init?.body));
+        return Promise.resolve(receipt(input, init));
+      };
+      await notify([observation!], { now: at(), request });
+      assert(messages.length === 1);
+      assert(messages[0].includes("B2_RETENTION_SOURCE_FREE_SPACE"));
+      assert(
+        messages[0].includes(
+          "VPS free space 0 bytes (0 bytes); required 1.24 GiB (1331650560 bytes).",
+        ),
+      );
+    }),
+});
+
+Deno.test({
+  name:
     "first refusal, reminders and recovery are independent for every alert stream",
   ignore: !canUseBackupTestFixtures,
   fn: () =>
