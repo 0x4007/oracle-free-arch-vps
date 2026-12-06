@@ -506,6 +506,7 @@ function controllerFixture() {
         calls.push(next ? "gate" : "clear");
       },
       cleared: async (gate) => cleared.has(gate.gateId),
+      abandon: async () => {},
     },
     create: async () => settings(),
     admit: async () => {
@@ -538,6 +539,7 @@ function controllerFixture() {
       };
     },
     failure: {
+      capacity: async () => null,
       adopt: async () => false,
       inspect: async () => null,
       absent: async () => true,
@@ -885,6 +887,7 @@ Deno.test("completed failed-capture retirement survives a source reboot", async 
       read: async () => null,
       replace: async () => {},
       cleared: async () => false,
+      abandon: async () => {},
     },
     create: async () => replacement,
     admit: async () => {
@@ -1128,6 +1131,7 @@ Deno.test("retired-unit failure proof compares the raw status digest", async () 
             gateReplaced = true;
           },
           cleared: async () => false,
+          abandon: async () => {},
         },
       }),
     /Backup v2 controller state or custody invalid/,

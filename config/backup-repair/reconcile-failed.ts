@@ -2,6 +2,7 @@ import {
   type BackupV2FailureRecoveryBinding,
   recoverBackupV2Failure,
   recoverBackupV2PrunePlan,
+  recoverBackupV2PruneStart,
 } from "../../scripts/backup-v2-controller.ts";
 
 const [
@@ -18,7 +19,17 @@ try {
   if (mode !== "check" && mode !== "settle") {
     throw new Error("Expected exact terminal failure binding");
   }
-  if (kind === "prune" && Deno.args.length === 8) {
+  if (kind === "prune-start" && Deno.args.length === 7) {
+    console.log(
+      await recoverBackupV2PruneStart({
+        jobId,
+        gateId,
+        requestSha256,
+        sourceRevision,
+        transactionId: Deno.args[6]!,
+      }, mode === "settle"),
+    );
+  } else if (kind === "prune" && Deno.args.length === 8) {
     console.log(
       await recoverBackupV2PrunePlan({
         jobId,
@@ -47,6 +58,8 @@ try {
   console.error(
     kind === "prune"
       ? "B2_EXACT_PRUNE_RECOVERY_REFUSED"
+      : kind === "prune-start"
+      ? "B2_EXACT_PRUNE_START_RECOVERY_REFUSED"
       : "B2_EXACT_FAILURE_RECOVERY_REFUSED",
   );
   Deno.exitCode = 1;

@@ -22,6 +22,11 @@ import {
   ScheduledOracleRetryError,
   type ScheduledReportProducer,
 } from "./backup-v2-report-reasons.ts";
+import {
+  backupV2ByteSize,
+  type BackupV2FreeSpaceFailure,
+  backupV2FreeSpaceFailure,
+} from "./backup-v2-capacity.ts";
 import { CYCLE_SUFFIX } from "./scheduled-claim-custody.ts";
 
 export const DEFAULT_ALERT_DESTINATION = "https://ntfy.pavlovcik.com/alerts";
@@ -56,6 +61,7 @@ const reasons = [
   "BACKUP_STALLED",
   "B2_BACKUP_FAILED",
   "B2_BACKUP_GATE_HELD",
+  "B2_BACKUP_SOURCE_FREE_SPACE",
   "B2_BACKUP_GATE_UNKNOWN",
   "B2_BACKUP_MISSING",
   "B2_BACKUP_STALE",
@@ -65,7 +71,10 @@ const reasons = [
   "B2_PROGRESS_FAILED",
   "B2_PROGRESS_STALLED",
   "B2_RETENTION_BLOCKED",
+  "B2_RETENTION_LAUNCH_FAILED",
+  "B2_RETENTION_PLAN_STALLED",
   "B2_RETENTION_REPORT_AVAILABLE",
+  "B2_RETENTION_SOURCE_FREE_SPACE",
   B2_RETENTION_ORPHAN_ALERT,
   B2_CATALOG_DAMAGED_ALERT,
   "B2_WATCHDOG_CHECK_FAILED",
@@ -94,6 +103,7 @@ export interface BackupAlertObservation {
   outcome: BackupAlertOutcome;
   retention?: RetentionAlertEvidence;
   reportReason?: BackblazeReportReason;
+  freeSpace?: BackupV2FreeSpaceFailure;
   oracleRetry?: OracleRetryAlertBinding;
   captureRetry?: BackblazeRetryReport;
   outstandingDamage?: { captureIds: string[]; total: number };
@@ -112,6 +122,7 @@ interface AlertRecord {
   deliveredAtUtc?: string;
   retention?: RetentionAlertEvidence;
   reportReason?: BackblazeReportReason;
+  freeSpace?: BackupV2FreeSpaceFailure;
   oracleRetry?: OracleRetryAlertBinding;
   captureRetry?: BackblazeRetryReport;
   outstandingDamage?: BackupAlertObservation["outstandingDamage"];
@@ -160,6 +171,9 @@ export function backblazeScheduledOutcome(
     return report.healthy === true ? "HEALTHY" : "DEFERRED";
   }
   if (report.healthy === true) return "HEALTHY";
+  if (report.reason === "B2_BACKUP_SOURCE_FREE_SPACE") {
+    return "B2_BACKUP_SOURCE_FREE_SPACE";
+  }
   if (
     [
       "B2_BACKUP_IDLE",
@@ -188,6 +202,7 @@ export function backupRetentionAlert(
     retention?: unknown;
     healthy?: unknown;
     reason?: unknown;
+    freeSpace?: unknown;
   },
   stream: "backblaze-retention" | "backblaze-catalog-verification" =
     "backblaze-retention",
@@ -204,6 +219,14 @@ export function backupRetentionAlert(
       "B2_RETENTION_STATUS_UNPROVED",
     )
     : undefined;
+  const freeSpace = failed
+    ? backupV2FreeSpaceFailure(report.freeSpace)
+    : undefined;
+  const failureOutcome = reportReason === "B2_RETENTION_SOURCE_FREE_SPACE" ||
+      reportReason === "B2_RETENTION_PLAN_STALLED" ||
+      reportReason === "B2_RETENTION_LAUNCH_FAILED"
+    ? reportReason
+    : "B2_RETENTION_BLOCKED";
   if (
     typeof txn !== "string" ||
     !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(txn) ||
@@ -221,8 +244,9 @@ export function backupRetentionAlert(
     return failed
       ? {
         stream,
-        outcome: "B2_RETENTION_BLOCKED",
+        outcome: failureOutcome,
         reportReason,
+        ...(freeSpace ? { freeSpace } : {}),
       }
       : undefined;
   }
@@ -238,7 +262,9 @@ export function backupRetentionAlert(
   }
   return {
     stream,
-    outcome: summary.damagedCaptureIds.length
+    outcome: failed
+      ? failureOutcome
+      : summary.damagedCaptureIds.length
       ? B2_CATALOG_DAMAGED_ALERT
       : status === B2_RETENTION_ORPHAN_ALERT
       ? B2_RETENTION_ORPHAN_ALERT
@@ -247,6 +273,7 @@ export function backupRetentionAlert(
       : "B2_RETENTION_REPORT_AVAILABLE",
     retention: { transactionId: txn, summary },
     ...(reportReason ? { reportReason } : {}),
+    ...(freeSpace ? { freeSpace } : {}),
   };
 }
 
@@ -382,6 +409,7 @@ function updateLedger(
       outcome,
       retention,
       reportReason,
+      freeSpace,
       oracleRetry,
       captureRetry,
       outstandingDamage,
@@ -436,6 +464,7 @@ function updateLedger(
             damagedTotal,
           },
           ...(reportReason ? { reportReason } : {}),
+          ...(freeSpace ? { freeSpace } : {}),
         });
         updated = true;
       }
@@ -478,6 +507,8 @@ function updateLedger(
         stopPost && status !== previous.status ||
         retry !== undefined &&
           JSON.stringify(retry) !== JSON.stringify(previous.captureRetry) ||
+        freeSpace !== undefined &&
+          JSON.stringify(freeSpace) !== JSON.stringify(previous.freeSpace) ||
         outstandingDamage !== undefined &&
           JSON.stringify(outstandingDamage) !==
             JSON.stringify(previous.outstandingDamage)
@@ -491,6 +522,7 @@ function updateLedger(
       observedAtUtc: now.toISOString(),
       attempts: 0,
       ...(diagnostic ? { reportReason: diagnostic } : {}),
+      ...(freeSpace ? { freeSpace } : {}),
       ...(binding ? { oracleRetry: binding } : {}),
       ...(retry ? { captureRetry: retry } : {}),
       ...(outstandingDamage ? { outstandingDamage } : {}),
@@ -522,6 +554,7 @@ async function publishAlert(
   const total = record.retention?.damagedTotal ?? priorDamage?.total;
   const reportReason = knownBackupReportReason(record.reportReason);
   const retry = backblazeRetryReport(record.captureRetry);
+  const freeSpace = backupV2FreeSpaceFailure(record.freeSpace);
   const message = [
     `${service} ${reason} ${timestamp}`,
     ...(reportReason
@@ -532,6 +565,15 @@ async function publishAlert(
     ...(retry
       ? [
         `Weekly capture attempt ${retry.attempts} (${retry.periodKey}). Earliest retry ${retry.nextAttemptAtUtc}.`,
+      ]
+      : []),
+    ...(freeSpace
+      ? [
+        `VPS free space ${
+          backupV2ByteSize(freeSpace.availableBytes)
+        } (${freeSpace.availableBytes} bytes); required ${
+          backupV2ByteSize(freeSpace.requiredBytes)
+        } (${freeSpace.requiredBytes} bytes).`,
       ]
       : []),
     ...(summary ? [retentionAlertSummary(summary)] : []),
@@ -668,8 +710,14 @@ async function saveScheduledDiagnostic(
   observation: BackupAlertObservation & { stream: ScheduledReportProducer },
   write = writePrivateJson,
 ): Promise<void> {
-  const { stream, outcome, reportReason, oracleRetry, captureRetry } =
-    observation;
+  const {
+    stream,
+    outcome,
+    reportReason,
+    freeSpace,
+    oracleRetry,
+    captureRetry,
+  } = observation;
   if (
     !observation.invocationId ||
     (stream === "oracle-scheduled" &&
@@ -680,6 +728,7 @@ async function saveScheduledDiagnostic(
     status: outcome,
     healthy: outcome === "HEALTHY",
     reason: knownBackupReportReason(reportReason),
+    freeSpace: backupV2FreeSpaceFailure(freeSpace),
     oracleRetry: retryBinding(oracleRetry),
     captureRetry: backblazeRetryReport(captureRetry),
   });
@@ -699,6 +748,7 @@ export function saveBackblazeScheduledDiagnostic(
     reportReason: outcome === "HEALTHY" || outcome === "DEFERRED"
       ? undefined
       : knownBackupReportReason(report.reason),
+    freeSpace: backupV2FreeSpaceFailure(report.freeSpace),
     captureRetry: backblazeRetryReport(report.captureRetry),
   }, write);
 }
@@ -722,11 +772,13 @@ export async function runWithBackupAlert<T>(
     oracleRetry?: OracleRetryAlertBinding,
     extra?: BackupAlertObservation,
     captureRetry?: BackblazeRetryReport,
+    freeSpace?: BackupV2FreeSpaceFailure,
   ) => {
     const observation = {
       stream,
       outcome,
       reportReason,
+      freeSpace,
       oracleRetry,
       captureRetry,
       invocationId,
@@ -762,6 +814,9 @@ export async function runWithBackupAlert<T>(
     stream === "backblaze-scheduled" && result && typeof result === "object" &&
       "captureRetry" in result
       ? backblazeRetryReport(result.captureRetry)
+      : undefined,
+    result && typeof result === "object" && "freeSpace" in result
+      ? backupV2FreeSpaceFailure(result.freeSpace)
       : undefined,
   );
   return result;
@@ -810,6 +865,7 @@ export async function scheduledStopPostObservation(
         invocationId,
         outcome,
         reportReason: knownBackupReportReason(report.reason),
+        freeSpace: backupV2FreeSpaceFailure(report.freeSpace),
         oracleRetry: stream === "oracle-scheduled"
           ? retryBinding(report.oracleRetry)
           : undefined,

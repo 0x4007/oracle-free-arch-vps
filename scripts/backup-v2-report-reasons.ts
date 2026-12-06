@@ -4,6 +4,7 @@ import { B2CredentialError } from "./backblaze-storage.ts";
 import { BackblazeOracleCycleIncompleteError } from "./backblaze-controller-contract.ts";
 import { failedBackupSourceService } from "./online-backup-contract.ts";
 import { ScheduledClaimCustodyError } from "./scheduled-claim-custody.ts";
+import type { BackupV2FreeSpaceFailure } from "./backup-v2-capacity.ts";
 
 export type ScheduledReportProducer =
   | "oracle-scheduled"
@@ -52,6 +53,8 @@ const messages = {
     "Useful work could not be proved for the current source invocation. Inspect the source progress report.",
   B2_BACKUP_SOURCE_CUSTODY_UNPROVED:
     "The controller could not prove the VPS backup source lock or prior job custody was clear.",
+  B2_BACKUP_SOURCE_FREE_SPACE:
+    "The VPS free space is below the reserve required for a backup capture.",
   B2_BACKUP_SOURCE_MISMATCH:
     "The source status does not bind the exact job and invocation. Inspect the source and controller records.",
   B2_BACKUP_SOURCE_STALE:
@@ -130,6 +133,12 @@ const messages = {
     "The private retention policy is unreadable or invalid. Check the documented settings and leave execution disabled.",
   B2_RETENTION_RECONCILIATION_PENDING:
     "The exact maintenance transaction is still running or settling. Reconcile it again to obtain a final report.",
+  B2_RETENTION_SOURCE_FREE_SPACE:
+    "The VPS free space is below the reserve required for retention.",
+  B2_RETENTION_PLAN_STALLED:
+    "The retention plan stopped making progress and was cancelled with exact source proof.",
+  B2_RETENTION_LAUNCH_FAILED:
+    "The retention launch failed before the source bound an invocation.",
   B2_RETENTION_SOURCE_PREFLIGHT_FAILED:
     "The controller could not prepare the source maintenance request. Check the deployment, source boot and private settings.",
   B2_RETENTION_SOURCE_SETTINGS_FAILED:
@@ -308,6 +317,7 @@ export type BackblazeReportReason = keyof typeof messages;
 export interface BackblazeReportReasonFields {
   reason?: BackblazeReportReason;
   message?: string;
+  freeSpace?: BackupV2FreeSpaceFailure;
   reportWriteError?: "B2_REPORT_WRITE_FAILED";
 }
 

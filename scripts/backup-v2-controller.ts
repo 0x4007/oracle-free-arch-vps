@@ -70,6 +70,12 @@ import {
 } from "./backup-v2-supervisor.ts";
 import { backupV2RuntimeLeaseDirectory } from "./backup-v2-runtime-lease.ts";
 import { BACKUP_V2_LIMITS, BACKUP_V2_PROFILE_ID } from "./backup-v2-profile.ts";
+import {
+  type BackupV2FreeSpaceFailure,
+  parseBackupV2CapacityGuardFailure,
+  validateBackupV2FreeSpaceFailure,
+} from "./backup-v2-capacity.ts";
+import type { BackupV2FailedPruneStartProof } from "./backup-v2-launch-proof.ts";
 import { type CaptureSettings } from "./backblaze-capture.ts";
 import { backupV2SourceConfigSha256 } from "./backup-v2-metadata.ts";
 import {
@@ -102,6 +108,7 @@ import {
 import {
   B2_CATALOG_CONTROL_PATH,
   B2_CATALOG_DAMAGED_ALERT,
+  B2_RETENTION_BACKOFF_PATH,
   B2_RETENTION_CONTROL_PATH,
   B2_RETENTION_KEY_PATH,
   B2_RETENTION_ORPHAN_ALERT,
@@ -111,6 +118,8 @@ import {
   type BackblazeMaintenanceReports,
   type BackblazeMaintenanceResult,
   type BackupV2PiRetentionReport,
+  type BackupV2RetentionBackoff,
+  type BackupV2RetentionFailure,
   maintenanceFailure,
   persistPrivateRetentionPlan,
   publishMaintenanceReport,
@@ -220,6 +229,7 @@ export interface BackupV2ControllerJob {
   workerResultBytes: number[] | null;
   verified: BackupV2VerifiedResult | null;
   cancellationBlockedReason?: BackupV2CancellationBlockedReason;
+  capacityFailure?: BackupV2FreeSpaceFailure;
   updatedAtUtc: string;
 }
 export interface BackupV2ControllerState {
@@ -317,6 +327,8 @@ export interface BackupV2ControllerCapabilities {
     ): Promise<void>;
     /** Durable exact-gate tombstone, recorded only after independent settlement. */
     cleared(gate: BackupV2Gate, expected?: TerminalArtifacts): Promise<boolean>;
+    /** Remove one exact pending gate after a source-proved never-started launch. */
+    abandon(gate: BackupV2Gate): Promise<void>;
   };
   create(periodKey: string): Promise<BackupV2WorkerSettings>;
   /** Includes existing Oracle/scheduled claim, legacy invocation/lock settlement. */
@@ -337,6 +349,10 @@ export interface BackupV2ControllerCapabilities {
   ): Promise<void>;
   cancel(gate: BackupV2Gate): Promise<"SETTLED" | BackupV2CancellationBlocked>;
   failure: {
+    capacity(
+      gate: BackupV2Gate,
+      status: BackupV2Status,
+    ): Promise<BackupV2FreeSpaceFailure | null>;
     adopt(gate: BackupV2Gate, status: BackupV2Status): Promise<boolean>;
     inspect(
       gate: BackupV2Gate,
@@ -457,8 +473,12 @@ export function validateBackupV2ControllerState(
   if (new Set(ids).size !== ids.length) fail();
   let job: BackupV2ControllerJob | null = null;
   if (r.job !== null) {
-    const hasBlockReason = typeof r.job === "object" &&
-      Object.hasOwn(r.job, "cancellationBlockedReason");
+    const jobRecord = r.job as Record<string, unknown>;
+    const hasBlockReason = Object.hasOwn(
+      jobRecord,
+      "cancellationBlockedReason",
+    );
+    const hasCapacityFailure = Object.hasOwn(jobRecord, "capacityFailure");
     const j = record(r.job, [
       "settings",
       "phase",
@@ -473,6 +493,7 @@ export function validateBackupV2ControllerState(
       "verified",
       "updatedAtUtc",
       ...(hasBlockReason ? ["cancellationBlockedReason"] : []),
+      ...(hasCapacityFailure ? ["capacityFailure"] : []),
     ]);
     const cancellationBlockedReason = j
       .cancellationBlockedReason as BackupV2CancellationBlockedReason;
@@ -480,6 +501,13 @@ export function validateBackupV2ControllerState(
       hasBlockReason &&
       (j.phase !== "CANCELLATION_BLOCKED" ||
         !cancellationBlockedReasons.includes(cancellationBlockedReason))
+    ) fail();
+    const capacityFailure = hasCapacityFailure
+      ? validateBackupV2FreeSpaceFailure(j.capacityFailure)
+      : undefined;
+    if (
+      capacityFailure &&
+      !["FAILED", "CANCELLATION_BLOCKED"].includes(String(j.phase))
     ) fail();
     const settings = validateBackupV2WorkerSettings(j.settings),
       workerGate = validateBackupV2Gate(j.workerGate),
@@ -575,6 +603,7 @@ export function validateBackupV2ControllerState(
       workerResultBytes,
       verified,
       ...(hasBlockReason ? { cancellationBlockedReason } : {}),
+      ...(capacityFailure ? { capacityFailure } : {}),
       updatedAtUtc: j.updatedAtUtc,
     };
     if (
@@ -1007,6 +1036,88 @@ function nextCaptureAttemptAt(backoff: CaptureBackoff, now: number): number {
   return Math.max(failedAt, Math.min(next, periodEnd));
 }
 
+function retentionBackoffRecord(value: unknown): BackupV2RetentionBackoff {
+  if (!value || typeof value !== "object" || Array.isArray(value)) fail();
+  const r = value as Record<string, unknown>;
+  const hasFreeSpace = Object.hasOwn(r, "freeSpace");
+  const keys = [
+    "schemaVersion",
+    "format",
+    "attempts",
+    "failedAtUtc",
+    "retryAfterUtc",
+    "reason",
+    ...(hasFreeSpace ? ["freeSpace"] : []),
+  ];
+  if (
+    Object.keys(r).length !== keys.length ||
+    keys.some((key) => !Object.hasOwn(r, key)) ||
+    r.schemaVersion !== 1 || r.format !== "backup-v2-retention-backoff"
+  ) fail();
+  const failure = retentionFailure({
+    reason: r.reason,
+    failedAtUtc: r.failedAtUtc,
+    retryAfterUtc: r.retryAfterUtc,
+    attempts: r.attempts,
+    ...(hasFreeSpace ? { freeSpace: r.freeSpace } : {}),
+  });
+  return {
+    schemaVersion: 1,
+    format: "backup-v2-retention-backoff",
+    ...failure,
+  };
+}
+
+async function readRetentionBackoff(
+  privateIO: Pick<PrivateSeam, "read">,
+): Promise<BackupV2RetentionBackoff | undefined> {
+  const value = await privateIO.read<unknown>(B2_RETENTION_BACKOFF_PATH);
+  return value === undefined ? undefined : retentionBackoffRecord(value);
+}
+
+async function recordRetentionFailureBackoff(
+  privateIO: Pick<PrivateSeam, "read" | "write">,
+  now: Date,
+  reason: BackblazeReportReason,
+  freeSpace?: BackupV2FreeSpaceFailure,
+): Promise<BackupV2RetentionBackoff> {
+  let prior: BackupV2RetentionBackoff | undefined;
+  try {
+    prior = await readRetentionBackoff(privateIO);
+  } catch {
+    prior = undefined;
+  }
+  const policy = ONLINE_RETRY_POLICY,
+    previous = prior &&
+        now.getTime() - Date.parse(prior.failedAtUtc) < policy.burstDeadlineMs
+      ? prior.attempts
+      : 0,
+    attempts = Math.min(previous + 1, policy.maximumAttempts + 1),
+    delay = attempts >= policy.maximumAttempts ? policy.cooldownMs : Math.min(
+      policy.initialDelayMs * 2 ** (attempts - 1),
+      policy.maximumDelayMs,
+    ),
+    retryAfterUtc = new Date(now.getTime() + delay).toISOString();
+  const record: BackupV2RetentionBackoff = {
+    schemaVersion: 1,
+    format: "backup-v2-retention-backoff",
+    reason,
+    failedAtUtc: now.toISOString(),
+    retryAfterUtc,
+    attempts,
+    ...(freeSpace ? { freeSpace } : {}),
+  };
+  await privateIO.write(B2_RETENTION_BACKOFF_PATH, record);
+  return retentionBackoffRecord(record);
+}
+
+function retentionBackoffDue(
+  backoff: BackupV2RetentionBackoff | undefined,
+  now: Date,
+): boolean {
+  return !backoff || Date.parse(backoff.retryAfterUtc) <= now.getTime();
+}
+
 type CutoverCaptureAdmission = {
   periodKey: string;
   sourceRevision: string;
@@ -1305,6 +1416,7 @@ export async function stepBackupV2Controller(
     if (kind === "worker") {
       job.phase = "VERIFY_REQUESTED";
       job.activeKind = "verify";
+      delete job.capacityFailure;
       return await save();
     }
     const verified = job.verified!;
@@ -1331,6 +1443,7 @@ export async function stepBackupV2Controller(
       same({ ...existing, acceptedAtUtc: entry.acceptedAtUtc }, entry);
     } else state.catalog.push(entry);
     job.phase = "COMPLETE";
+    delete job.capacityFailure;
     return await save();
   }
   if (live === null) fail();
@@ -1475,10 +1588,20 @@ export async function stepBackupV2Controller(
     if (wasBlocked) {
       job.phase = kind === "worker" ? "WORKER" : "VERIFY";
       delete job.cancellationBlockedReason;
+      delete job.capacityFailure;
     }
   }
   if (kind === "worker") job.workerStatus = status;
   else job.verifierStatus = status;
+  if (sourceFailure && gate.custody) {
+    try {
+      const capacity = await deps.failure.capacity(gate, status);
+      if (capacity) job.capacityFailure = capacity;
+      else delete job.capacityFailure;
+    } catch {
+      // Diagnostic classification never changes custody or acceptance.
+    }
+  }
   if (sourceFailure) {
     // A live source's failure status is merely a request to retain the gate.
     // Native termination and the exact journal are needed to settle it.
@@ -1554,6 +1677,7 @@ export async function stepBackupV2Controller(
       job.workerResult = validateBackupV2Result(result, gate);
       job.workerResultBytes = [...observation.resultBytes];
       job.phase = "WORKER_SETTLED";
+      delete job.capacityFailure;
     } else {
       job.verified = validateBackupV2VerifiedResult(
         result,
@@ -1562,6 +1686,7 @@ export async function stepBackupV2Controller(
         backupV2ArtifactSha256(new Uint8Array(job.workerResultBytes!)),
       );
       job.phase = "VERIFY_SETTLED";
+      delete job.capacityFailure;
     }
   } catch {
     return await block("SOURCE_TERMINAL_RESULT_INVALID");
@@ -1691,6 +1816,16 @@ export function backupV2ControllerReport(
       ) > status.lease.observedMonotonicMs;
   const healthy = ["WORKER", "VERIFY"].includes(phase) &&
     Boolean(fresh && (initializing || leased));
+  const failureReason: BackblazeReportReason = job?.capacityFailure
+    ? "B2_BACKUP_SOURCE_FREE_SPACE"
+    : job?.cancellationBlockedReason ??
+      (phase === "FAILED"
+        ? status?.phase === "FAILED"
+          ? "SOURCE_STATUS_FAILED"
+          : "B2_BACKUP_FAILED"
+        : ["WORKER", "VERIFY"].includes(phase)
+        ? "B2_BACKUP_PROGRESS_UNKNOWN"
+        : "B2_BACKUP_PENDING");
   return {
     status: phase,
     observedAtUtc,
@@ -1701,16 +1836,10 @@ export function backupV2ControllerReport(
         generation: job.settings.envelope.request.captureId,
       }
       : {}),
-    ...(healthy ? {} : backblazeReportExplanation(
-      job?.cancellationBlockedReason ??
-        (phase === "FAILED"
-          ? status?.phase === "FAILED"
-            ? "SOURCE_STATUS_FAILED"
-            : "B2_BACKUP_FAILED"
-          : ["WORKER", "VERIFY"].includes(phase)
-          ? "B2_BACKUP_PROGRESS_UNKNOWN"
-          : "B2_BACKUP_PENDING"),
-    )),
+    ...(healthy ? {} : {
+      ...backblazeReportExplanation(failureReason),
+      ...(job?.capacityFailure ? { freeSpace: job.capacityFailure } : {}),
+    }),
   };
 }
 
@@ -2693,6 +2822,32 @@ export function realBackupV2ControllerCapabilities(
       return true;
     }, timeoutMs);
   };
+  const retireCancelledUnit = async (gate: BackupV2Gate, proof: StopProof) => {
+    if (!proof.cancellation || !proof.exactStop) fail();
+    const script = [
+      "set -euo pipefail",
+      'test "$(cat /proc/sys/kernel/random/boot_id)" = ' +
+      shellQuote(gate.sourceBootId),
+      "unit=" + shellQuote(gate.unitName),
+      "invocation=" + shellQuote(proof.exactStop.invocationId),
+      'props=$(systemctl show --no-pager --property=LoadState,ActiveState,SubState,MainPID,ControlPID,ControlGroup,TasksCurrent,InvocationID,Job -- "$unit")',
+      'if grep -Fxq LoadState=not-found <<< "$props"; then exit 0; fi',
+      'for property in LoadState=loaded MainPID=0 ControlPID=0 "InvocationID=$invocation" Job=; do',
+      '  grep -Fxq -- "$property" <<< "$props"',
+      "done",
+      'tasks=$(sed -n "s/^TasksCurrent=//p" <<< "$props")',
+      '[[ "$tasks" == "[not set]" || "$tasks" == 0 ]]',
+      'systemctl stop -- "$unit"',
+      'systemctl reset-failed -- "$unit"',
+      "for attempt in 1 2 3 4 5; do",
+      '  remaining=$(systemctl list-units --all --type=service --plain --no-legend --no-pager -- "$unit")',
+      '  [[ -z "$remaining" ]] && exit 0',
+      "  sleep 0.1",
+      "done",
+      "exit 1",
+    ].join("\n");
+    if ((await deps.remote.root(script)).code !== 0) fail();
+  };
   const retireFailureUnit = async (gate: BackupV2Gate, proof: StopProof) => {
     if (!proof.failure || !exactFailureStop(gate, proof)) fail();
     const script = [
@@ -2755,12 +2910,20 @@ export function realBackupV2ControllerCapabilities(
             deps.private,
             deps.now(),
           );
+        } else if (saved?.cancellation && saved.exactStop) {
+          await retireCancelledUnit(expected, saved);
         }
         // Only the controller lock holder may remove the exact compared gate.
         same(await deps.private.read(GATE_PATH), expected);
         await removeGate(GATE_PATH);
       },
       cleared: (gate, expected) => retainedProof(gate, 30_000, expected),
+      async abandon(gate) {
+        const expected = validateBackupV2Gate(gate);
+        if (expected.custody !== null || expected.state !== "PENDING") fail();
+        same(await deps.private.read(GATE_PATH), expected);
+        await removeGate(GATE_PATH);
+      },
     },
     async create(periodKey) {
       const deployment = await loadDeployment(deps),
@@ -3039,6 +3202,42 @@ export function realBackupV2ControllerCapabilities(
       });
     },
     failure: {
+      async capacity(gate, status) {
+        if (!gate.custody) return null;
+        const revision = (await loadDeployment(deps)).sourceRevision,
+          program = `import { readBackupV2WorkerFailure } from ${
+            JSON.stringify(
+              `${RELEASES_ROOT}/${revision}/scripts/backup-v2-launch-proof.ts`,
+            )
+          };console.log(JSON.stringify(await readBackupV2WorkerFailure(${
+            JSON.stringify(gate)
+          })));`,
+          response = await deps.remote.root(
+            backupV2RemoteProgram(
+              gate.envelope.request.jobId,
+              program,
+              true,
+            ),
+          );
+        if (
+          response.code !== 0 ||
+          new TextEncoder().encode(response.stdout).length >
+            BACKUP_V2_LIMITS.controlResponseBytes
+        ) return null;
+        let value: unknown;
+        try {
+          value = JSON.parse(response.stdout);
+        } catch {
+          return null;
+        }
+        if (value === null) return null;
+        return parseBackupV2CapacityGuardFailure(
+          value,
+          gate.custody,
+          status.startedAtUtc,
+          status.updatedAtUtc,
+        );
+      },
       async adopt(gate, status) {
         const saved = await deps.private.read<StopProof>(pathForClear(gate));
         if (
@@ -3287,6 +3486,7 @@ export interface BackupV2RetentionControl {
   plannedResult?: BackupV2PruneWorkerResult;
   cancellationBlockedReason?: BackupV2CancellationBlockedReason;
   dispatch?: BackupV2PruneDispatch;
+  failure?: BackupV2RetentionFailure;
   /** One proved read-only observation failure is pending; a second alerts. */
   observationFailure?: {
     gateId: string;
@@ -3526,6 +3726,59 @@ export function backupV2RetentionProgress(
   };
 }
 
+const retentionFailureReasons = [
+  "B2_RETENTION_SOURCE_FREE_SPACE",
+  "B2_RETENTION_LAUNCH_FAILED",
+  "B2_RETENTION_PLAN_STALLED",
+] as const;
+
+function retentionFailure(value: unknown): BackupV2RetentionFailure {
+  if (!value || typeof value !== "object" || Array.isArray(value)) fail();
+  const r = value as Record<string, unknown>;
+  const hasFreeSpace = Object.hasOwn(r, "freeSpace");
+  const keys = [
+    "reason",
+    "failedAtUtc",
+    "retryAfterUtc",
+    "attempts",
+    ...(hasFreeSpace ? ["freeSpace"] : []),
+  ];
+  if (
+    Object.keys(r).length !== keys.length ||
+    keys.some((key) => !Object.hasOwn(r, key))
+  ) fail();
+  const reason = knownBackupReportReason(r.reason);
+  if (
+    !reason ||
+    !retentionFailureReasons.includes(
+      reason as typeof retentionFailureReasons[number],
+    )
+  ) fail();
+  const failedAtUtc = r.failedAtUtc, retryAfterUtc = r.retryAfterUtc;
+  if (
+    typeof failedAtUtc !== "string" || new Date(failedAtUtc).toISOString() !==
+      failedAtUtc ||
+    typeof retryAfterUtc !== "string" ||
+    new Date(retryAfterUtc).toISOString() !== retryAfterUtc ||
+    Date.parse(retryAfterUtc) < Date.parse(failedAtUtc)
+  ) fail();
+  const attempts = r.attempts;
+  if (
+    typeof attempts !== "number" || !Number.isSafeInteger(attempts) ||
+    attempts < 1 || attempts > 64
+  ) fail();
+  const freeSpace = hasFreeSpace
+    ? validateBackupV2FreeSpaceFailure(r.freeSpace)
+    : undefined;
+  return {
+    reason,
+    failedAtUtc,
+    retryAfterUtc,
+    attempts,
+    ...(freeSpace ? { freeSpace } : {}),
+  };
+}
+
 export async function readBackupV2RetentionControl(
   privateIO: Pick<PrivateSeam, "read">,
   verifyCatalogOnly = false,
@@ -3605,6 +3858,15 @@ export async function readBackupV2RetentionControl(
     control.phase === "SETTLED" &&
     (!control.result || !/^[a-f0-9]{64}$/.test(control.resultSha256 ?? ""))
   ) fail();
+  if (control.failure !== undefined) {
+    const failure = retentionFailure(control.failure);
+    if (
+      !["PLAN_BLOCKED", "PARTIAL"].includes(control.phase) ||
+      control.input.stage === "PLAN" && control.phase !== "PLAN_BLOCKED" ||
+      control.input.stage === "EXECUTE" && control.phase !== "PARTIAL"
+    ) fail();
+    same(failure, control.failure);
+  }
   return control;
 }
 
@@ -3621,8 +3883,8 @@ async function blockedPruneFailure(
   privateIO: Pick<PrivateSeam, "read">,
 ) {
   if (
-    control?.phase !== "PLAN_BLOCKED" || control.input.stage !== "PLAN" ||
-    control.result !== null
+    control?.failure !== undefined || control?.phase !== "PLAN_BLOCKED" ||
+    control.input.stage !== "PLAN" || control.result !== null
   ) return null;
   const gate = control.gate;
   if (!gate.custody) fail();
@@ -3693,7 +3955,7 @@ async function pruneRetirementProved(
     control.result !== null
   ) return false;
   const gate = control.gate;
-  if (!gate.custody) fail();
+  if (!gate.custody) return false;
   const receipt = await privateIO.read<unknown>(pruneRetirementPath(gate));
   if (receipt === undefined) return false;
   const proof = await privateIO.read<BackupV2StopProof>(proofPath(gate));
@@ -3788,9 +4050,7 @@ async function retireBlockedPrune(
   if (
     !await caps.failure.proved(gate, status) &&
     !await caps.failure.adopt(gate, status)
-  ) {
-    return false;
-  }
+  ) return false;
   await caps.failure.retire(gate);
   await recordPruneRetirement(failure, privateIO, caps.now());
   return true;
@@ -4524,8 +4784,8 @@ async function retentionReport(
     ? terminal
       ? undefined
       : pendingReason ?? "B2_RETENTION_RECONCILIATION_PENDING"
-    : summary?.blockReason ?? control.cancellationBlockedReason ??
-      "B2_RETENTION_STATUS_UNPROVED";
+    : control.failure?.reason ?? summary?.blockReason ??
+      control.cancellationBlockedReason ?? "B2_RETENTION_STATUS_UNPROVED";
   const checkedCaptureIds = control.input.snapshot.verifyCatalogOnly && result
     ? control.input.snapshot.catalog.map(acceptedId)
     : undefined;
@@ -4535,6 +4795,9 @@ async function retentionReport(
     healthy,
     retentionTransactionId: control.input.transactionId,
     ...(reason ? backblazeReportExplanation(reason) : {}),
+    ...(control.failure?.freeSpace
+      ? { freeSpace: control.failure.freeSpace }
+      : {}),
     ...(summary ? { retention: summary } : {}),
     ...(checkedCaptureIds ? { checkedCaptureIds } : {}),
   };
@@ -4807,6 +5070,442 @@ export async function authorizeCatalogRetirement(
   if (commit && retired.size) await caps.persist(next);
 }
 
+type BackupV2PruneStartFailure = {
+  sourceGate: BackupV2Gate;
+  observation: BackupV2ControllerObservation;
+  status: BackupV2Status;
+  failure: BackupV2TerminalFailure;
+  freeSpace?: BackupV2FreeSpaceFailure;
+  proof: BackupV2FailedPruneStartProof;
+};
+
+const PRUNE_START_SETTLE_DELAY_MS = 30_000;
+const RETENTION_PLAN_STALL_MS = 30 * 60_000;
+const RETENTION_EXECUTE_STALL_MS = 2 * 60 * 60_000;
+
+function retentionStallBound(stage: "PLAN" | "EXECUTE"): number {
+  return stage === "PLAN"
+    ? RETENTION_PLAN_STALL_MS
+    : RETENTION_EXECUTE_STALL_MS;
+}
+
+function retentionDispatchedAt(control: BackupV2RetentionControl): number {
+  return Date.parse(
+    control.dispatch?.gateId === control.gate.gateId
+      ? control.dispatch.dispatchedAtUtc
+      : control.gate.createdAtUtc,
+  );
+}
+
+function retentionStalled(
+  control: BackupV2RetentionControl,
+  now: Date,
+): boolean {
+  const dispatched = retentionDispatchedAt(control);
+  return Number.isFinite(dispatched) && now.getTime() >= dispatched &&
+    now.getTime() - dispatched >= retentionStallBound(control.input.stage);
+}
+
+function zeroRetentionProgress(status: BackupV2Status): boolean {
+  const progress = status.progress;
+  return progress.sourceBytes === 0 && progress.compressionInputBytes === 0 &&
+    progress.verifiedChunks === 0 && progress.decryptedBytes === 0 &&
+    (progress.decodedBytes ?? 0) === 0 && progress.inventoryMembers === 0;
+}
+
+async function readBackupV2FailedPruneStartProof(
+  control: BackupV2RetentionControl,
+  deps: Pick<PiDeps, "private" | "remote">,
+): Promise<BackupV2FailedPruneStartProof> {
+  const request = control.input.gate.envelope.request,
+    revision = (await loadDeployment(deps as PiDeps)).sourceRevision,
+    program = `import { readBackupV2FailedPruneStart } from ${
+      JSON.stringify(
+        `${RELEASES_ROOT}/${revision}/scripts/backup-v2-launch-proof.ts`,
+      )
+    };console.log(JSON.stringify(await readBackupV2FailedPruneStart(${
+      JSON.stringify(control.input.gate)
+    })));`,
+    response = await deps.remote.root(
+      backupV2RemoteProgram(request.jobId, program, true),
+    );
+  if (
+    response.code !== 0 ||
+    new TextEncoder().encode(response.stdout).length >
+      BACKUP_V2_LIMITS.controlResponseBytes ||
+    response.stderr !== ""
+  ) fail();
+  let value: BackupV2FailedPruneStartProof;
+  try {
+    value = JSON.parse(response.stdout) as BackupV2FailedPruneStartProof;
+  } catch {
+    return fail();
+  }
+  const gate = validateBackupV2Gate(value.gate),
+    pending = validateBackupV2Gate(control.input.gate);
+  if (
+    gate.kind !== "prune" || gate.state !== "ACTIVE" || !gate.custody ||
+    gate.gateId !== pending.gateId ||
+    gate.envelope.request.jobId !== pending.envelope.request.jobId ||
+    gate.envelope.request.captureId !== pending.envelope.request.captureId ||
+    gate.envelope.requestSha256 !== pending.envelope.requestSha256 ||
+    gate.envelope.request.sourceRevision !==
+      pending.envelope.request.sourceRevision ||
+    value.invocationId !== gate.custody.invocationId ||
+    !/^[a-f0-9]{64}$/.test(value.gateSha256) ||
+    !/^[a-f0-9]{64}$/.test(value.failureSha256) ||
+    !["timeout", "exit-code", "signal", "oom-kill"].includes(value.unitResult)
+  ) fail();
+  return { ...value, gate };
+}
+
+async function proveBackupV2PruneNeverStartedRemote(
+  gate: BackupV2Gate,
+  deps: Pick<PiDeps, "private" | "remote">,
+): Promise<boolean> {
+  const request = gate.envelope.request,
+    revision = (await loadDeployment(deps as PiDeps)).sourceRevision,
+    program = `import { proveBackupV2PruneNeverStarted } from ${
+      JSON.stringify(
+        `${RELEASES_ROOT}/${revision}/scripts/backup-v2-launch-proof.ts`,
+      )
+    };await proveBackupV2PruneNeverStarted(${
+      JSON.stringify(gate)
+    });console.log("NEVER_STARTED");`,
+    response = await deps.remote.root(
+      backupV2RemoteProgram(request.jobId, program, true),
+    );
+  return response.code === 0 && response.stderr === "" &&
+    response.stdout.trim() === "NEVER_STARTED";
+}
+
+async function settleBackupV2PruneNeverStarted(
+  control: BackupV2RetentionControl,
+  deps: PiDeps,
+  caps: BackupV2ControllerCapabilities,
+  proveIdle: () => Promise<void>,
+): Promise<BackupV2RetentionControl> {
+  await proveIdle();
+  const current = structuredClone(control),
+    now = deps.now(),
+    backoff = await recordRetentionFailureBackoff(
+      deps.private,
+      now,
+      "B2_RETENTION_LAUNCH_FAILED",
+    );
+  if (current.gate.custody !== null) fail();
+  current.phase = current.input.stage === "PLAN" ? "PLAN_BLOCKED" : "PARTIAL";
+  current.result = null;
+  delete current.resultSha256;
+  delete current.cancellationBlockedReason;
+  current.failure = {
+    reason: "B2_RETENTION_LAUNCH_FAILED",
+    failedAtUtc: backoff.failedAtUtc,
+    retryAfterUtc: backoff.retryAfterUtc,
+    attempts: backoff.attempts,
+  };
+  await withBackblazeReportReason(
+    "B2_RETENTION_CONTROL_WRITE_FAILED",
+    () => deps.private.write(B2_RETENTION_CONTROL_PATH, current),
+  );
+  await finishBackupV2PruneStartSettlement(
+    current,
+    caps,
+    deps.private,
+    proveIdle,
+  );
+  return current;
+}
+
+async function proveBackupV2PruneStartFailure(
+  control: BackupV2RetentionControl,
+  deps: Pick<PiDeps, "private" | "remote" | "now">,
+): Promise<BackupV2PruneStartFailure> {
+  if (
+    control.phase !== "RUNNING" || control.gate.custody !== null ||
+    control.gate.state !== "PENDING" ||
+    control.dispatch?.gateId !== control.gate.gateId
+  ) fail();
+  const dispatched = Date.parse(control.dispatch.dispatchedAtUtc);
+  if (
+    !Number.isFinite(dispatched) ||
+    deps.now().getTime() - dispatched < PRUNE_START_SETTLE_DELAY_MS
+  ) fail();
+  const proof = await readBackupV2FailedPruneStartProof(control, deps),
+    sourceGate = validateBackupV2Gate(proof.gate);
+  const observation = await observeBackupV2Source(
+    sourceGate,
+    deps.remote,
+    {},
+    "failed-prune",
+  );
+  if (
+    observation.sourceBootId !== sourceGate.sourceBootId ||
+    observation.unit !== "FAILED" ||
+    !observation.identity ||
+    !isDeepStrictEqual(observation.identity, sourceGate.custody) ||
+    !observation.status ||
+    !backupV2ProcessesSettled(sourceGate, observation)
+  ) fail();
+  const status = validateBackupV2Status(observation.status, sourceGate);
+  if (
+    !["CANCELLATION_BLOCKED", "FAILED"].includes(status.phase) ||
+    status.finishedAtUtc !== null || status.resultSha256 !== null ||
+    !zeroRetentionProgress(status)
+  ) fail();
+  const failure = await inspectBackupV2TerminalFailure(
+    deps.remote,
+    sourceGate,
+    status,
+  );
+  if (
+    !failure || failure.result !== proof.unitResult ||
+    failure.nativeCustodySha256 !== observation.nativeCustodySha256
+  ) fail();
+  const freeSpace = parseBackupV2CapacityGuardFailure(
+    proof.failure,
+    sourceGate.custody!,
+    status.startedAtUtc,
+    status.updatedAtUtc,
+  ) ?? undefined;
+  return {
+    sourceGate,
+    observation,
+    status,
+    failure,
+    ...(freeSpace ? { freeSpace } : {}),
+    proof,
+  };
+}
+
+function samePruneStartProof(
+  saved: BackupV2StopProof | undefined,
+  proof: BackupV2PruneStartFailure,
+): boolean {
+  const gate = proof.sourceGate;
+  return Boolean(
+    saved && gate.custody && saved.cancellation === true &&
+      saved.failure && isDeepStrictEqual(saved.failure, proof.failure) &&
+      isDeepStrictEqual(saved.gate, gate) &&
+      isDeepStrictEqual(
+        saved.proof,
+        { ...proof.observation, resultBytes: null },
+      ) &&
+      saved.exactStop?.unitName === gate.unitName &&
+      saved.exactStop.invocationId === gate.custody.invocationId &&
+      saved.exactStop.sourceBootId === gate.sourceBootId &&
+      saved.exactStop.completed === true && saved.exactStop.code === 0,
+  );
+}
+
+async function saveBackupV2PruneStartProof(
+  proof: BackupV2PruneStartFailure,
+  privateIO: Pick<PrivateSeam, "read" | "write">,
+  now: Date,
+): Promise<void> {
+  const gate = proof.sourceGate;
+  if (!gate.custody) fail();
+  const record: BackupV2StopProof = {
+    gate,
+    proof: { ...proof.observation, resultBytes: null },
+    cancellation: true,
+    failure: proof.failure,
+    recordedAtUtc: now.toISOString(),
+    exactStop: {
+      unitName: gate.unitName,
+      invocationId: gate.custody.invocationId,
+      sourceBootId: gate.sourceBootId,
+      completed: true,
+      code: 0,
+    },
+  };
+  const saved = await privateIO.read<BackupV2StopProof>(proofPath(gate));
+  if (saved !== undefined) {
+    if (!samePruneStartProof(saved, proof)) fail();
+    return;
+  }
+  await privateIO.write(proofPath(gate), record);
+}
+
+function pruneStartFailure(
+  proof: BackupV2PruneStartFailure,
+  backoff: BackupV2RetentionBackoff,
+): BackupV2RetentionFailure {
+  return {
+    reason: proof.freeSpace
+      ? "B2_RETENTION_SOURCE_FREE_SPACE"
+      : "B2_RETENTION_LAUNCH_FAILED",
+    failedAtUtc: backoff.failedAtUtc,
+    retryAfterUtc: backoff.retryAfterUtc,
+    attempts: backoff.attempts,
+    ...(proof.freeSpace ? { freeSpace: proof.freeSpace } : {}),
+  };
+}
+
+/** Complete a settlement whose terminal control was already saved. This is
+ * idempotent so a gate-file write or unit reset interrupted by a crash can be
+ * finished on the next scheduled run without re-proving a vanished invocation. */
+async function finishBackupV2PruneStartSettlement(
+  control: BackupV2RetentionControl,
+  caps: BackupV2ControllerCapabilities,
+  privateIO: Pick<PrivateSeam, "read">,
+  proveIdle?: () => Promise<void>,
+): Promise<void> {
+  if (
+    !control.failure || control.input.stage !== "PLAN" &&
+      control.input.stage !== "EXECUTE"
+  ) fail();
+  const gate = control.gate;
+  const live = await caps.gate.read();
+  if (live === null) return;
+  const current = validateBackupV2Gate(live);
+  if (!gate.custody) {
+    same(current, gate);
+    if (
+      control.failure.reason !== "B2_RETENTION_LAUNCH_FAILED" || !proveIdle
+    ) fail();
+    await proveIdle();
+    await caps.gate.abandon(gate);
+    return;
+  }
+  if (!current.custody && current.gateId === gate.gateId) {
+    same({
+      ...gate,
+      custody: null,
+      state: "PENDING",
+      updatedAtUtc: current.updatedAtUtc,
+    }, current);
+    await caps.gate.replace(current, gate);
+  } else {
+    same(current, gate);
+  }
+  const saved = await privateIO.read<BackupV2StopProof>(proofPath(gate));
+  if (saved?.failure) {
+    await caps.failure.retire(gate);
+    await caps.gate.replace(gate, null);
+  } else if (saved?.cancellation && saved.exactStop) {
+    await caps.gate.replace(gate, null);
+  } else fail();
+}
+
+async function settleBackupV2PruneStart(
+  control: BackupV2RetentionControl,
+  deps: PiDeps,
+  caps: BackupV2ControllerCapabilities,
+  proof?: BackupV2PruneStartFailure,
+): Promise<BackupV2RetentionControl> {
+  const current = structuredClone(control),
+    proven = proof ?? await proveBackupV2PruneStartFailure(current, deps),
+    now = deps.now();
+  const saved = await deps.private.read<BackupV2StopProof>(
+    proofPath(proven.sourceGate),
+  );
+  if (saved !== undefined && !samePruneStartProof(saved, proven)) fail();
+  if (saved === undefined) {
+    await saveBackupV2PruneStartProof(proven, deps.private, now);
+  }
+  const backoff = await recordRetentionFailureBackoff(
+    deps.private,
+    now,
+    proven.freeSpace
+      ? "B2_RETENTION_SOURCE_FREE_SPACE"
+      : "B2_RETENTION_LAUNCH_FAILED",
+    proven.freeSpace,
+  );
+  current.gate = proven.sourceGate;
+  current.phase = current.input.stage === "PLAN" ? "PLAN_BLOCKED" : "PARTIAL";
+  current.result = null;
+  delete current.resultSha256;
+  delete current.cancellationBlockedReason;
+  current.failure = pruneStartFailure(proven, backoff);
+  await withBackblazeReportReason(
+    "B2_RETENTION_CONTROL_WRITE_FAILED",
+    () => deps.private.write(B2_RETENTION_CONTROL_PATH, current),
+  );
+  const live = await caps.gate.read();
+  if (live === null) {
+    await caps.gate.replace(null, current.gate);
+  } else {
+    const pending = validateBackupV2Gate(live);
+    if (pending.custody === null) {
+      await caps.gate.replace(pending, current.gate);
+    } else same(pending, current.gate);
+  }
+  await finishBackupV2PruneStartSettlement(current, caps, deps.private);
+  return current;
+}
+
+export interface BackupV2PruneStartRecoveryBinding {
+  jobId: string;
+  gateId: string;
+  requestSha256: string;
+  sourceRevision: string;
+  transactionId: string;
+}
+
+/** Staged recovery for a source-proved failed prune START. The control is
+ * still RUNNING and the Pi never bound an invocation. */
+export async function recoverBackupV2PruneStart(
+  binding: BackupV2PruneStartRecoveryBinding,
+  apply: boolean,
+): Promise<
+  "B2_FAILED_PRUNE_START_BINDING_PROVED" | "B2_FAILED_PRUNE_START_SETTLED"
+> {
+  if (await Deno.realPath(".") !== PI_CONTROLLER_CWD) fail();
+  const deps = realPiDeps();
+  const preview = async () => {
+    const control = await readBackupV2RetentionControl(deps.private);
+    if (
+      !control || control.phase !== "RUNNING" ||
+      control.gate.custody !== null ||
+      control.input.transactionId !== binding.transactionId ||
+      control.gate.envelope.request.jobId !== binding.jobId ||
+      control.gate.envelope.request.sourceRevision !== binding.sourceRevision ||
+      control.gate.envelope.requestSha256 !== binding.requestSha256 ||
+      control.gate.gateId !== binding.gateId ||
+      await readBackupRuntimeGate(deps.private) !== null
+    ) fail();
+    let proof: BackupV2PruneStartFailure | undefined;
+    try {
+      proof = await proveBackupV2PruneStartFailure(control, deps);
+    } catch {
+      if (!await proveBackupV2PruneNeverStartedRemote(control.gate, deps)) {
+        fail();
+      }
+    }
+    same(await readBackupV2RetentionControl(deps.private), control);
+    return { control, proof };
+  };
+  await preview();
+  if (!apply) return "B2_FAILED_PRUNE_START_BINDING_PROVED";
+  const { realBackupV2BridgeRuntime } = await import(
+    "./backup-v2-bridge-runtime.ts"
+  );
+  const caps = realBackupV2ControllerCapabilities(
+    deps,
+    realBackupV2BridgeRuntime(deps),
+  );
+  return await deps.lock(CONTROLLER_LOCK_PATH, async () => {
+    const { control, proof } = await preview();
+    if (proof) {
+      await settleBackupV2PruneStart(control, deps, caps, proof);
+    } else {
+      const saved = await deps.private.read<
+        ControllerState | BackupV2ControllerState
+      >(CONTROLLER_STATE_PATH);
+      if (!saved) fail();
+      const state = normalizeBackupV2ControllerState(saved);
+      await settleBackupV2PruneNeverStarted(
+        control,
+        deps,
+        caps,
+        () => proveRetentionIdle(deps, state),
+      );
+    }
+    return "B2_FAILED_PRUNE_START_SETTLED" as const;
+  });
+}
+
 export async function runBackupV2RetentionCycle(
   state: BackupV2ControllerState,
   deps: PiDeps,
@@ -4823,7 +5522,7 @@ export async function runBackupV2RetentionCycle(
     deps.private,
     verifyCatalogOnly,
   );
-  const live = await caps.gate.read();
+  let live = await caps.gate.read();
   if (
     planOnly && !verifyCatalogOnly && control &&
     backupV2RetentionNeedsReconcile(control) &&
@@ -4835,6 +5534,31 @@ export async function runBackupV2RetentionCycle(
   if (
     state.legacy.job && !["COMPLETE", "FAILED"].includes(state.legacy.job.phase)
   ) return null;
+  const backoff = !planOnly
+    ? await readRetentionBackoff(deps.private)
+    : undefined;
+  if (
+    control?.failure && control.phase !== "RUNNING" && live !== null
+  ) {
+    await finishBackupV2PruneStartSettlement(
+      control,
+      caps,
+      deps.private,
+      () => proveRetentionIdle(deps, state),
+    );
+    control = await readBackupV2RetentionControl(
+      deps.private,
+      verifyCatalogOnly,
+    );
+    live = await caps.gate.read();
+  }
+  if (
+    !planOnly && control && !backupV2RetentionNeedsReconcile(control) &&
+    !retentionBackoffDue(backoff, deps.now())
+  ) return null;
+  if (!planOnly && !control && !retentionBackoffDue(backoff, deps.now())) {
+    return null;
+  }
   const { rawPolicy, options } = await withBackblazeReportReason(
     "B2_RETENTION_POLICY_INVALID",
     async () => {
@@ -4911,6 +5635,43 @@ export async function runBackupV2RetentionCycle(
     publish = false,
     reason?: BackblazeReportReason,
   ) => retentionReport(current, deps, healthy, publish, reason);
+  if (
+    !planOnly && current.phase === "RUNNING" &&
+    current.gate.custody === null &&
+    current.dispatch?.gateId === current.gate.gateId
+  ) {
+    let proof: BackupV2PruneStartFailure | undefined;
+    try {
+      proof = await proveBackupV2PruneStartFailure(current, deps);
+    } catch {
+      /* Ordinary startup or an unproved variant keeps its old path. */
+    }
+    if (proof) {
+      const settled = await settleBackupV2PruneStart(
+        current,
+        deps,
+        caps,
+        proof,
+      );
+      return await retentionReport(settled, deps, false);
+    }
+    let neverStarted = false;
+    try {
+      neverStarted = await proveBackupV2PruneNeverStartedRemote(
+        current.gate,
+        deps,
+      );
+    } catch { /* A changed or unreadable unit keeps its old path. */ }
+    if (neverStarted) {
+      const settled = await settleBackupV2PruneNeverStarted(
+        current,
+        deps,
+        caps,
+        () => io.proveIdle(deps, state),
+      );
+      return await retentionReport(settled, deps, false);
+    }
+  }
   if (input.stage === "EXECUTE" && planOnly) return report(false);
   if (input.stage === "EXECUTE") {
     if (current.anchor !== anchor) {
@@ -4930,6 +5691,33 @@ export async function runBackupV2RetentionCycle(
     logCancellationBlocked(caps.log, current.gate, reason);
     await save();
     return await report();
+  };
+  const cancelStalled = async () => {
+    const settled = await caps.cancel(current.gate);
+    if (settled !== "SETTLED") return block(settled.reason);
+    current.phase = input.stage === "PLAN" ? "PLAN_BLOCKED" : "PARTIAL";
+    current.result = null;
+    delete current.resultSha256;
+    delete current.cancellationBlockedReason;
+    const backoff = await recordRetentionFailureBackoff(
+      deps.private,
+      deps.now(),
+      "B2_RETENTION_PLAN_STALLED",
+    );
+    current.failure = {
+      reason: "B2_RETENTION_PLAN_STALLED",
+      failedAtUtc: backoff.failedAtUtc,
+      retryAfterUtc: backoff.retryAfterUtc,
+      attempts: backoff.attempts,
+    };
+    await save();
+    await finishBackupV2PruneStartSettlement(
+      current,
+      caps,
+      deps.private,
+      () => io.proveIdle(deps, state),
+    );
+    return await report(false);
   };
   const req = current.settings.envelope.request;
   const launch = async () => {
@@ -5176,6 +5964,7 @@ export async function runBackupV2RetentionCycle(
     }
     await caps.acknowledge(current.gate);
     if (!observed.status) {
+      if (retentionStalled(current, deps.now())) return await cancelStalled();
       return report(
         backupV2PruneStarting(
           current.gate,
@@ -5190,15 +5979,17 @@ export async function runBackupV2RetentionCycle(
       return block("SOURCE_STATUS_CANCELLATION_BLOCKED");
     }
     if (status.finishedAtUtc === null) {
-      return report(
-        backupV2RetentionProgress(
-          status,
-          current.gate,
-          deps.now(),
-          observed,
-          current.dispatch,
-        ).pending,
-      );
+      const progress = backupV2RetentionProgress(
+        status,
+        current.gate,
+        deps.now(),
+        observed,
+        current.dispatch,
+      ).pending;
+      if (!progress && retentionStalled(current, deps.now())) {
+        return await cancelStalled();
+      }
+      return report(progress);
     }
     if (["RUNNING", "STARTING"].includes(observed.unit)) return report(true);
     if (!observed.resultBytes || !observed.nativeCustodySha256) {
@@ -5296,6 +6087,21 @@ export async function runBackupV2RetentionCycle(
   current.phase = result.state === "COMPLETE" ? "COMPLETE" : "PARTIAL";
   await save();
   return report(current.phase === "COMPLETE");
+}
+
+/** A terminal retention failure may proceed to capture only after its exact
+ * source gate is gone. An active or unproved gate still owns custody. */
+function retentionBlocksCapture(
+  control: BackupV2RetentionControl | undefined,
+  gate: BackupControllerGate | BackupV2Gate | null,
+): boolean {
+  if (gate?.schemaVersion === 2 && gate.kind === "prune") return true;
+  if (!control) return false;
+  if (
+    control.failure &&
+    ["PLAN_BLOCKED", "PARTIAL"].includes(control.phase)
+  ) return false;
+  return backupV2RetentionNeedsReconcile(control);
 }
 
 export async function runBackupV2ControllerCycle(
@@ -5526,13 +6332,25 @@ export async function runBackupV2ControllerCycle(
     if (!await retention("verify-catalog", verify)) {
       await refused("verify-catalog", "B2_RETENTION_CUSTODY_UNPROVED");
     }
-    return await publishBackup();
+    const after = await observeControl("verify-catalog");
+    try {
+      liveGate = await readBackupRuntimeGate(deps.private);
+    } catch {
+      return await publishBackup("B2_BACKUP_GATE_UNKNOWN");
+    }
+    if (retentionBlocksCapture(after, liveGate)) return await publishBackup();
   }
   if (prune && backupV2RetentionNeedsReconcile(prune)) {
     if (!await retention("scheduled", prune)) {
       await refused("scheduled", "B2_RETENTION_CUSTODY_UNPROVED");
     }
-    return await publishBackup();
+    const after = await observeControl("scheduled");
+    try {
+      liveGate = await readBackupRuntimeGate(deps.private);
+    } catch {
+      return await publishBackup("B2_BACKUP_GATE_UNKNOWN");
+    }
+    if (retentionBlocksCapture(after, liveGate)) return await publishBackup();
   }
   if (liveGate?.schemaVersion === 2 && liveGate.kind === "prune") {
     await refused(
